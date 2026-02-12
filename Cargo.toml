@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+semantic-code-vector.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 thiserror.workspace = true

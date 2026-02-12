@@ -1,6 +1,7 @@
 //! Typed DFRR errors.
 
 use crate::types::NodeIdError;
+use semantic_code_vector::quantization::QuantizationError;
 use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -141,5 +142,66 @@ pub enum SnapshotError {
     UnsupportedVersion {
         /// Version read from snapshot manifest.
         found: u32,
+    },
+}
+
+/// Vector storage errors for u8 quantized and f32 vector pathways.
+#[derive(Debug, Error)]
+pub enum VectorStoreError {
+    /// Vector id conversion or bounds check failed.
+    #[error("invalid vector id: {0}")]
+    NodeId(#[from] NodeIdError),
+    /// Requested node index is outside stored vector count.
+    #[error("invalid vector index {node}; vector count is {vector_count}")]
+    InvalidNodeIndex {
+        /// Requested vector.
+        node: u32,
+        /// Total available vectors.
+        vector_count: u32,
+    },
+    /// Vector count does not fit in `u32` metadata encoding.
+    #[error("vector count conversion overflow for {value}")]
+    VectorCountConversionOverflow {
+        /// Value that does not fit in `u32`.
+        value: usize,
+    },
+    /// Dimension value does not fit in metadata or pointer-safe conversions.
+    #[error("dimension conversion overflow for {value}")]
+    DimensionConversionOverflow {
+        /// Dimension value that cannot be represented.
+        value: usize,
+    },
+    /// Capacity arithmetic overflow when computing contiguous storage.
+    #[error("capacity overflow while storing {vectors} vectors of dimension {dimension}")]
+    CapacityOverflow {
+        /// Number of vectors.
+        vectors: usize,
+        /// Vector dimension.
+        dimension: usize,
+    },
+    /// Vector length is incompatible with configured dimension.
+    #[error("vector length mismatch: expected {expected}, found {found}")]
+    VectorLengthMismatch {
+        /// Expected dimension.
+        expected: usize,
+        /// Found vector length.
+        found: usize,
+    },
+    /// Flattened vector slice index arithmetic overflow.
+    #[error("failed to compute vector offset for node {node} and dimension {dimension}")]
+    IndexArithmeticOverflow {
+        /// Node requested.
+        node: u32,
+        /// Vector dimension.
+        dimension: usize,
+    },
+    /// Underlying quantization error from the shared quantization pipeline.
+    #[error("quantization error: {0}")]
+    Quantization(#[from] QuantizationError),
+    /// Optional memory-mapped constructor is not yet implemented.
+    #[error("mmap-backed vector constructor is not yet implemented: {operation}")]
+    UnsupportedBackend {
+        /// Operation name.
+        operation: &'static str,
     },
 }

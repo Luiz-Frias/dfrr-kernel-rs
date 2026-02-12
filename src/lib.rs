@@ -18,11 +18,17 @@ pub mod mmap;
 pub mod snapshot;
 /// Core ID and primitive types.
 pub mod types;
+/// Vector storage and dequantization abstractions.
+pub mod vectors;
 
 pub use config::DfrrConfig;
-pub use errors::{DfrrConfigError, GraphError, SnapshotError};
+pub use errors::{DfrrConfigError, GraphError, SnapshotError, VectorStoreError};
 pub use graph::{FlatGraph, LevelGraph};
 pub use types::{NodeId, NodeIdError};
+pub use vectors::{
+    Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore, VectorStoreFormat,
+    VectorStoreMetadata,
+};
 
 /// Returns the `dfrr_hnsw` crate version.
 #[must_use]
