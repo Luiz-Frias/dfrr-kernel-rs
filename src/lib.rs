@@ -21,6 +21,7 @@ pub mod types;
 
 pub use config::DfrrConfig;
 pub use errors::{DfrrConfigError, GraphError, SnapshotError};
+pub use graph::{FlatGraph, LevelGraph};
 pub use types::{NodeId, NodeIdError};
 
 /// Returns the `dfrr_hnsw` crate version.

@@ -36,6 +36,9 @@ pub enum GraphError {
     /// Node id conversion or range check failed.
     #[error("invalid node id: {0}")]
     NodeId(#[from] NodeIdError),
+    /// Graph has no levels configured.
+    #[error("graph has no configured levels")]
+    NoLevelsConfigured,
     /// Invalid level index for the configured graph.
     #[error("invalid level {level}; max level index is {max_level}")]
     InvalidLevel {
@@ -43,6 +46,44 @@ pub enum GraphError {
         level: u8,
         /// Maximum valid level index.
         max_level: u8,
+    },
+    /// Requested node is out of graph bounds.
+    #[error("invalid node index {node}; node count is {node_count}")]
+    InvalidNodeIndex {
+        /// Requested node.
+        node: u32,
+        /// Total available nodes.
+        node_count: u32,
+    },
+    /// Graph node count overflow converting from `usize`.
+    #[error("node count conversion overflow for {value}")]
+    NodeCountConversionOverflow {
+        /// Value that does not fit in `u32`.
+        value: usize,
+    },
+    /// Slot index conversion overflow.
+    #[error("slot conversion overflow for {value}")]
+    U32SlotToUsizeOverflow {
+        /// Raw slot value.
+        value: u32,
+    },
+    /// Slot index is outside configured capacity.
+    #[error("invalid slot {slot}; max slot index is {max_neighbors}")]
+    InvalidSlotIndex {
+        /// Requested slot.
+        slot: u32,
+        /// Maximum configured slot count.
+        max_neighbors: u32,
+    },
+    /// Row offset arithmetic overflow when mapping flat adjacency.
+    #[error("failed to compute adjacency offset for node {node} and slot {slot}")]
+    IndexArithmeticOverflow {
+        /// Node being accessed.
+        node: u32,
+        /// Raw slot used in the overflow check.
+        slot: usize,
+        /// Configured neighbors per node.
+        max_neighbors: u32,
     },
     /// u32-to-usize conversion overflow on target platform.
     #[error("u32->usize conversion overflow for value {value}")]
