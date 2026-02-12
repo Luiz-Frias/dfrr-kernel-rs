@@ -1,0 +1,40 @@
+//! # semantic-code-dfrr-hnsw
+//!
+//! Experimental DFRR/HNSW kernel scaffolding.
+//!
+//! This crate intentionally starts with strongly typed primitives and safety
+//! boundaries first. Search/build/snapshot algorithms are added in later
+//! milestones.
+
+/// DFRR kernel configuration types.
+pub mod config;
+/// Typed errors for graph and snapshot boundaries.
+pub mod errors;
+/// Graph storage skeleton for flat adjacency data.
+pub mod graph;
+/// Safe read-only mmap wrapper for snapshot loading.
+pub mod mmap;
+/// Snapshot manifest skeleton types.
+pub mod snapshot;
+/// Core ID and primitive types.
+pub mod types;
+
+pub use config::DfrrConfig;
+pub use errors::{DfrrConfigError, GraphError, SnapshotError};
+pub use types::{NodeId, NodeIdError};
+
+/// Returns the `dfrr_hnsw` crate version.
+#[must_use]
+pub const fn dfrr_hnsw_crate_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dfrr_hnsw_crate_version;
+
+    #[test]
+    fn dfrr_hnsw_crate_compiles() {
+        assert!(!dfrr_hnsw_crate_version().is_empty());
+    }
+}
