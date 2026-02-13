@@ -7,15 +7,22 @@ use semantic_code_dfrr_hnsw::{FlatGraph, Float32Vectors, QuantizedVectors, Snaps
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root() -> PathBuf {
     let mut path = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0_u128, |d| d.as_nanos());
-    path.push(format!("dfrr_hnsw_m4_integration_{nanos}"));
+    let process_id = std::process::id();
+    let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.push(format!(
+        "dfrr_hnsw_m4_integration_{process_id}_{nanos}_{sequence}"
+    ));
     path
 }
 

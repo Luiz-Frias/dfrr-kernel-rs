@@ -16,6 +16,8 @@ pub mod errors;
 pub mod graph;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;
+/// Baseline search API for phase 04.
+pub mod search;
 /// Snapshot manifest skeleton types.
 pub mod snapshot;
 /// Core ID and primitive types.
@@ -25,8 +27,11 @@ pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::DfrrConfig;
-pub use errors::{BuildError, DfrrConfigError, GraphError, SnapshotError, VectorStoreError};
+pub use errors::{
+    BuildError, DfrrConfigError, GraphError, SearchError, SnapshotError, VectorStoreError,
+};
 pub use graph::{FlatGraph, LevelGraph};
+pub use search::{DfrrSearchConfig, SearchResult, search, search_with_deleted};
 pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
     VECTORS_FILE_NAME, write_f32_snapshot, write_quantized_snapshot,

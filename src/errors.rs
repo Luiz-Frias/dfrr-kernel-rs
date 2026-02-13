@@ -313,6 +313,74 @@ pub enum SnapshotError {
     Vectors(#[from] VectorStoreError),
 }
 
+/// Search errors for baseline HNSW query path.
+#[derive(Debug, Error)]
+pub enum SearchError {
+    /// Query vector dimension did not match store dimension.
+    #[error("query vector dimension mismatch: expected {expected}, found {found}")]
+    DimensionMismatch {
+        /// Expected dimension from index vectors.
+        expected: usize,
+        /// Found query dimension.
+        found: usize,
+    },
+    /// Query vector cannot participate in cosine distance.
+    #[error("invalid query vector for cosine distance: {reason}")]
+    InvalidQueryVector {
+        /// Reason for rejection.
+        reason: &'static str,
+    },
+    /// Search beam width was invalid.
+    #[error("invalid ef_search value: {value}")]
+    InvalidEfSearch {
+        /// Beam width passed by configuration.
+        value: u32,
+    },
+    /// Search index does not have an enterpoint.
+    #[error("search index is missing a graph enterpoint")]
+    MissingEnterpoint,
+    /// Optional deleted node bitmap did not match index node count.
+    #[error("invalid deleted bitmap length: expected {expected}, found {found}")]
+    InvalidDeletedBitmapLength {
+        /// Expected number of nodes.
+        expected: usize,
+        /// Actual bitmap length.
+        found: usize,
+    },
+    /// Graph layout is internally inconsistent for level-level traversal.
+    #[error("graph level {level} has {found} nodes, expected {expected}")]
+    InconsistentGraphLevels {
+        /// Level index.
+        level: u8,
+        /// Actual node count in this level.
+        found: u32,
+        /// Expected node count.
+        expected: u32,
+    },
+    /// Search graph and vector stores hold different row counts.
+    #[error("graph node count mismatch: graph has {graph_nodes}, vectors have {vector_nodes}")]
+    GraphVectorCountMismatch {
+        /// Graph node count.
+        graph_nodes: u32,
+        /// Vector node count.
+        vector_nodes: u32,
+    },
+    /// Overflow in search configuration conversion.
+    #[error("search capacity conversion overflow while {context}: {value}")]
+    CapacityOverflow {
+        /// Conversion context.
+        context: &'static str,
+        /// Failing value.
+        value: usize,
+    },
+    /// Search path failed while touching graph internals.
+    #[error("search graph error: {0}")]
+    Graph(#[from] GraphError),
+    /// Search path failed while touching vector internals.
+    #[error("search vector error: {0}")]
+    VectorStore(#[from] VectorStoreError),
+}
+
 /// Vector storage errors for u8 quantized and f32 vector pathways.
 #[derive(Debug, Error)]
 pub enum VectorStoreError {
