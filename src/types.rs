@@ -141,4 +141,24 @@ mod tests {
             Err(NodeIdError::UsizeOverflow { value, .. }) if value == usize::MAX
         ));
     }
+
+    #[test]
+    fn node_id_is_bounded_by_max_raw() {
+        let max = NodeId::MAX_RAW;
+        let max_id = NodeId::new(max);
+        let sentinel = NodeId::new(NodeId::SENTINEL_RAW);
+
+        assert!(max_id.is_ok());
+        assert_eq!(max_id.map(NodeId::as_u32), Ok(max));
+        assert!(matches!(
+            sentinel,
+            Err(NodeIdError::OutOfRange {
+                raw,
+                max,
+                sentinel
+            }) if raw == NodeId::SENTINEL_RAW
+                && max == NodeId::MAX_RAW
+                && sentinel == NodeId::SENTINEL_RAW
+        ));
+    }
 }

@@ -565,4 +565,17 @@ mod tests {
         assert!(results.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn p04_m4_08_ef_search_rejects_zero() -> Result<(), Box<dyn std::error::Error>> {
+        let error = DfrrSearchConfig::new(0).validate();
+        assert!(matches!(
+            error,
+            Err(SearchError::InvalidEfSearch { value }) if value == 0
+        ));
+
+        let ok = DfrrSearchConfig::new(1).validate();
+        assert!(ok.is_ok());
+        Ok(())
+    }
 }
