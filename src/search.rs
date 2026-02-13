@@ -13,25 +13,195 @@ use crate::graph::FlatGraph;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+/// Cache entry count cap for default query signature cache.
+const DEFAULT_QUERY_SIGNATURE_CACHE_CAPACITY: usize = 256;
+/// Time-to-live window for query signature cache entries.
+const DEFAULT_QUERY_SIGNATURE_TTL: Duration = Duration::from_mins(5);
+/// Bounded number of signatures to keep per entry.
+const MAX_CACHED_SIGNATURE_LEN: usize = 8;
+
+/// Search mode controls how retries and fallbacks are applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    /// Single-pass fast path with no retries.
+    Fast,
+    /// Conservative retries for tight nearest-neighbor gaps.
+    Balanced,
+    /// Retry to max attempts independent of local ambiguity signals.
+    Exact,
+    /// Increase effort when early ambiguity is detected.
+    Adaptive,
+}
+
+/// Search behavior controls for per-query adaptation and retrying.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchPolicy {
+    /// Retry/search mode.
+    pub mode: SearchMode,
+    /// Maximum retry attempts for this query.
+    pub max_attempts: u8,
+    /// Margin required between the top two scores to stop retrying.
+    pub ambiguity_margin: f64,
+    /// Growth factor for `ef_search` between attempts.
+    pub ef_growth_factor: f64,
+    /// Optional cap for `ef_search` during escalations.
+    pub max_ef_search: u32,
+    /// Extra ANN candidates to inspect exactly after base result collection.
+    pub tiny_exact_rerank_neighbors: u8,
+}
+
+impl SearchPolicy {
+    /// Fast single-pass policy.
+    pub const fn fast() -> Self {
+        Self {
+            mode: SearchMode::Fast,
+            max_attempts: 1,
+            ambiguity_margin: 0.0,
+            ef_growth_factor: 1.0,
+            max_ef_search: 0,
+            tiny_exact_rerank_neighbors: 0,
+        }
+    }
+
+    /// Balanced policy with bounded retries for low-confidence neighbors.
+    pub const fn balanced() -> Self {
+        Self {
+            mode: SearchMode::Balanced,
+            max_attempts: 3,
+            ambiguity_margin: 0.0025,
+            ef_growth_factor: 1.8,
+            max_ef_search: 4_096,
+            tiny_exact_rerank_neighbors: 4,
+        }
+    }
+
+    /// Exact policy that escalates for deterministic attempts.
+    pub const fn exact() -> Self {
+        Self {
+            mode: SearchMode::Exact,
+            max_attempts: 5,
+            ambiguity_margin: 0.0,
+            ef_growth_factor: 2.0,
+            max_ef_search: 16_384,
+            tiny_exact_rerank_neighbors: 8,
+        }
+    }
+
+    /// Adaptive policy with rerank feedback and bounded retries.
+    pub const fn adaptive() -> Self {
+        Self {
+            mode: SearchMode::Adaptive,
+            max_attempts: 5,
+            ambiguity_margin: 0.01,
+            ef_growth_factor: 2.0,
+            max_ef_search: 8_192,
+            tiny_exact_rerank_neighbors: 6,
+        }
+    }
+
+    const fn max_allowed_ef_search(self) -> u32 {
+        self.max_ef_search
+    }
+
+    const fn allows_retry(self) -> bool {
+        self.max_attempts > 1 && !matches!(self.mode, SearchMode::Fast)
+    }
+
+    fn should_retry(self, attempt: u8, results: &[SearchResult], top_k: usize) -> bool {
+        if attempt >= self.max_attempts || !self.allows_retry() {
+            return false;
+        }
+        if top_k <= 1 || results.len() < 2 {
+            return false;
+        }
+
+        match self.mode {
+            SearchMode::Fast => false,
+            SearchMode::Exact => true,
+            SearchMode::Balanced | SearchMode::Adaptive => {
+                let first_two = results.first().zip(results.get(1));
+                if let Some((best, second)) = first_two {
+                    return best.score - second.score < self.ambiguity_margin;
+                }
+                false
+            },
+        }
+    }
+
+    fn next_ef_search(self, current: u32, node_count: usize) -> u32 {
+        let scaled = (f64::from(current) * self.ef_growth_factor).ceil();
+        let next = if scaled.is_finite() && scaled > f64::from(current) {
+            if scaled > f64::from(u32::MAX) {
+                u32::MAX
+            } else {
+                Self::f64_to_u32_round_down(scaled)
+            }
+        } else {
+            current.saturating_add(1)
+        };
+
+        let max_ef = if self.max_allowed_ef_search() == 0 {
+            u32::MAX
+        } else {
+            self.max_allowed_ef_search()
+        };
+        let node_cap = u32::try_from(node_count).unwrap_or(u32::MAX);
+        let cap = std::cmp::min(node_cap, max_ef);
+        if cap == 0 {
+            return current;
+        }
+        next.min(cap)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "scaled is bounded by the u32 max before conversion"
+    )]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "scaled is expected to remain non-negative"
+    )]
+    const fn f64_to_u32_round_down(value: f64) -> u32 {
+        value as u32
+    }
+}
 
 /// Typed search configuration for baseline `P04.M2` query path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DfrrSearchConfig {
     /// Beam width for base-layer search and visited expansion.
     pub ef_search: u32,
+    /// Search policy for retries and optional rerank.
+    pub policy: SearchPolicy,
 }
 
 impl DfrrSearchConfig {
     /// New configuration with explicit search width.
     pub const fn new(ef_search: u32) -> Self {
-        Self { ef_search }
+        Self {
+            ef_search,
+            policy: SearchPolicy::balanced(),
+        }
     }
 
     /// Build from a global config, keeping the search width only.
     pub const fn from_dfrr_config(config: DfrrConfig) -> Self {
         Self {
             ef_search: config.ef_search,
+            policy: SearchPolicy::balanced(),
         }
+    }
+
+    /// Set a policy on top of search width.
+    #[must_use]
+    pub const fn with_policy(mut self, policy: SearchPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Ensure `ef_search` is safe and non-zero.
@@ -41,11 +211,160 @@ impl DfrrSearchConfig {
                 value: self.ef_search,
             });
         }
+        if self.policy.max_attempts == 0 {
+            return Err(SearchError::InvalidSearchAttempts {
+                value: self.policy.max_attempts,
+            });
+        }
         Ok(())
     }
+}
 
-    const fn ef_search_usize(self) -> usize {
-        self.ef_search as usize
+/// Query execution state for bounded retry behavior and query-signal cache.
+#[derive(Debug)]
+pub struct SearchState {
+    signature_cache: SearchSignatureCache,
+    attempts_used: u8,
+}
+
+impl SearchState {
+    /// Create default state with compact bounded cache and session-like TTL.
+    pub fn new() -> Self {
+        Self {
+            signature_cache: SearchSignatureCache::new(
+                DEFAULT_QUERY_SIGNATURE_CACHE_CAPACITY,
+                DEFAULT_QUERY_SIGNATURE_TTL,
+            ),
+            attempts_used: 0,
+        }
+    }
+
+    /// Build search state with a custom cache.
+    pub fn with_signature_cache(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            signature_cache: SearchSignatureCache::new(capacity, ttl),
+            attempts_used: 0,
+        }
+    }
+
+    /// Number of attempts used by the last execution.
+    pub const fn attempts_used(&self) -> u8 {
+        self.attempts_used
+    }
+
+    const fn reset_attempts(&mut self) {
+        self.attempts_used = 0;
+    }
+
+    const fn set_attempts(&mut self, attempts: u8) {
+        self.attempts_used = attempts;
+    }
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
+struct SearchSignatureCache {
+    capacity: usize,
+    ttl: Duration,
+    order: VecDeque<u64>,
+    entries: HashMap<u64, CachedQuerySignature>,
+}
+
+#[derive(Debug)]
+struct CachedQuerySignature {
+    signature: Vec<SearchResult>,
+    top_k: usize,
+    last_seen_at: Instant,
+}
+
+impl SearchSignatureCache {
+    const fn is_disabled(&self) -> bool {
+        self.capacity == 0
+    }
+
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity,
+            ttl,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn prune_stale(&mut self, now: Instant) {
+        if self.ttl.is_zero() {
+            self.entries.clear();
+            self.order.clear();
+            return;
+        }
+        self.order.retain(|key| {
+            self.entries
+                .get(key)
+                .is_some_and(|entry| now.duration_since(entry.last_seen_at) < self.ttl)
+        });
+        let keys: HashSet<u64> = self.order.iter().copied().collect();
+        self.entries.retain(|key, _| keys.contains(key));
+    }
+
+    fn get(&mut self, key: u64, top_k: usize) -> Option<Vec<SearchResult>> {
+        if self.is_disabled() {
+            return None;
+        }
+        let now = Instant::now();
+        self.prune_stale(now);
+        let entry = self.entries.get_mut(&key)?;
+        if top_k > entry.top_k {
+            return None;
+        }
+        if top_k > MAX_CACHED_SIGNATURE_LEN {
+            return None;
+        }
+        if now.duration_since(entry.last_seen_at) >= self.ttl {
+            self.entries.remove(&key);
+            self.order.retain(|queued| *queued != key);
+            return None;
+        }
+
+        entry.last_seen_at = now;
+        Self::touch(&mut self.order, key);
+        let end = std::cmp::min(top_k, entry.signature.len());
+        Some(entry.signature.get(0..end).unwrap_or(&[]).to_vec())
+    }
+
+    fn touch(order: &mut VecDeque<u64>, key: u64) {
+        if let Some(found) = order.iter().position(|queued| *queued == key) {
+            order.remove(found);
+        }
+        order.push_back(key);
+    }
+
+    fn insert(&mut self, key: u64, results: &[SearchResult], top_k: usize) {
+        if self.is_disabled() {
+            return;
+        }
+        let now = Instant::now();
+
+        let entry = CachedQuerySignature {
+            signature: results
+                .iter()
+                .take(MAX_CACHED_SIGNATURE_LEN)
+                .cloned()
+                .collect(),
+            top_k,
+            last_seen_at: now,
+        };
+        self.entries.insert(key, entry);
+        Self::touch(&mut self.order, key);
+        while self.order.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
     }
 }
 
@@ -71,6 +390,48 @@ struct SearchContext<'a> {
     scratch: &'a mut [f32],
 }
 
+fn signature_key(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    deleted: Option<&[u8]>,
+    config: DfrrSearchConfig,
+) -> Result<u64, SearchError> {
+    let base = graph.level(0)?;
+    let mut hasher = DefaultHasher::new();
+    graph.level_count().hash(&mut hasher);
+    base.node_count().hash(&mut hasher);
+    base.max_neighbors().hash(&mut hasher);
+    vectors.len().hash(&mut hasher);
+    vectors.dimension().hash(&mut hasher);
+    top_k.hash(&mut hasher);
+    config.ef_search.hash(&mut hasher);
+    (config.policy.mode as u8).hash(&mut hasher);
+    config.policy.max_attempts.hash(&mut hasher);
+    config.policy.tiny_exact_rerank_neighbors.hash(&mut hasher);
+    config.policy.ambiguity_margin.to_bits().hash(&mut hasher);
+    config.policy.ef_growth_factor.to_bits().hash(&mut hasher);
+    match deleted {
+        Some(deleted_bitmap) => {
+            1_u8.hash(&mut hasher);
+            deleted_bitmap.len().hash(&mut hasher);
+            for byte in deleted_bitmap {
+                byte.hash(&mut hasher);
+            }
+        },
+        None => {
+            0_u8.hash(&mut hasher);
+        },
+    }
+
+    query.len().hash(&mut hasher);
+    for raw in query {
+        raw.to_bits().hash(&mut hasher);
+    }
+    Ok(hasher.finish())
+}
+
 /// Search from an entered graph using the baseline algorithm.
 pub fn search(
     graph: &FlatGraph,
@@ -79,7 +440,8 @@ pub fn search(
     top_k: usize,
     config: DfrrSearchConfig,
 ) -> Result<Vec<SearchResult>, SearchError> {
-    search_with_deleted(graph, vectors, query, top_k, config, None)
+    let mut state = SearchState::new();
+    search_with_deleted_and_state(graph, vectors, query, top_k, config, None, &mut state)
 }
 
 /// Search with an optional deleted-node bitmap.
@@ -90,6 +452,20 @@ pub fn search_with_deleted(
     top_k: usize,
     config: DfrrSearchConfig,
     deleted: Option<&[u8]>,
+) -> Result<Vec<SearchResult>, SearchError> {
+    let mut state = SearchState::new();
+    search_with_deleted_and_state(graph, vectors, query, top_k, config, deleted, &mut state)
+}
+
+/// Search with an optional deleted-node bitmap and external search state.
+pub fn search_with_deleted_and_state(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+    deleted: Option<&[u8]>,
+    state: &mut SearchState,
 ) -> Result<Vec<SearchResult>, SearchError> {
     if top_k == 0 {
         return Ok(Vec::new());
@@ -130,31 +506,99 @@ pub fn search_with_deleted(
         return Ok(Vec::new());
     }
 
+    state.reset_attempts();
+    let query_signature_key = signature_key(graph, vectors, query, top_k, deleted, config)?;
+    if let Some(cached) = state.signature_cache.get(query_signature_key, top_k) {
+        state.set_attempts(0);
+        return Ok(cached);
+    }
+
     let query_norm_squared = validate_query_vector(query)?;
     let mut scratch = vec![0.0_f32; expected_dimension];
-    let mut enterpoint = graph.enterpoint().ok_or(SearchError::MissingEnterpoint)?;
     let mut search_context = SearchContext {
         query,
         query_norm_squared,
         deleted_bitmap,
         scratch: scratch.as_mut_slice(),
     };
+    let node_count = base.node_count();
+    let mut current_ef = config.ef_search;
+    let mut attempt: u8 = 0;
+    let mut results = Vec::new();
+    let policy = config.policy;
 
     let level_count = graph.level_count();
+    while attempt < policy.max_attempts {
+        attempt = attempt.saturating_add(1);
+        state.set_attempts(attempt);
+
+        let mut candidates = search_level_greedy_and_base(
+            graph,
+            vectors,
+            level_count,
+            &mut search_context,
+            current_ef,
+        )?;
+        if policy.tiny_exact_rerank_neighbors > 0 {
+            candidates = exact_rerank(
+                graph,
+                vectors,
+                &mut search_context,
+                &candidates,
+                usize::from(policy.tiny_exact_rerank_neighbors),
+            )?;
+        }
+
+        results = candidates;
+        results.truncate(top_k);
+
+        if results.len() > 1 {
+            results.sort_by(compare_results);
+        }
+        if top_k == 1 {
+            break;
+        }
+        if !policy.should_retry(attempt, &results, top_k) {
+            break;
+        }
+        if current_ef >= u32::try_from(node_count).unwrap_or(u32::MAX) {
+            break;
+        }
+
+        current_ef = policy.next_ef_search(current_ef, node_count);
+    }
+
+    if policy.max_attempts > 0 && results.len() >= top_k && top_k <= MAX_CACHED_SIGNATURE_LEN {
+        state
+            .signature_cache
+            .insert(query_signature_key, &results, top_k);
+    }
+    state.set_attempts(attempt);
+    Ok(results)
+}
+
+fn search_level_greedy_and_base(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    level_count: usize,
+    search_context: &mut SearchContext<'_>,
+    ef_search: u32,
+) -> Result<Vec<SearchResult>, SearchError> {
+    let mut enterpoint = graph.enterpoint().ok_or(SearchError::MissingEnterpoint)?;
     for level_index in (1..level_count).rev() {
         let level = u8::try_from(level_index).map_err(|_| SearchError::CapacityOverflow {
             context: "level index conversion",
             value: level_index,
         })?;
-        enterpoint = greedy_search_level(graph, vectors, level, enterpoint, &mut search_context)?;
+        enterpoint = greedy_search_level(graph, vectors, level, enterpoint, search_context)?;
     }
 
     let candidates = search_base_level(
         graph.level(0)?,
         vectors,
         enterpoint,
-        config.ef_search_usize(),
-        &mut search_context,
+        ef_search as usize,
+        search_context,
     )?;
 
     let mut results = Vec::new();
@@ -168,9 +612,65 @@ pub fn search_with_deleted(
         });
     }
     results.sort_by(compare_results);
-    results.truncate(top_k);
-
     Ok(results)
+}
+
+fn exact_rerank(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    search_context: &mut SearchContext<'_>,
+    baseline: &[SearchResult],
+    neighbor_lookahead: usize,
+) -> Result<Vec<SearchResult>, SearchError> {
+    if baseline.is_empty() || neighbor_lookahead == 0 {
+        return Ok(baseline.to_vec());
+    }
+
+    let base = graph.level(0)?;
+    let cap = baseline
+        .len()
+        .saturating_mul(neighbor_lookahead.saturating_add(1))
+        .max(1);
+    let mut candidate_nodes: HashSet<NodeId> = HashSet::with_capacity(cap);
+    for item in baseline {
+        candidate_nodes.insert(item.node);
+        if candidate_nodes.len() >= cap {
+            break;
+        }
+
+        let neighbors = base.active_neighbors(item.node)?;
+        for neighbor in neighbors.into_iter().take(neighbor_lookahead) {
+            candidate_nodes.insert(neighbor);
+            if candidate_nodes.len() >= cap {
+                break;
+            }
+        }
+        if candidate_nodes.len() >= cap {
+            break;
+        }
+    }
+
+    let mut reranked = Vec::with_capacity(candidate_nodes.len());
+    for node in candidate_nodes {
+        if is_deleted(search_context.deleted_bitmap, node)? {
+            continue;
+        }
+
+        let distance = cosine_distance_to_node(
+            vectors,
+            node,
+            search_context.query,
+            search_context.query_norm_squared,
+            search_context.scratch,
+        )?;
+        reranked.push(SearchResult {
+            node,
+            score: (1.0 - distance).max(0.0),
+        });
+    }
+
+    reranked.sort_by(compare_results);
+    Ok(reranked)
 }
 
 const fn validate_level_count(graph: &FlatGraph) -> Result<(), SearchError> {

@@ -1,13 +1,14 @@
 //! Integration tests for `P04.M2` baseline search behavior.
 
-use hnsw_rs::prelude::{DistCosine, Hnsw};
 use semantic_code_dfrr_hnsw::{
-    DfrrConfig, DfrrSearchConfig, FlatGraph, Float32Vectors, LevelGraph, NodeId, SearchResult,
-    SnapshotFiles, VectorStoreFormat, build_graph, search, write_f32_snapshot,
+    DfrrConfig, DfrrSearchConfig, FlatGraph, Float32Vectors, LevelGraph, NodeId, SearchPolicy,
+    SearchResult, SearchState, SnapshotFiles, VectorStoreFormat, build_graph, search,
+    search_with_deleted_and_state, write_f32_snapshot,
 };
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -41,35 +42,6 @@ fn temp_root() -> PathBuf {
     std::env::temp_dir().join(format!(
         "dfrr_hnsw_p04_m2_integration_{process_id}_{nanos}_{sequence}"
     ))
-}
-
-fn hnsw_rs_top_nodes(
-    vectors: &[Vec<f32>],
-    query: &[f32],
-    top_k: usize,
-    max_neighbors: u32,
-    ef_search: u32,
-) -> Result<Vec<NodeId>, Box<dyn std::error::Error>> {
-    let index = Hnsw::new(
-        usize::try_from(max_neighbors)?,
-        vectors.len().max(1),
-        4,
-        usize::try_from(ef_search)?,
-        DistCosine,
-    );
-    for (node, vector) in vectors.iter().enumerate() {
-        index.insert((vector.as_slice(), node));
-    }
-
-    let requested = top_k.max(1);
-    let mut ids = Vec::new();
-    for neighbour in index.search(query, requested, usize::try_from(ef_search)?) {
-        ids.push(NodeId::try_from(neighbour.d_id)?);
-        if ids.len() == top_k {
-            break;
-        }
-    }
-    Ok(ids)
 }
 
 fn graph_from_snapshot(snapshot: &SnapshotFiles) -> Result<FlatGraph, Box<dyn std::error::Error>> {
@@ -148,22 +120,285 @@ fn result_nodes(results: &[SearchResult]) -> Vec<NodeId> {
     results.iter().map(|result| result.node).collect()
 }
 
+fn exact_top_nodes(
+    vectors: &[Vec<f32>],
+    query: &[f32],
+    top_k: usize,
+) -> Result<Vec<NodeId>, Box<dyn std::error::Error>> {
+    if vectors.is_empty() || query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query_norm = query
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>();
+    if !query_norm.is_finite() || query_norm == 0.0 {
+        return Err("query vector is invalid for cosine distance".into());
+    }
+
+    let mut scored = Vec::with_capacity(vectors.len());
+    for (raw, vector) in vectors.iter().enumerate() {
+        if vector.len() != query.len() {
+            return Err("vector and query dimension mismatch".into());
+        }
+
+        let mut denominator = 0.0_f64;
+        let mut numerator = 0.0_f64;
+        for (left, right) in query.iter().copied().zip(vector.iter().copied()) {
+            numerator += f64::from(left) * f64::from(right);
+            denominator += f64::from(right) * f64::from(right);
+        }
+        if !denominator.is_finite() || denominator == 0.0 {
+            scored.push((NodeId::try_from_usize(raw)?, 1.0_f64));
+            continue;
+        }
+
+        let mut cosine = numerator / (query_norm.sqrt() * denominator.sqrt());
+        cosine = cosine.clamp(-1.0, 1.0);
+        scored.push((NodeId::try_from_usize(raw)?, 1.0 - cosine));
+    }
+
+    scored.sort_by(|left, right| {
+        match left
+            .1
+            .partial_cmp(&right.1)
+            .unwrap_or_else(|| left.1.to_bits().cmp(&right.1.to_bits()))
+        {
+            std::cmp::Ordering::Equal => left.0.as_u32().cmp(&right.0.as_u32()),
+            ordering => ordering,
+        }
+    });
+
+    scored.truncate(top_k.max(1));
+    Ok(scored.into_iter().map(|(node, _)| node).collect())
+}
+
 #[test]
-fn p04_m2_10_search_matches_hnsw_rs_baseline() -> TestResult {
+fn p04_m2_10_search_matches_cosine_exact_top_k() -> TestResult {
     let (graph, vectors, storage) = fixture()?;
     let query = [0.95_f32, 0.06_f32, 0.04_f32];
     let search_config = DfrrSearchConfig::new(12);
     let top_k = 2_usize;
 
-    let expected = hnsw_rs_top_nodes(&vectors, &query, top_k, 8, 12)?;
+    let exact_expected = exact_top_nodes(&vectors, &query, top_k)?;
     let actual = result_nodes(&search(&graph, &storage, &query, top_k, search_config)?);
 
-    assert_eq!(actual, expected, "hnsw_rs baseline mismatch");
+    assert_eq!(
+        actual, exact_expected,
+        "search should match cosine exact top-k"
+    );
     Ok(())
 }
 
 #[test]
-fn p04_m2_11_search_after_snapshot_reload() -> TestResult {
+fn p04_m2_11_search_policy_fast_no_retry() -> TestResult {
+    let (graph, _vectors, storage) = fixture()?;
+    let query = [0.95_f32, 0.06_f32, 0.04_f32];
+    let top_k = 3_usize;
+    let mut state = SearchState::new();
+    let fast = DfrrSearchConfig::new(12).with_policy(SearchPolicy::fast());
+    let fast_first = result_nodes(&search_with_deleted_and_state(
+        &graph, &storage, &query, top_k, fast, None, &mut state,
+    )?);
+    assert_eq!(
+        state.attempts_used(),
+        1,
+        "fast mode should complete exactly one attempt"
+    );
+    assert_eq!(fast_first.len(), top_k);
+
+    let fast_cached = result_nodes(&search_with_deleted_and_state(
+        &graph, &storage, &query, top_k, fast, None, &mut state,
+    )?);
+    assert_eq!(
+        fast_cached, fast_first,
+        "cache should preserve prior query signature"
+    );
+    assert_eq!(
+        state.attempts_used(),
+        0,
+        "cache hit should bypass additional search attempts"
+    );
+    Ok(())
+}
+
+#[test]
+fn p04_m2_12_search_signature_cache_is_session_scoped() -> TestResult {
+    let (graph, _vectors, storage) = fixture()?;
+    let query = [0.95_f32, 0.06_f32, 0.04_f32];
+    let top_k = 2_usize;
+    let mut state = SearchState::with_signature_cache(16, Duration::from_secs(60));
+    let search_config = DfrrSearchConfig::new(12).with_policy(SearchPolicy::fast());
+
+    let first = result_nodes(&search_with_deleted_and_state(
+        &graph,
+        &storage,
+        &query,
+        top_k,
+        search_config,
+        None,
+        &mut state,
+    )?);
+    assert_eq!(state.attempts_used(), 1);
+
+    let second = result_nodes(&search_with_deleted_and_state(
+        &graph,
+        &storage,
+        &query,
+        top_k,
+        search_config,
+        None,
+        &mut state,
+    )?);
+    assert_eq!(second, first);
+    assert_eq!(
+        state.attempts_used(),
+        0,
+        "session cache should reuse signature"
+    );
+    Ok(())
+}
+
+#[test]
+fn p04_m2_13_search_retry_path_is_engaged_for_ambiguous_query() -> TestResult {
+    let vectors = Float32Vectors::from_f32(&[
+        vec![1.0_f32, 0.0_f32],
+        vec![1.0_f32, 0.0_f32],
+        vec![0.999_f32, 0.001_f32],
+        vec![0.990_f32, 0.010_f32],
+        vec![0.0_f32, 1.0_f32],
+        vec![0.5_f32, 0.5_f32],
+        vec![0.2_f32, 0.8_f32],
+        vec![0.6_f32, 0.6_f32],
+    ])?;
+    let config = DfrrConfig {
+        max_neighbors: 4,
+        ef_construction: 8,
+        ef_search: 2,
+        max_levels: 4,
+    };
+    let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+    let _ = build_graph(&mut graph, &vectors, config)?;
+    let query = [1.0_f32, 0.0_f32];
+    let top_k = 2_usize;
+
+    let mut adaptive_policy = SearchPolicy::adaptive();
+    adaptive_policy.ambiguity_margin = 0.999;
+    let ambiguous = DfrrSearchConfig::new(2).with_policy(adaptive_policy);
+    let mut adaptive_state = SearchState::new();
+    let _ = search_with_deleted_and_state(
+        &graph,
+        &vectors,
+        &query,
+        top_k,
+        ambiguous,
+        None,
+        &mut adaptive_state,
+    )?;
+    assert!(
+        adaptive_state.attempts_used() >= 2,
+        "adaptive mode should escalate beyond first attempt on ambiguous query"
+    );
+    assert!(
+        adaptive_state.attempts_used() <= adaptive_policy.max_attempts,
+        "adaptive mode should not exceed configured attempt budget"
+    );
+    Ok(())
+}
+
+#[test]
+fn p04_m2_14_search_policy_mode_budgets_are_respected() -> TestResult {
+    let vectors = Float32Vectors::from_f32(&[
+        vec![1.0_f32, 0.0_f32],
+        vec![1.0_f32, 0.0_f32],
+        vec![0.999_f32, 0.001_f32],
+        vec![0.990_f32, 0.010_f32],
+        vec![0.0_f32, 1.0_f32],
+        vec![0.5_f32, 0.5_f32],
+        vec![0.2_f32, 0.8_f32],
+        vec![0.6_f32, 0.6_f32],
+    ])?;
+    let config = DfrrConfig {
+        max_neighbors: 4,
+        ef_construction: 8,
+        ef_search: 2,
+        max_levels: 4,
+    };
+    let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+    let _ = build_graph(&mut graph, &vectors, config)?;
+    let query = [1.0_f32, 0.0_f32];
+    let top_k = 2_usize;
+
+    let mut fast_state = SearchState::new();
+    let fast = DfrrSearchConfig::new(2).with_policy(SearchPolicy::fast());
+    let _ = search_with_deleted_and_state(
+        &graph,
+        &vectors,
+        &query,
+        top_k,
+        fast,
+        None,
+        &mut fast_state,
+    )?;
+    assert_eq!(
+        fast_state.attempts_used(),
+        SearchPolicy::fast().max_attempts
+    );
+
+    let mut balanced = SearchPolicy::balanced();
+    balanced.ambiguity_margin = 0.999;
+    let mut balanced_state = SearchState::new();
+    let balanced_config = DfrrSearchConfig::new(2).with_policy(balanced);
+    let _ = search_with_deleted_and_state(
+        &graph,
+        &vectors,
+        &query,
+        top_k,
+        balanced_config,
+        None,
+        &mut balanced_state,
+    )?;
+    assert!(balanced_state.attempts_used() >= 2);
+    assert!(balanced_state.attempts_used() <= balanced.max_attempts);
+
+    let mut adaptive = SearchPolicy::adaptive();
+    adaptive.ambiguity_margin = 0.999;
+    let mut adaptive_state = SearchState::new();
+    let adaptive_config = DfrrSearchConfig::new(2).with_policy(adaptive);
+    let _ = search_with_deleted_and_state(
+        &graph,
+        &vectors,
+        &query,
+        top_k,
+        adaptive_config,
+        None,
+        &mut adaptive_state,
+    )?;
+    assert!(adaptive_state.attempts_used() >= 2);
+    assert!(adaptive_state.attempts_used() <= adaptive.max_attempts);
+
+    let mut exact = SearchPolicy::exact();
+    exact.ambiguity_margin = 0.0;
+    let mut exact_state = SearchState::new();
+    let exact_config = DfrrSearchConfig::new(2).with_policy(exact);
+    let _ = search_with_deleted_and_state(
+        &graph,
+        &vectors,
+        &query,
+        top_k,
+        exact_config,
+        None,
+        &mut exact_state,
+    )?;
+    assert!(exact_state.attempts_used() >= 2);
+    assert!(exact_state.attempts_used() <= exact.max_attempts);
+
+    Ok(())
+}
+
+#[test]
+fn p04_m2_15_search_after_snapshot_reload() -> TestResult {
     let (graph, _vector_rows, storage) = fixture()?;
     let query = [0.95_f32, 0.06_f32, 0.04_f32];
     let search_config = DfrrSearchConfig::new(12);

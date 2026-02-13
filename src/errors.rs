@@ -379,6 +379,12 @@ pub enum SearchError {
     /// Search index does not have an enterpoint.
     #[error("search index is missing a graph enterpoint")]
     MissingEnterpoint,
+    /// Search policy must request at least one attempt.
+    #[error("search attempts must be at least 1, found {value}")]
+    InvalidSearchAttempts {
+        /// Policy attempts value.
+        value: u8,
+    },
     /// Optional deleted node bitmap did not match index node count.
     #[error("invalid deleted bitmap length: expected {expected}, found {found}")]
     InvalidDeletedBitmapLength {

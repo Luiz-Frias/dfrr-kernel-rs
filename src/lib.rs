@@ -32,7 +32,10 @@ pub use errors::{
 };
 pub use graph::{FlatGraph, LevelGraph};
 pub use mmap::{MmapBytes, MmapGraph};
-pub use search::{DfrrSearchConfig, SearchResult, search, search_with_deleted};
+pub use search::{
+    DfrrSearchConfig, SearchMode, SearchPolicy, SearchResult, SearchState, search,
+    search_with_deleted, search_with_deleted_and_state,
+};
 pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
     VECTORS_FILE_NAME, write_f32_snapshot, write_quantized_snapshot,
