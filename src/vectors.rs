@@ -128,6 +128,12 @@ impl QuantizedVectors {
         })
     }
 
+    /// Borrow raw quantized payload bytes for snapshot persistence.
+    #[must_use]
+    pub fn snapshot_payload(&self) -> &[u8] {
+        &self.quantized
+    }
+
     /// Append one vector to the store by quantizing with existing params.
     pub fn add_vector(&mut self, vector: &[f32]) -> Result<NodeId, VectorStoreError> {
         if vector.len() != self.dimension {
@@ -282,6 +288,32 @@ impl Float32Vectors {
         let node = NodeId::try_from_usize(self.len())?;
         self.vectors.extend_from_slice(vector);
         Ok(node)
+    }
+
+    /// Return structured metadata for serialization and checkpoints.
+    pub fn metadata(&self) -> Result<VectorStoreMetadata, VectorStoreError> {
+        let vector_count = self.len_u32()?;
+        let dimension = u32::try_from(self.dimension).map_err(|_| {
+            VectorStoreError::DimensionConversionOverflow {
+                value: self.dimension,
+            }
+        })?;
+        Ok(VectorStoreMetadata {
+            format: VectorStoreFormat::F32,
+            dimension,
+            vector_count,
+            payload_bytes: (self.vectors.len() * 4) as u64,
+        })
+    }
+
+    /// Borrow contiguous payload bytes encoded as little-endian f32 for snapshots.
+    #[must_use]
+    pub fn snapshot_payload(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(self.vectors.len() * 4);
+        for value in &self.vectors {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload
     }
 
     fn vector_slice_f32(&self, node: NodeId) -> Result<&[f32], VectorStoreError> {

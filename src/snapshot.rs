@@ -1,33 +1,676 @@
-//! Snapshot manifest skeleton for DFRR persistence.
+//! DFRR snapshot manifest and persistence helpers.
 
+use crate::errors::SnapshotError;
+use crate::graph::FlatGraph;
+use crate::mmap::MmapBytes;
+use crate::vectors::{Float32Vectors, QuantizedVectors, VectorStoreFormat};
+use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-/// Current experimental DFRR snapshot version.
+/// File name for serialized manifest.
+pub const MANIFEST_FILE_NAME: &str = "manifest.json";
+
+/// File name for serialized graph adjacency rows.
+pub const GRAPH_FILE_NAME: &str = "graph.bin";
+
+/// File name for serialized vector payload.
+pub const VECTORS_FILE_NAME: &str = "vectors.bin";
+
+/// Current experimental DFRR snapshot format version.
 pub const DFRR_SNAPSHOT_VERSION: u32 = 1;
 
-/// Minimal snapshot manifest metadata.
+/// Snapshot manifest persisted beside `graph.bin` and `vectors.bin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotManifest {
-    /// Snapshot format version.
+    /// Format version for the snapshot schema.
     pub version: u32,
-    /// Vector dimensionality.
+    /// Vector dimensionality used by all stored vectors.
     pub dimension: u32,
-    /// Number of nodes in the graph.
+    /// Total node count represented by both graph and vectors.
     pub node_count: u32,
-    /// Graph max neighbors (`M`).
+    /// Maximum neighbors per node in each level.
     pub max_neighbors: u32,
+    /// Number of graph levels.
+    pub level_count: u32,
+    /// Number of vectors in payload.
+    pub vector_count: u32,
+    /// Encoding of vector payload.
+    pub vector_format: VectorStoreFormat,
+    /// Exact size in bytes of `graph.bin`.
+    pub graph_bytes: u64,
+    /// Exact size in bytes of `vectors.bin`.
+    pub vector_bytes: u64,
+    /// CRC32 checksum over `graph.bin`.
+    pub graph_crc32: u32,
+    /// CRC32 checksum over `vectors.bin`.
+    pub vector_crc32: u32,
 }
 
 impl SnapshotManifest {
-    /// Create a new manifest with the current version.
-    #[must_use]
-    pub const fn new(dimension: u32, node_count: u32, max_neighbors: u32) -> Self {
-        Self {
-            version: DFRR_SNAPSHOT_VERSION,
-            dimension,
-            node_count,
-            max_neighbors,
+    /// Validate manifest invariants before attempting I/O.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        if self.version != DFRR_SNAPSHOT_VERSION {
+            return Err(SnapshotError::VersionMismatch {
+                expected: DFRR_SNAPSHOT_VERSION,
+                found: self.version,
+            });
         }
+
+        if self.node_count == 0 {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: "node_count must be greater than zero".to_string(),
+            });
+        }
+
+        if self.max_neighbors == 0 {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: "max_neighbors must be greater than zero".to_string(),
+            });
+        }
+
+        if self.level_count == 0 {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: "level_count must be greater than zero".to_string(),
+            });
+        }
+
+        if self.vector_count == 0 {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: "vector_count must be greater than zero".to_string(),
+            });
+        }
+
+        if self.dimension == 0 {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: "dimension must be greater than zero".to_string(),
+            });
+        }
+
+        if self.node_count != self.vector_count {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: "node_count and vector_count must match".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Resolved snapshot artifact paths.
+#[derive(Debug, Clone)]
+pub struct SnapshotPaths {
+    /// Snapshot root directory.
+    pub root: PathBuf,
+    /// Path to `manifest.json`.
+    pub manifest: PathBuf,
+    /// Path to `graph.bin`.
+    pub graph: PathBuf,
+    /// Path to `vectors.bin`.
+    pub vectors: PathBuf,
+}
+
+impl SnapshotPaths {
+    /// Build concrete paths under a root directory.
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref().to_path_buf();
+        Self {
+            manifest: root.join(MANIFEST_FILE_NAME),
+            graph: root.join(GRAPH_FILE_NAME),
+            vectors: root.join(VECTORS_FILE_NAME),
+            root,
+        }
+    }
+}
+
+/// Snapshot artifact payloads mapped from disk.
+pub struct SnapshotFiles {
+    /// Parsed manifest.
+    pub manifest: SnapshotManifest,
+    /// Paths used to open this snapshot.
+    pub paths: SnapshotPaths,
+    /// Mapped graph payload bytes.
+    pub graph: MmapBytes,
+    /// Mapped vector payload bytes.
+    pub vectors: MmapBytes,
+}
+
+impl SnapshotFiles {
+    /// Open and validate a snapshot directory.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+        let paths = SnapshotPaths::new(root);
+        let manifest = read_manifest(&paths.manifest)?;
+        manifest.validate()?;
+
+        let graph = MmapBytes::open_readonly(&paths.graph, manifest.graph_bytes)?;
+        let vectors = MmapBytes::open_readonly(&paths.vectors, manifest.vector_bytes)?;
+
+        validate_manifest_payload_geometry(&manifest, graph.as_slice(), vectors.as_slice())?;
+        validate_graph_crc(&paths.graph, &manifest, graph.as_slice())?;
+        validate_vectors_crc(&paths.vectors, &manifest, vectors.as_slice())?;
+
+        Ok(Self {
+            manifest,
+            paths,
+            graph,
+            vectors,
+        })
+    }
+
+    /// Parse graph payload as little-endian `u32` values.
+    pub fn graph_as_u32s(&self) -> Result<Vec<u32>, SnapshotError> {
+        decode_graph_u32s(self.graph.as_slice())
+    }
+
+    /// Borrow vector payload bytes.
+    #[must_use]
+    pub fn vector_payload(&self) -> &[u8] {
+        self.vectors.as_slice()
+    }
+}
+
+/// Build graph adjacency payload and checksum from a flat graph.
+pub fn write_quantized_snapshot(
+    root: impl AsRef<Path>,
+    graph: &FlatGraph,
+    vectors: &QuantizedVectors,
+) -> Result<SnapshotManifest, SnapshotError> {
+    let (node_count, level_count, max_neighbors, graph_payload) = graph_layout_from_flat(graph)?;
+    let vector_payload = vectors.snapshot_payload();
+    let vector_metadata = vectors.metadata()?;
+
+    let manifest = build_manifest(ManifestSpec {
+        node_count,
+        level_count,
+        max_neighbors,
+        vector_count: vector_metadata.vector_count,
+        vector_format: vector_metadata.format,
+        dimension: vector_metadata.dimension,
+        graph_bytes: graph_payload_len(&graph_payload)?,
+        graph_crc32: crc32(&graph_payload),
+        vector_crc32: crc32(vector_payload),
+        vector_bytes: vector_metadata.payload_bytes,
+    })?;
+
+    write_snapshot_files(root.as_ref(), &graph_payload, vector_payload, &manifest)?;
+    Ok(manifest)
+}
+
+/// Build graph + vector payload snapshot for native f32 vectors.
+pub fn write_f32_snapshot(
+    root: impl AsRef<Path>,
+    graph: &FlatGraph,
+    vectors: &Float32Vectors,
+) -> Result<SnapshotManifest, SnapshotError> {
+    let (node_count, level_count, max_neighbors, graph_payload) = graph_layout_from_flat(graph)?;
+    let vector_payload = vectors.snapshot_payload();
+    let vector_metadata = vectors.metadata()?;
+
+    let manifest = build_manifest(ManifestSpec {
+        node_count,
+        level_count,
+        max_neighbors,
+        vector_count: vector_metadata.vector_count,
+        vector_format: vector_metadata.format,
+        dimension: vector_metadata.dimension,
+        graph_bytes: graph_payload_len(&graph_payload)?,
+        graph_crc32: crc32(&graph_payload),
+        vector_crc32: crc32(&vector_payload),
+        vector_bytes: vector_metadata.payload_bytes,
+    })?;
+
+    write_snapshot_files(root.as_ref(), &graph_payload, &vector_payload, &manifest)?;
+    Ok(manifest)
+}
+
+fn write_snapshot_files(
+    root: &Path,
+    graph_payload: &[u8],
+    vector_payload: &[u8],
+    manifest: &SnapshotManifest,
+) -> Result<(), SnapshotError> {
+    let paths = SnapshotPaths::new(root);
+    validate_manifest_payload_geometry(manifest, graph_payload, vector_payload)?;
+
+    write_file(&paths.graph, graph_payload)?;
+    write_file(&paths.vectors, vector_payload)?;
+    write_manifest(&paths.manifest, manifest)?;
+
+    Ok(())
+}
+
+fn graph_payload_len(payload: &[u8]) -> Result<u64, SnapshotError> {
+    u64::try_from(payload.len()).map_err(|_| SnapshotError::SizeOverflow {
+        node_count: 0,
+        level_count: 0,
+        max_neighbors: 0,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ManifestSpec {
+    node_count: u32,
+    level_count: u32,
+    max_neighbors: u32,
+    vector_count: u32,
+    vector_format: VectorStoreFormat,
+    dimension: u32,
+    graph_bytes: u64,
+    graph_crc32: u32,
+    vector_crc32: u32,
+    vector_bytes: u64,
+}
+
+fn build_manifest(spec: ManifestSpec) -> Result<SnapshotManifest, SnapshotError> {
+    let manifest = SnapshotManifest {
+        version: DFRR_SNAPSHOT_VERSION,
+        dimension: spec.dimension,
+        node_count: spec.node_count,
+        max_neighbors: spec.max_neighbors,
+        level_count: spec.level_count,
+        vector_count: spec.vector_count,
+        vector_format: spec.vector_format,
+        graph_bytes: spec.graph_bytes,
+        vector_bytes: spec.vector_bytes,
+        graph_crc32: spec.graph_crc32,
+        vector_crc32: spec.vector_crc32,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn validate_graph_crc(
+    path: &Path,
+    manifest: &SnapshotManifest,
+    bytes: &[u8],
+) -> Result<(), SnapshotError> {
+    let found = crc32(bytes);
+    if found != manifest.graph_crc32 {
+        return Err(SnapshotError::ChecksumMismatch {
+            path: path.to_path_buf(),
+            expected: manifest.graph_crc32,
+            found,
+        });
+    }
+    Ok(())
+}
+
+fn validate_vectors_crc(
+    path: &Path,
+    manifest: &SnapshotManifest,
+    bytes: &[u8],
+) -> Result<(), SnapshotError> {
+    let found = crc32(bytes);
+    if found != manifest.vector_crc32 {
+        return Err(SnapshotError::ChecksumMismatch {
+            path: path.to_path_buf(),
+            expected: manifest.vector_crc32,
+            found,
+        });
+    }
+    Ok(())
+}
+
+fn validate_manifest_payload_geometry(
+    manifest: &SnapshotManifest,
+    graph_bytes: &[u8],
+    vector_payload: &[u8],
+) -> Result<(), SnapshotError> {
+    validate_graph_geometry(manifest, graph_bytes)?;
+    validate_vector_geometry(manifest, vector_payload)?;
+    Ok(())
+}
+
+fn decode_graph_u32s(raw: &[u8]) -> Result<Vec<u32>, SnapshotError> {
+    if !raw.len().is_multiple_of(4) {
+        return Err(SnapshotError::InvalidFileFormat {
+            path: PathBuf::from(GRAPH_FILE_NAME),
+            reason: "graph payload must be a multiple of 4 bytes".to_string(),
+        });
+    }
+
+    let mut values = Vec::with_capacity(raw.len() / 4);
+    for chunk in raw.chunks_exact(4) {
+        let bytes = <[u8; 4]>::try_from(chunk).map_err(|_| SnapshotError::InvalidFileFormat {
+            path: PathBuf::from(GRAPH_FILE_NAME),
+            reason: "invalid graph chunk length".to_string(),
+        })?;
+        values.push(u32::from_le_bytes(bytes));
+    }
+    Ok(values)
+}
+
+fn validate_graph_geometry(
+    manifest: &SnapshotManifest,
+    graph_payload: &[u8],
+) -> Result<(), SnapshotError> {
+    if graph_payload.len() as u64 != manifest.graph_bytes {
+        return Err(SnapshotError::SizeMismatch {
+            path: PathBuf::from(GRAPH_FILE_NAME),
+            expected: manifest.graph_bytes,
+            found: graph_payload.len() as u64,
+        });
+    }
+
+    let expected_slots = multiply_with_overflow(
+        manifest.node_count,
+        manifest.level_count,
+        manifest.max_neighbors,
+    )
+    .ok_or(SnapshotError::IndexArithmeticOverflow {
+        node_count: manifest.node_count,
+        level_count: manifest.level_count,
+        max_neighbors: manifest.max_neighbors,
+    })?;
+
+    let expected_bytes = checked_u64_mul_u32_rhs(expected_slots, 4)?;
+    if expected_bytes != manifest.graph_bytes {
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: format!(
+                "graph_bytes is {manifest_bytes} but expected {expected_bytes} from node_count×level_count×max_neighbors×4",
+                manifest_bytes = manifest.graph_bytes,
+                expected_bytes = expected_bytes,
+            ),
+        });
+    }
+
+    let graph_slots =
+        u64::try_from(graph_payload.len() / 4).map_err(|_| SnapshotError::SizeOverflow {
+            node_count: manifest.node_count,
+            level_count: manifest.level_count,
+            max_neighbors: manifest.max_neighbors,
+        })?;
+    if graph_slots != expected_slots {
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: format!("graph payload has {graph_slots} slots, expected {expected_slots}"),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_vector_geometry(
+    manifest: &SnapshotManifest,
+    vector_payload: &[u8],
+) -> Result<(), SnapshotError> {
+    if vector_payload.len() as u64 != manifest.vector_bytes {
+        return Err(SnapshotError::SizeMismatch {
+            path: PathBuf::from(VECTORS_FILE_NAME),
+            expected: manifest.vector_bytes,
+            found: vector_payload.len() as u64,
+        });
+    }
+
+    let expected_bytes = match manifest.vector_format {
+        VectorStoreFormat::Sq8 => checked_u64_mul_u32(manifest.vector_count, manifest.dimension),
+        VectorStoreFormat::F32 => checked_u64_mul_u32(manifest.vector_count, manifest.dimension)
+            .and_then(|raw| raw.checked_mul(4)),
+    }
+    .ok_or(SnapshotError::SizeOverflow {
+        node_count: manifest.node_count,
+        level_count: manifest.level_count,
+        max_neighbors: manifest.max_neighbors,
+    })?;
+
+    if expected_bytes != manifest.vector_bytes {
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: format!(
+                "vector_bytes is {manifest_bytes} but expected {expected_bytes} from vector metadata",
+                manifest_bytes = manifest.vector_bytes,
+                expected_bytes = expected_bytes,
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+fn graph_layout_from_flat(graph: &FlatGraph) -> Result<(u32, u32, u32, Vec<u8>), SnapshotError> {
+    let level_count =
+        u32::try_from(graph.level_count()).map_err(|_| SnapshotError::SizeOverflow {
+            node_count: 0,
+            level_count: 0,
+            max_neighbors: 0,
+        })?;
+    let base = graph.level(0)?;
+    let max_neighbors = base.max_neighbors();
+    let node_count =
+        u32::try_from(base.node_count()).map_err(|_| SnapshotError::NodeCountOverflow {
+            value: base.node_count(),
+        })?;
+
+    let level_count_usize =
+        usize::try_from(level_count).map_err(|_| SnapshotError::SizeOverflow {
+            node_count,
+            level_count,
+            max_neighbors,
+        })?;
+
+    for level in 0..level_count_usize {
+        let level = u8::try_from(level).map_err(|_| SnapshotError::SizeOverflow {
+            node_count,
+            level_count,
+            max_neighbors,
+        })?;
+        let layer = graph.level(level)?;
+        if layer.max_neighbors() != max_neighbors {
+            return Err(SnapshotError::InconsistentLayout {
+                message: "all levels must use the same max_neighbors".to_string(),
+            });
+        }
+
+        if layer.node_count()
+            != usize::try_from(node_count).map_err(|_| SnapshotError::NodeCountOverflow {
+                value: layer.node_count(),
+            })?
+        {
+            return Err(SnapshotError::InconsistentLayout {
+                message: "all levels must have the same node count".to_string(),
+            });
+        }
+    }
+
+    let mut payload = Vec::new();
+    for level in &graph.levels {
+        for raw in &level.adjacency {
+            payload.extend_from_slice(&raw.to_le_bytes());
+        }
+    }
+
+    let graph_slots = multiply_with_overflow(node_count, level_count, max_neighbors).ok_or(
+        SnapshotError::IndexArithmeticOverflow {
+            node_count,
+            level_count,
+            max_neighbors,
+        },
+    )?;
+    let expected_len = checked_u64_mul_u32_rhs(graph_slots, 4)?;
+    let payload_len = u64::try_from(payload.len()).map_err(|_| SnapshotError::SizeOverflow {
+        node_count,
+        level_count,
+        max_neighbors,
+    })?;
+    if payload_len != expected_len {
+        return Err(SnapshotError::SizeMismatch {
+            path: PathBuf::from(GRAPH_FILE_NAME),
+            expected: expected_len,
+            found: payload_len,
+        });
+    }
+
+    Ok((node_count, level_count, max_neighbors, payload))
+}
+
+fn checked_u64_mul_u32(lhs: u32, rhs: u32) -> Option<u64> {
+    u64::from(lhs).checked_mul(u64::from(rhs))
+}
+
+fn multiply_with_overflow(a: u32, b: u32, c: u32) -> Option<u64> {
+    u64::from(a)
+        .checked_mul(u64::from(b))?
+        .checked_mul(u64::from(c))
+}
+
+fn checked_u64_mul_u32_rhs(lhs: u64, rhs: u32) -> Result<u64, SnapshotError> {
+    lhs.checked_mul(u64::from(rhs))
+        .ok_or(SnapshotError::SizeOverflow {
+            node_count: 0,
+            level_count: 0,
+            max_neighbors: 0,
+        })
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut hasher = Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| SnapshotError::CreateFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let mut file = File::create(path).map_err(|source| SnapshotError::CreateFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.write_all(bytes)
+        .map_err(|source| SnapshotError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.sync_all().map_err(|source| SnapshotError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    Ok(())
+}
+
+fn read_manifest(path: &Path) -> Result<SnapshotManifest, SnapshotError> {
+    let raw = fs::read(path).map_err(|source| SnapshotError::OpenFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_slice(&raw).map_err(|source| SnapshotError::InvalidManifest {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn write_manifest(path: &Path, manifest: &SnapshotManifest) -> Result<(), SnapshotError> {
+    let bytes =
+        serde_json::to_vec_pretty(manifest).map_err(|source| SnapshotError::InvalidManifest {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    write_file(path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root() -> PathBuf {
+        let mut path = std::env::temp_dir();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        path.push(format!("dfrr_hnsw_snapshot_test_{now}"));
+        path
+    }
+
+    #[test]
+    fn p03_m4_09_manifest_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = SnapshotManifest {
+            version: DFRR_SNAPSHOT_VERSION,
+            dimension: 3,
+            node_count: 2,
+            max_neighbors: 4,
+            level_count: 1,
+            vector_count: 2,
+            vector_format: VectorStoreFormat::Sq8,
+            graph_bytes: 16,
+            vector_bytes: 8,
+            graph_crc32: 1,
+            vector_crc32: 1,
+        };
+
+        let root = temp_root();
+        fs::create_dir_all(&root)?;
+        let manifest_path = root.join(MANIFEST_FILE_NAME);
+        write_manifest(&manifest_path, &manifest)?;
+        let loaded = read_manifest(&manifest_path)?;
+        assert_eq!(loaded, manifest);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn p03_m4_10_snapshot_size_validation_rejects_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut graph = FlatGraph::new(1, 4)?;
+        graph.add_node()?;
+        let vectors = QuantizedVectors::from_f32(&[[1.0_f32, 0.0, -1.0]])?;
+        let root = temp_root();
+        let manifest = SnapshotManifest {
+            version: DFRR_SNAPSHOT_VERSION,
+            dimension: 3,
+            node_count: 1,
+            max_neighbors: 4,
+            level_count: 1,
+            vector_count: 1,
+            vector_format: VectorStoreFormat::Sq8,
+            graph_bytes: 16,
+            vector_bytes: 3,
+            graph_crc32: 1,
+            vector_crc32: 1,
+        };
+        write_manifest(&root.join(MANIFEST_FILE_NAME), &manifest)?;
+        write_file(&root.join(GRAPH_FILE_NAME), &[0_u8, 1_u8, 2_u8])?;
+        write_file(&root.join(VECTORS_FILE_NAME), vectors.snapshot_payload())?;
+
+        let result = SnapshotFiles::open(root);
+        assert!(matches!(result, Err(SnapshotError::SizeMismatch { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn p03_m4_11_snapshot_roundtrip_with_quantized_vectors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut graph = FlatGraph::new(2, 4)?;
+        let node0 = graph.add_node()?;
+        let node1 = graph.add_node()?;
+        graph.level_mut(0)?.set_neighbor(node0, 0, Some(node1))?;
+
+        let store = QuantizedVectors::from_f32(&[
+            vec![0.1_f32, 0.2_f32, 0.3_f32],
+            vec![0.4_f32, 0.5_f32, 0.6_f32],
+        ])?;
+        let root = temp_root();
+        let manifest = write_quantized_snapshot(&root, &graph, &store)?;
+
+        assert_eq!(manifest.version, DFRR_SNAPSHOT_VERSION);
+        assert_eq!(manifest.node_count, 2);
+
+        let snapshot = SnapshotFiles::open(&root)?;
+        assert_eq!(snapshot.manifest.graph_bytes, manifest.graph_bytes);
+        assert_eq!(snapshot.graph_as_u32s()?.len(), 2 * 2 * 4);
+        assert_eq!(
+            snapshot.vector_payload().len(),
+            manifest.vector_bytes as usize
+        );
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

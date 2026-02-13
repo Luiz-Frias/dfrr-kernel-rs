@@ -100,6 +100,14 @@ pub enum GraphError {
 /// Snapshot I/O and format errors for DFRR persistence.
 #[derive(Debug, Error)]
 pub enum SnapshotError {
+    /// Snapshot runtime/version mismatch.
+    #[error("unsupported snapshot version {found}, expected {expected}")]
+    VersionMismatch {
+        /// Expected version.
+        expected: u32,
+        /// Observed version.
+        found: u32,
+    },
     /// Failed to open a file.
     #[error("failed to open snapshot file: {path}")]
     OpenFile {
@@ -137,12 +145,99 @@ pub enum SnapshotError {
         #[source]
         source: io::Error,
     },
-    /// Snapshot version is unknown.
-    #[error("unsupported DFRR snapshot version: {found}")]
-    UnsupportedVersion {
-        /// Version read from snapshot manifest.
+    /// Snapshot manifest cannot be parsed.
+    #[error("invalid snapshot manifest at {path}: {source}")]
+    InvalidManifest {
+        /// Manifest path that failed parsing.
+        path: PathBuf,
+        /// Parse error text.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Snapshot manifest contains invalid geometry fields.
+    #[error("invalid snapshot manifest layout: {reason}")]
+    InvalidManifestLayout {
+        /// Detail for invalid layout.
+        reason: String,
+    },
+    /// Unexpected file format for snapshot payloads.
+    #[error("invalid snapshot file format at {path}: {reason}")]
+    InvalidFileFormat {
+        /// Path with bad format.
+        path: PathBuf,
+        /// Explanation.
+        reason: String,
+    },
+    /// Failed to create snapshot file.
+    #[error("failed to create snapshot file: {path}")]
+    CreateFile {
+        /// Path that could not be created.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to write snapshot file bytes.
+    #[error("failed to write snapshot file: {path}")]
+    WriteFile {
+        /// Path that could not be written.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// Snapshot payload had inconsistent node layout.
+    #[error("inconsistent snapshot layout: {message}")]
+    InconsistentLayout {
+        /// Explanation.
+        message: String,
+    },
+    /// Node count conversion overflow in snapshot math.
+    #[error("node count overflow while computing snapshot geometry for value {value}")]
+    NodeCountOverflow {
+        /// Raw node count.
+        value: usize,
+    },
+    /// Offset arithmetic overflow in snapshot geometry.
+    #[error(
+        "index arithmetic overflow for node_count={node_count}, level_count={level_count}, max_neighbors={max_neighbors}"
+    )]
+    IndexArithmeticOverflow {
+        /// Node count from manifest.
+        node_count: u32,
+        /// Level count from manifest.
+        level_count: u32,
+        /// Max neighbors from manifest.
+        max_neighbors: u32,
+    },
+    /// Byte-size overflow in snapshot geometry checks.
+    #[error(
+        "size overflow for snapshot geometry with node_count={node_count}, level_count={level_count}, max_neighbors={max_neighbors}"
+    )]
+    SizeOverflow {
+        /// Node count from manifest.
+        node_count: u32,
+        /// Level count from manifest.
+        level_count: u32,
+        /// Max neighbors from manifest.
+        max_neighbors: u32,
+    },
+    /// Checksum mismatch in payload verification.
+    #[error("checksum mismatch for {path}: expected {expected}, found {found}")]
+    ChecksumMismatch {
+        /// File path.
+        path: PathBuf,
+        /// Expected checksum.
+        expected: u32,
+        /// Actual checksum.
         found: u32,
     },
+    /// Graph-layer error while snapshotting.
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+    /// Vector store error while snapshotting.
+    #[error(transparent)]
+    Vectors(#[from] VectorStoreError),
 }
 
 /// Vector storage errors for u8 quantized and f32 vector pathways.

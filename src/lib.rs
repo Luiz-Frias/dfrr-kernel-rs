@@ -24,6 +24,10 @@ pub mod vectors;
 pub use config::DfrrConfig;
 pub use errors::{DfrrConfigError, GraphError, SnapshotError, VectorStoreError};
 pub use graph::{FlatGraph, LevelGraph};
+pub use snapshot::{
+    DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
+    VECTORS_FILE_NAME, write_f32_snapshot, write_quantized_snapshot,
+};
 pub use types::{NodeId, NodeIdError};
 pub use vectors::{
     Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore, VectorStoreFormat,

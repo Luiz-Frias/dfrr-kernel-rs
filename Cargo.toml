@@ -15,4 +15,6 @@ workspace = true
 semantic-code-vector.workspace = true
 memmap2.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
 thiserror.workspace = true
