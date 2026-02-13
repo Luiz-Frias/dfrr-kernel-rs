@@ -96,6 +96,46 @@ pub enum GraphError {
         /// Configured neighbors per node.
         max_neighbors: u32,
     },
+    /// Graph layout arithmetic overflow while computing checked offsets.
+    #[error(
+        "failed to compute graph layout offsets for {context}: node_count={node_count}, level_count={level_count}, max_neighbors={max_neighbors}"
+    )]
+    LayoutArithmeticOverflow {
+        /// Location where arithmetic failed.
+        context: &'static str,
+        /// Graph node count.
+        node_count: u32,
+        /// Number of levels.
+        level_count: u32,
+        /// Neighbors per node.
+        max_neighbors: u32,
+    },
+    /// Safe graph access exceeded the backing payload bounds.
+    #[error("graph access out of bounds: offset={offset}, requested={requested}, total={total}")]
+    GraphOffsetOutOfBounds {
+        /// Byte offset into the mapped payload.
+        offset: usize,
+        /// Byte length requested at offset.
+        requested: usize,
+        /// Total bytes in the payload.
+        total: usize,
+    },
+    /// Graph slot count does not match the mapped payload size.
+    #[error("graph slot count mismatch: expected {expected_slots}, found {found_slots}")]
+    SlotCountMismatch {
+        /// Expected slot count from validated geometry.
+        expected_slots: u64,
+        /// Observed payload-derived slot count.
+        found_slots: u64,
+    },
+    /// Graph node count exceeds configured capacity.
+    #[error("graph node count {node_count} exceeds configured max_nodes {max_nodes}")]
+    MaxNodesExceeded {
+        /// Actual node count on disk.
+        node_count: u32,
+        /// Caller-configured upper bound.
+        max_nodes: u32,
+    },
     /// u32-to-usize conversion overflow on target platform.
     #[error("u32->usize conversion overflow for value {value}")]
     U32ToUsizeOverflow {

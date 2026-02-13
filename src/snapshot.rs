@@ -1,8 +1,8 @@
 //! DFRR snapshot manifest and persistence helpers.
 
-use crate::errors::SnapshotError;
+use crate::errors::{GraphError, SnapshotError};
 use crate::graph::FlatGraph;
-use crate::mmap::MmapBytes;
+use crate::mmap::{MmapBytes, MmapGraph};
 use crate::vectors::{Float32Vectors, QuantizedVectors, VectorStoreFormat};
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,17 @@ impl SnapshotFiles {
             graph,
             vectors,
         })
+    }
+
+    /// Construct a typed graph view over mapped adjacency bytes.
+    pub fn graph_view(&self, max_nodes: u32) -> Result<MmapGraph<'_>, GraphError> {
+        MmapGraph::new(
+            &self.graph,
+            self.manifest.node_count,
+            self.manifest.level_count,
+            self.manifest.max_neighbors,
+            max_nodes,
+        )
     }
 
     /// Parse graph payload as little-endian `u32` values.

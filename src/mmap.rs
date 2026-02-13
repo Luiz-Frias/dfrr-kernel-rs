@@ -1,11 +1,18 @@
-//! Safe read-only mmap wrapper for DFRR snapshot files.
+//! Safe read-only mmap wrappers for DFRR snapshot files.
 //!
-//! This module intentionally isolates mmap-specific `unsafe` operations.
+//! This module isolates mmap-specific `unsafe` work and provides checked graph
+//! view helpers for contiguous adjacency payloads.
 
-use crate::errors::SnapshotError;
+use crate::errors::{GraphError, SnapshotError};
+use crate::graph::EMPTY_NEIGHBOR;
+use crate::types::NodeId;
 use memmap2::{Mmap, MmapOptions};
+use std::convert::TryFrom;
 use std::fs::File;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
+
+const GRAPH_SLOT_BYTES: usize = size_of::<u32>();
 
 /// Read-only mapped bytes owned by RAII.
 #[derive(Debug)]
@@ -35,7 +42,22 @@ impl MmapBytes {
             });
         }
 
+        let validated_len =
+            usize::try_from(metadata.len()).map_err(|_| SnapshotError::SizeMismatch {
+                path: path.clone(),
+                expected: expected_len,
+                found: metadata.len(),
+            })?;
+
         let mmap = map_file_readonly(&file, &path)?;
+        if mmap.len() != validated_len {
+            return Err(SnapshotError::SizeMismatch {
+                path,
+                expected: expected_len,
+                found: u64::try_from(mmap.len()).unwrap_or(u64::MAX),
+            });
+        }
+
         Ok(Self { mmap })
     }
 
@@ -58,6 +80,329 @@ impl MmapBytes {
     }
 }
 
+/// Typed immutable view over a mapped graph payload.
+#[derive(Debug)]
+pub struct MmapGraph<'a> {
+    /// Mapped backing storage containing contiguous `u32` neighbor ids.
+    bytes: &'a MmapBytes,
+    /// Number of configured nodes in the graph payload.
+    node_count: u32,
+    /// Number of levels in this graph.
+    level_count: u8,
+    /// Configured neighbor slots per node.
+    max_neighbors: u32,
+    /// Maximum node count allowed by caller/plan safety envelope.
+    max_nodes: u32,
+    /// Precomputed slots per full level.
+    slots_per_level: usize,
+    /// Cached slot span per node.
+    max_slots_per_node: usize,
+}
+
+impl<'a> MmapGraph<'a> {
+    /// Construct a validated graph view from mapped bytes.
+    pub fn new(
+        bytes: &'a MmapBytes,
+        node_count: u32,
+        level_count: u32,
+        max_neighbors: u32,
+        max_nodes: u32,
+    ) -> Result<Self, GraphError> {
+        if node_count == 0 {
+            return Err(GraphError::InvalidConfig(
+                crate::errors::DfrrConfigError::BelowMinimum {
+                    field: "node_count",
+                    min: 1,
+                    found: u64::from(node_count),
+                },
+            ));
+        }
+        if level_count == 0 {
+            return Err(GraphError::InvalidConfig(
+                crate::errors::DfrrConfigError::BelowMinimum {
+                    field: "level_count",
+                    min: 1,
+                    found: 0,
+                },
+            ));
+        }
+        if max_neighbors == 0 {
+            return Err(GraphError::InvalidConfig(
+                crate::errors::DfrrConfigError::BelowMinimum {
+                    field: "max_neighbors",
+                    min: 1,
+                    found: 0,
+                },
+            ));
+        }
+
+        if max_nodes < node_count {
+            return Err(GraphError::MaxNodesExceeded {
+                node_count,
+                max_nodes,
+            });
+        }
+
+        let level_count_u8 = u8::try_from(level_count).map_err(|_| {
+            GraphError::InvalidConfig(crate::errors::DfrrConfigError::BelowMinimum {
+                field: "level_count",
+                min: 1,
+                found: u64::from(level_count),
+            })
+        })?;
+
+        let max_slots_per_node =
+            usize::try_from(max_neighbors).map_err(|_| GraphError::U32ToUsizeOverflow {
+                value: max_neighbors,
+            })?;
+        let slots_per_level_u64 = multiply_with_overflow(
+            u64::from(node_count),
+            u64::from(max_neighbors),
+            "slots-per-level",
+            node_count,
+            level_count,
+            max_neighbors,
+        )?;
+        let slots_per_level = usize::try_from(slots_per_level_u64).map_err(|_| {
+            GraphError::LayoutArithmeticOverflow {
+                context: "slots-per-level conversion",
+                node_count,
+                level_count,
+                max_neighbors,
+            }
+        })?;
+
+        let slots_per_graph_u64 = multiply_with_overflow(
+            u64::from(level_count),
+            slots_per_level_u64,
+            "graph slots",
+            node_count,
+            level_count,
+            max_neighbors,
+        )?;
+
+        if !bytes.len().is_multiple_of(GRAPH_SLOT_BYTES) {
+            return Err(GraphError::GraphOffsetOutOfBounds {
+                offset: bytes.len(),
+                requested: GRAPH_SLOT_BYTES,
+                total: bytes.len(),
+            });
+        }
+
+        let found_slots = u64::try_from(bytes.len() / GRAPH_SLOT_BYTES).map_err(|_| {
+            GraphError::LayoutArithmeticOverflow {
+                context: "slot count conversion",
+                node_count,
+                level_count,
+                max_neighbors,
+            }
+        })?;
+        if found_slots != slots_per_graph_u64 {
+            return Err(GraphError::SlotCountMismatch {
+                expected_slots: slots_per_graph_u64,
+                found_slots,
+            });
+        }
+
+        Ok(Self {
+            bytes,
+            node_count,
+            level_count: level_count_u8,
+            max_neighbors,
+            max_nodes,
+            slots_per_level,
+            max_slots_per_node,
+        })
+    }
+
+    /// Return configured node count.
+    pub const fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    /// Return configured level count.
+    pub const fn level_count(&self) -> u8 {
+        self.level_count
+    }
+
+    /// Return configured max neighbors.
+    pub const fn max_neighbors(&self) -> u32 {
+        self.max_neighbors
+    }
+
+    /// Return maximum node capacity configured by the caller.
+    pub const fn max_nodes(&self) -> u32 {
+        self.max_nodes
+    }
+
+    /// Number of slots available for one node row.
+    pub const fn slots_per_node(&self) -> usize {
+        self.max_slots_per_node
+    }
+
+    /// Read one slot from a graph node row.
+    pub fn neighbor(
+        &self,
+        level: u8,
+        node: NodeId,
+        slot: u32,
+    ) -> Result<Option<NodeId>, GraphError> {
+        let start = self.row_slot_start(level, node)?;
+        let slot_index = usize::try_from(slot)
+            .map_err(|_| GraphError::U32SlotToUsizeOverflow { value: slot })?;
+        if slot_index >= self.max_slots_per_node {
+            return Err(GraphError::InvalidSlotIndex {
+                slot,
+                max_neighbors: self.max_neighbors,
+            });
+        }
+
+        let raw = self.read_slot(start.checked_add(slot_index).ok_or(
+            GraphError::IndexArithmeticOverflow {
+                node: node.as_u32(),
+                slot: slot_index,
+                max_neighbors: self.max_neighbors,
+            },
+        )?)?;
+
+        if raw == EMPTY_NEIGHBOR {
+            return Ok(None);
+        }
+
+        Ok(Some(NodeId::new(raw)?))
+    }
+
+    /// Read one node row into owned memory for snapshot tests and debug checks.
+    pub fn neighbor_row(&self, level: u8, node: NodeId) -> Result<Vec<u32>, GraphError> {
+        let start = self.row_slot_start(level, node)?;
+        let row_end = start.checked_add(self.max_slots_per_node).ok_or_else(|| {
+            GraphError::LayoutArithmeticOverflow {
+                context: "row slot arithmetic",
+                node_count: self.node_count,
+                level_count: u32::from(self.level_count),
+                max_neighbors: self.max_neighbors,
+            }
+        })?;
+
+        let mut values = Vec::with_capacity(self.max_slots_per_node);
+        for slot in start..row_end {
+            values.push(self.read_slot(slot)?);
+        }
+        Ok(values)
+    }
+
+    fn row_slot_start(&self, level: u8, node: NodeId) -> Result<usize, GraphError> {
+        let level_slots = self.level_offset_slots(level)?;
+        let node_index = node.try_to_usize()?;
+        let node_count =
+            usize::try_from(self.node_count).map_err(|_| GraphError::U32ToUsizeOverflow {
+                value: self.node_count,
+            })?;
+        if node_index >= node_count {
+            return Err(GraphError::InvalidNodeIndex {
+                node: node.as_u32(),
+                node_count: self.node_count,
+            });
+        }
+
+        let row_offset = node_index
+            .checked_mul(self.max_slots_per_node)
+            .ok_or_else(|| GraphError::IndexArithmeticOverflow {
+                node: node.as_u32(),
+                slot: self.max_slots_per_node,
+                max_neighbors: self.max_neighbors,
+            })?;
+        let start = level_slots.checked_add(row_offset).ok_or_else(|| {
+            GraphError::IndexArithmeticOverflow {
+                node: node.as_u32(),
+                slot: self.max_slots_per_node,
+                max_neighbors: self.max_neighbors,
+            }
+        })?;
+
+        debug_assert!(node_index < node_count);
+        debug_assert!(start < self.total_slots());
+        Ok(start)
+    }
+
+    fn level_offset_slots(&self, level: u8) -> Result<usize, GraphError> {
+        if level >= self.level_count {
+            return Err(GraphError::InvalidLevel {
+                level,
+                max_level: self.level_count.saturating_sub(1),
+            });
+        }
+
+        debug_assert!(level < self.level_count);
+        let level_usize = usize::from(level);
+        level_usize
+            .checked_mul(self.slots_per_level)
+            .ok_or(GraphError::IndexArithmeticOverflow {
+                node: 0,
+                slot: 0,
+                max_neighbors: self.max_neighbors,
+            })
+    }
+
+    fn read_slot(&self, slot: usize) -> Result<u32, GraphError> {
+        let byte_offset = slot.checked_mul(GRAPH_SLOT_BYTES).ok_or_else(|| {
+            GraphError::LayoutArithmeticOverflow {
+                context: "slot byte offset",
+                node_count: self.node_count,
+                level_count: u32::from(self.level_count),
+                max_neighbors: self.max_neighbors,
+            }
+        })?;
+
+        let byte_end = byte_offset.checked_add(GRAPH_SLOT_BYTES).ok_or_else(|| {
+            GraphError::LayoutArithmeticOverflow {
+                context: "slot byte end",
+                node_count: self.node_count,
+                level_count: u32::from(self.level_count),
+                max_neighbors: self.max_neighbors,
+            }
+        })?;
+
+        let raw = self
+            .bytes
+            .as_slice()
+            .get(byte_offset..byte_end)
+            .ok_or_else(|| GraphError::GraphOffsetOutOfBounds {
+                offset: byte_offset,
+                requested: GRAPH_SLOT_BYTES,
+                total: self.bytes.len(),
+            })?;
+
+        let raw = <[u8; 4]>::try_from(raw).map_err(|_| GraphError::GraphOffsetOutOfBounds {
+            offset: byte_offset,
+            requested: GRAPH_SLOT_BYTES,
+            total: self.bytes.len(),
+        })?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    const fn total_slots(&self) -> usize {
+        self.level_count as usize * self.slots_per_level
+    }
+}
+
+fn multiply_with_overflow(
+    lhs: u64,
+    rhs: u64,
+    context: &'static str,
+    node_count: u32,
+    level_count: u32,
+    max_neighbors: u32,
+) -> Result<u64, GraphError> {
+    lhs.checked_mul(rhs)
+        .ok_or(GraphError::LayoutArithmeticOverflow {
+            context,
+            node_count,
+            level_count,
+            max_neighbors,
+        })
+}
+
 #[expect(
     unsafe_code,
     reason = "mmap creation requires a single unsafe OS call behind a safe wrapper"
@@ -71,4 +416,86 @@ fn map_file_readonly(file: &File, path: &Path) -> Result<Mmap, SnapshotError> {
         path: PathBuf::from(path),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MmapBytes, MmapGraph};
+    use crate::errors::GraphError;
+    use crate::types::NodeId;
+    use std::io;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_path(prefix: &str) -> std::path::PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_u128, |duration| duration.as_nanos());
+        let process_id = std::process::id();
+        let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "dfrr_mmap_graph_{prefix}_{process_id}_{nanos}_{sequence}.bin"
+        ))
+    }
+
+    fn write_payload(prefix: &str, bytes: &[u8]) -> Result<std::path::PathBuf, io::Error> {
+        let path = temp_path(prefix);
+        let mut file = std::fs::File::create(&path)?;
+        file.write_all(bytes)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn p04_m3_06_mmap_graph_layout_overflow_is_reported() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let bytes = write_payload("empty", &[])?;
+        let mapped = MmapBytes::open_readonly(&bytes, 0)?;
+
+        let result = MmapGraph::new(&mapped, u32::MAX, 3, u32::MAX, u32::MAX);
+        assert!(matches!(
+            result,
+            Err(GraphError::LayoutArithmeticOverflow { .. })
+        ));
+
+        let _ = std::fs::remove_file(&bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn p04_m3_07_mmap_graph_invalid_node_access_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = vec![0_u8; 8];
+        let path = write_payload("invalid_access", &bytes)?;
+        let mapped = MmapBytes::open_readonly(&path, u64::try_from(bytes.len())?)?;
+        let graph = MmapGraph::new(&mapped, 1, 1, 2, u32::MAX)?;
+
+        let bad_node = NodeId::new(2)?;
+        assert!(matches!(
+            graph.neighbor(0, bad_node, 0),
+            Err(GraphError::InvalidNodeIndex { node: 2, .. })
+        ));
+
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn p04_m3_10_neighbor_row_length_remains_constant_for_mapped_graph()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let node_count = 2_u32;
+        let level_count = 3_u32;
+        let max_neighbors = 4_u32;
+        let bytes = vec![0_u8; usize::try_from(node_count * level_count * max_neighbors * 4)?];
+
+        let path = write_payload("row_length", &bytes)?;
+        let mapped = MmapBytes::open_readonly(&path, u64::try_from(bytes.len())?)?;
+        let graph = MmapGraph::new(&mapped, node_count, level_count, max_neighbors, u32::MAX)?;
+
+        let row = graph.neighbor_row(0, NodeId::new(0)?)?;
+        assert_eq!(row.len(), usize::try_from(max_neighbors)?);
+
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
 }

@@ -31,6 +31,7 @@ pub use errors::{
     BuildError, DfrrConfigError, GraphError, SearchError, SnapshotError, VectorStoreError,
 };
 pub use graph::{FlatGraph, LevelGraph};
+pub use mmap::{MmapBytes, MmapGraph};
 pub use search::{DfrrSearchConfig, SearchResult, search, search_with_deleted};
 pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
