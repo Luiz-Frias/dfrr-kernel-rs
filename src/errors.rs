@@ -76,6 +76,16 @@ pub enum GraphError {
         /// Maximum configured slot count.
         max_neighbors: u32,
     },
+    /// Too many neighbors were provided for a single node row.
+    #[error(
+        "neighbor capacity exceeded while writing node row: requested {requested}, max {max_neighbors}"
+    )]
+    NeighborSetOverflow {
+        /// Number of neighbors requested.
+        requested: usize,
+        /// Maximum configured neighbors per node.
+        max_neighbors: u32,
+    },
     /// Row offset arithmetic overflow when mapping flat adjacency.
     #[error("failed to compute adjacency offset for node {node} and slot {slot}")]
     IndexArithmeticOverflow {
@@ -95,6 +105,69 @@ pub enum GraphError {
     /// Graph configuration failed validation.
     #[error("invalid graph configuration: {0}")]
     InvalidConfig(#[from] DfrrConfigError),
+}
+
+/// HNSW build-time errors.
+#[derive(Debug, Error)]
+pub enum BuildError {
+    /// Failed to map a node to a configured level.
+    #[error(
+        "node {node} was assigned level {level} but this build supports only 0..={max_level} levels"
+    )]
+    NodeLevelOutOfBounds {
+        /// Node identifier.
+        node: u32,
+        /// Assigned level for the node.
+        level: u8,
+        /// Maximum configured level index.
+        max_level: u8,
+    },
+    /// Build graph shape does not match requested runtime configuration.
+    #[error("graph level mismatch for build: expected {expected}, found {found}")]
+    LevelCountMismatch {
+        /// Expected level count from configuration.
+        expected: u8,
+        /// Actual level count on `FlatGraph`.
+        found: u8,
+    },
+    /// Build graph shape does not match configuration on a scalar parameter.
+    #[error("build graph layout mismatch for {context}: {found} != {expected}")]
+    GraphLayoutMismatch {
+        /// Field being validated.
+        context: &'static str,
+        /// Actual graph value.
+        found: u32,
+        /// Expected config value.
+        expected: u32,
+    },
+    /// Graph and vector counts do not match at build time.
+    #[error("vector count {vector_count} does not match graph node count {node_count}")]
+    VectorGraphCountMismatch {
+        /// Vector count in the input store.
+        vector_count: u32,
+        /// Current graph node count.
+        node_count: u32,
+    },
+    /// Arithmetic overflow while computing builder working memory sizes.
+    #[error("capacity overflow while {context} with value {value}")]
+    CapacityOverflow {
+        /// Checked operation that failed.
+        context: &'static str,
+        /// Numeric input triggering the overflow path.
+        value: usize,
+    },
+    /// Graph configuration failed validation.
+    #[error("invalid build config: {0}")]
+    InvalidConfig(#[from] DfrrConfigError),
+    /// Invalid node id conversion or range.
+    #[error("invalid node id: {0}")]
+    NodeId(#[from] NodeIdError),
+    /// Build-time graph boundary error.
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+    /// Build-time vector boundary error.
+    #[error(transparent)]
+    VectorStore(#[from] VectorStoreError),
 }
 
 /// Snapshot I/O and format errors for DFRR persistence.

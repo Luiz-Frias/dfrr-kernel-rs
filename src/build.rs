@@ -1,0 +1,675 @@
+//! Deterministic HNSW insertion and baseline edge-trimming logic.
+
+use crate::config::DfrrConfig;
+use crate::errors::BuildError;
+use crate::graph::FlatGraph;
+use crate::types::NodeId;
+use crate::vectors::VectorStore;
+use std::cmp::Ordering;
+
+/// Fixed seed used to produce deterministic node levels for `P04.M1`.
+pub const DEFAULT_LEVEL_SEED: u64 = 0xD4F6_59DE_0A97_2B4F_u64;
+
+/// Result of one complete build pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildResult {
+    node_levels: Vec<u8>,
+}
+
+impl BuildResult {
+    /// Return level assigned to `node` in a given build pass.
+    pub fn node_level(&self, node: NodeId) -> Result<u8, BuildError> {
+        let index = node.try_to_usize()?;
+        self.node_levels
+            .get(index)
+            .copied()
+            .ok_or_else(|| BuildError::NodeLevelOutOfBounds {
+                node: node.as_u32(),
+                level: u8::MAX,
+                max_level: u8::try_from(self.node_levels.len().saturating_sub(1))
+                    .ok()
+                    .unwrap_or(u8::MAX),
+            })
+    }
+
+    /// Access assigned levels for all nodes built so far.
+    #[must_use]
+    pub fn node_levels(&self) -> &[u8] {
+        &self.node_levels
+    }
+}
+
+/// Build an HNSW graph with deterministic level assignment and fixed seed.
+pub fn build_graph(
+    graph: &mut FlatGraph,
+    vectors: &impl VectorStore,
+    config: DfrrConfig,
+) -> Result<BuildResult, BuildError> {
+    let builder = HnswBuilder::new(config)?;
+    builder.build(graph, vectors)
+}
+
+/// Stateful HNSW builder for insert-only graph construction.
+#[derive(Debug, Clone)]
+pub struct HnswBuilder {
+    config: DfrrConfig,
+    level_seed: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    node: NodeId,
+    distance: f32,
+}
+
+impl HnswBuilder {
+    /// Create a builder with milestone default seed.
+    pub fn new(config: DfrrConfig) -> Result<Self, BuildError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            level_seed: DEFAULT_LEVEL_SEED,
+        })
+    }
+
+    /// Override deterministic level seed explicitly.
+    pub fn with_seed(config: DfrrConfig, level_seed: u64) -> Result<Self, BuildError> {
+        config.validate()?;
+        Ok(Self { config, level_seed })
+    }
+
+    /// Build graph and vector payload graph in deterministic order.
+    pub fn build(
+        &self,
+        graph: &mut FlatGraph,
+        vectors: &impl VectorStore,
+    ) -> Result<BuildResult, BuildError> {
+        let expected_levels = usize::from(self.config.max_levels);
+        let expected_neighbors = self.config.max_neighbors;
+
+        if graph.level_count() != expected_levels {
+            return Err(BuildError::LevelCountMismatch {
+                expected: self.config.max_levels,
+                found: u8::try_from(graph.level_count()).map_err(|_| {
+                    BuildError::CapacityOverflow {
+                        context: "graph level count conversion",
+                        value: graph.level_count(),
+                    }
+                })?,
+            });
+        }
+
+        let base_level = graph.level(0)?;
+        if base_level.node_count() != 0 {
+            return Err(BuildError::GraphLayoutMismatch {
+                context: "node_count",
+                found: base_level.node_count().try_into().map_err(|_| {
+                    BuildError::CapacityOverflow {
+                        context: "base level node count conversion",
+                        value: base_level.node_count(),
+                    }
+                })?,
+                expected: 0,
+            });
+        }
+
+        for raw_level in 0..expected_levels {
+            let level = u8::try_from(raw_level).map_err(|_| BuildError::CapacityOverflow {
+                context: "level conversion",
+                value: raw_level,
+            })?;
+            if graph.level(level)?.max_neighbors() != expected_neighbors {
+                return Err(BuildError::GraphLayoutMismatch {
+                    context: "max_neighbors",
+                    found: graph.level(level)?.max_neighbors(),
+                    expected: expected_neighbors,
+                });
+            }
+        }
+
+        let rows = materialize_vectors(vectors)?;
+        let mut node_levels = Vec::with_capacity(rows.len());
+
+        for index in 0..rows.len() {
+            let node = graph.add_node()?;
+            let level = assign_node_level(node, self.config.max_levels, self.level_seed);
+            let max_level = self.config.max_levels.saturating_sub(1);
+            if level > max_level {
+                return Err(BuildError::NodeLevelOutOfBounds {
+                    node: node.as_u32(),
+                    level,
+                    max_level,
+                });
+            }
+            node_levels.push(level);
+
+            if index > 0 {
+                self.insert_node(graph, &rows, index, node, &node_levels)?;
+            }
+
+            let enterpoint = graph
+                .enterpoint()
+                .ok_or_else(|| BuildError::GraphLayoutMismatch {
+                    context: "enterpoint initialization",
+                    found: 0,
+                    expected: node.as_u32(),
+                })?;
+            if node_level(enterpoint, &node_levels)? < level {
+                graph.set_enterpoint(node)?;
+            }
+        }
+
+        if rows.len() != graph.level(0)?.node_count() {
+            return Err(BuildError::VectorGraphCountMismatch {
+                vector_count: rows
+                    .len()
+                    .try_into()
+                    .map_err(|_| BuildError::CapacityOverflow {
+                        context: "vector count conversion",
+                        value: rows.len(),
+                    })?,
+                node_count: graph.level(0)?.node_count_u32()?,
+            });
+        }
+
+        Ok(BuildResult { node_levels })
+    }
+
+    fn insert_node(
+        &self,
+        graph: &mut FlatGraph,
+        rows: &[Vec<f32>],
+        index: usize,
+        node: NodeId,
+        node_levels: &[u8],
+    ) -> Result<(), BuildError> {
+        let node_level = node_level(node, node_levels)?;
+        let max_level = self.config.max_levels.saturating_sub(1);
+        let max_neighbors_usize = max_neighbors_to_usize(self.config.max_neighbors)?;
+
+        let mut entrypoint = graph.enterpoint().ok_or(BuildError::GraphLayoutMismatch {
+            context: "entrypoint lookup",
+            found: 0,
+            expected: node.as_u32(),
+        })?;
+
+        for level in (0..=max_level).rev() {
+            let level_entrypoint =
+                entrypoint_for_level(node_levels, index, level).unwrap_or(entrypoint);
+            entrypoint = greedy_descent(
+                graph,
+                rows,
+                level,
+                level_entrypoint,
+                node,
+                index,
+                node_levels,
+            )?;
+
+            if level > node_level {
+                continue;
+            }
+
+            let mut candidates = search_level(
+                &SearchContext {
+                    graph,
+                    rows,
+                    level,
+                    index,
+                    node_levels,
+                    ef_construction: self.config.ef_construction,
+                },
+                node,
+                entrypoint,
+            )?;
+            keep_best(&mut candidates, max_neighbors_usize);
+            let selected: Vec<NodeId> = candidates.iter().map(|candidate| candidate.node).collect();
+
+            graph.level_mut(level)?.set_neighbors(node, &selected)?;
+            for &neighbor in &selected {
+                let level_graph = graph.level_mut(level)?;
+                keep_bidirectional_neighbors(
+                    level_graph,
+                    neighbor,
+                    node,
+                    rows,
+                    max_neighbors_usize,
+                )?;
+            }
+            if level > 0
+                && let Some(best) = candidates.first()
+            {
+                entrypoint = best.node;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn assign_node_level(node: NodeId, max_levels: u8, seed: u64) -> u8 {
+    let mut state = splitmix64(u64::from(node.as_u32()) ^ seed);
+    let mut level = 0u8;
+    let max = max_levels.saturating_sub(1);
+    while level < max {
+        state = splitmix64(state);
+        if (state & 0x03) != 0 {
+            break;
+        }
+        level += 1;
+    }
+    level
+}
+
+const fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn entrypoint_for_level(node_levels: &[u8], index: usize, level: u8) -> Option<NodeId> {
+    if index == 0 {
+        return None;
+    }
+    for raw in (0..index).rev() {
+        if node_levels.get(raw).copied().unwrap_or_default() >= level {
+            return NodeId::try_from_usize(raw).ok();
+        }
+    }
+    None
+}
+
+fn node_level(node: NodeId, node_levels: &[u8]) -> Result<u8, BuildError> {
+    let index = node.try_to_usize()?;
+    node_levels
+        .get(index)
+        .copied()
+        .ok_or_else(|| BuildError::NodeLevelOutOfBounds {
+            node: node.as_u32(),
+            level: u8::MAX,
+            max_level: max_level_for(node_levels),
+        })
+}
+
+fn node_is_active_for_level(
+    node: NodeId,
+    index: usize,
+    level: u8,
+    node_levels: &[u8],
+) -> Result<bool, BuildError> {
+    let position = node.try_to_usize()?;
+    if position >= index {
+        return Ok(false);
+    }
+    Ok(node_levels.get(position).copied().unwrap_or_default() >= level)
+}
+
+fn max_level_for(node_levels: &[u8]) -> u8 {
+    u8::try_from(node_levels.len().saturating_sub(1))
+        .ok()
+        .unwrap_or(u8::MAX)
+}
+
+fn materialize_vectors(vectors: &impl VectorStore) -> Result<Vec<Vec<f32>>, BuildError> {
+    let mut rows = Vec::with_capacity(vectors.len());
+    let mut scratch = vec![0.0_f32; vectors.dimension()];
+    for raw in 0..vectors.len() {
+        let node = NodeId::try_from_usize(raw)?;
+        vectors.dequantize_into(node, &mut scratch)?;
+        rows.push(scratch.clone());
+    }
+    Ok(rows)
+}
+
+fn max_neighbors_to_usize(max_neighbors: u32) -> Result<usize, BuildError> {
+    usize::try_from(max_neighbors).map_err(|_| BuildError::CapacityOverflow {
+        context: "max_neighbors conversion",
+        value: max_neighbors as usize,
+    })
+}
+
+fn keep_best(candidates: &mut Vec<Candidate>, max_neighbors: usize) {
+    candidates.sort_by(|left, right| compare_candidate(*left, *right));
+    candidates.truncate(max_neighbors);
+}
+
+fn keep_bidirectional_neighbors(
+    level: &mut crate::graph::LevelGraph,
+    from: NodeId,
+    incoming: NodeId,
+    rows: &[Vec<f32>],
+    max_neighbors: usize,
+) -> Result<(), BuildError> {
+    let mut active = level.active_neighbors(from)?;
+    if !active.contains(&incoming) {
+        active.push(incoming);
+    }
+    let mut weighted = Vec::with_capacity(active.len());
+    for neighbor in active {
+        weighted.push(Candidate {
+            node: neighbor,
+            distance: distance(rows, from, neighbor)?,
+        });
+    }
+    keep_best(&mut weighted, max_neighbors);
+    let trimmed = weighted
+        .into_iter()
+        .map(|candidate| candidate.node)
+        .collect::<Vec<_>>();
+    level.set_neighbors(from, &trimmed)?;
+    Ok(())
+}
+
+fn greedy_descent(
+    graph: &FlatGraph,
+    rows: &[Vec<f32>],
+    level: u8,
+    mut current: NodeId,
+    query: NodeId,
+    index: usize,
+    node_levels: &[u8],
+) -> Result<NodeId, BuildError> {
+    loop {
+        let current_distance = distance(rows, query, current)?;
+        let mut best = current;
+        let mut best_distance = current_distance;
+
+        for neighbor in graph.level(level)?.active_neighbors(current)? {
+            if !node_is_active_for_level(neighbor, index, level, node_levels)? {
+                continue;
+            }
+
+            let candidate_distance = distance(rows, query, neighbor)?;
+            let candidate = Candidate {
+                node: neighbor,
+                distance: candidate_distance,
+            };
+            let current_best = Candidate {
+                node: best,
+                distance: best_distance,
+            };
+            if compare_candidate(candidate, current_best) == Ordering::Less {
+                best = neighbor;
+                best_distance = candidate_distance;
+            }
+        }
+
+        if best == current {
+            return Ok(current);
+        }
+        current = best;
+    }
+}
+
+struct SearchContext<'a> {
+    graph: &'a FlatGraph,
+    rows: &'a [Vec<f32>],
+    level: u8,
+    index: usize,
+    node_levels: &'a [u8],
+    ef_construction: u32,
+}
+
+fn search_level(
+    ctx: &SearchContext<'_>,
+    query: NodeId,
+    entrypoint: NodeId,
+) -> Result<Vec<Candidate>, BuildError> {
+    let layer = ctx.graph.level(ctx.level)?;
+    let ef = usize::try_from(ctx.ef_construction).map_err(|_| BuildError::CapacityOverflow {
+        context: "ef_construction conversion",
+        value: ctx.ef_construction as usize,
+    })?;
+
+    let entrypoint_index = entrypoint.try_to_usize()?;
+    if entrypoint_index >= ctx.index {
+        return Ok(Vec::new());
+    }
+
+    let mut visited = vec![false; ctx.index];
+    match visited.get_mut(entrypoint_index) {
+        Some(entry_seen) => *entry_seen = true,
+        None => return Ok(Vec::new()),
+    }
+
+    let entry_distance = distance(ctx.rows, query, entrypoint)?;
+    let entry_candidate = Candidate {
+        node: entrypoint,
+        distance: entry_distance,
+    };
+    let mut candidates = Vec::new();
+    let mut to_process = Vec::new();
+    insert_ordered(&mut candidates, entry_candidate);
+    insert_ordered(&mut to_process, entry_candidate);
+
+    let mut cursor = 0usize;
+    while cursor < to_process.len() {
+        let Some(current) = to_process.get(cursor).copied() else {
+            break;
+        };
+        cursor += 1;
+        let Some(worst) = candidates.last().copied() else {
+            break;
+        };
+        let should_continue = compare_candidate(current, worst) != Ordering::Greater;
+        if !should_continue {
+            break;
+        }
+
+        for neighbor in layer.active_neighbors(current.node)? {
+            if !node_is_active_for_level(neighbor, ctx.index, ctx.level, ctx.node_levels)? {
+                continue;
+            }
+
+            let neighbor_index = neighbor.try_to_usize()?;
+            if visited.get(neighbor_index).copied().unwrap_or_default() {
+                continue;
+            }
+            if let Some(spot) = visited.get_mut(neighbor_index) {
+                *spot = true;
+            } else {
+                continue;
+            }
+
+            let candidate = Candidate {
+                node: neighbor,
+                distance: distance(ctx.rows, query, neighbor)?,
+            };
+
+            if candidates.len() < ef {
+                insert_ordered(&mut candidates, candidate);
+                insert_ordered(&mut to_process, candidate);
+            } else if let Some(worst) = candidates.last().copied()
+                && compare_candidate(candidate, worst) == Ordering::Less
+            {
+                insert_ordered(&mut candidates, candidate);
+                candidates.pop();
+                insert_ordered(&mut to_process, candidate);
+            }
+        }
+    }
+
+    Ok(candidates)
+}
+
+fn insert_ordered(list: &mut Vec<Candidate>, candidate: Candidate) {
+    let insertion_point =
+        list.partition_point(|existing| compare_candidate(*existing, candidate) == Ordering::Less);
+    list.insert(insertion_point, candidate);
+}
+
+fn compare_candidate(left: Candidate, right: Candidate) -> Ordering {
+    match left
+        .distance
+        .partial_cmp(&right.distance)
+        .unwrap_or_else(|| left.distance.to_bits().cmp(&right.distance.to_bits()))
+    {
+        Ordering::Equal => left.node.as_u32().cmp(&right.node.as_u32()),
+        ordering => ordering,
+    }
+}
+
+fn distance(rows: &[Vec<f32>], left: NodeId, right: NodeId) -> Result<f32, BuildError> {
+    let left_index = left.try_to_usize()?;
+    let right_index = right.try_to_usize()?;
+    let left_row = rows.get(left_index).ok_or(BuildError::CapacityOverflow {
+        context: "distance left row lookup",
+        value: left_index,
+    })?;
+    let right_row = rows.get(right_index).ok_or(BuildError::CapacityOverflow {
+        context: "distance right row lookup",
+        value: right_index,
+    })?;
+
+    let mut total = 0.0_f32;
+    if left_row.len() != right_row.len() {
+        return Ok(total);
+    }
+    for (left_value, right_value) in left_row.iter().zip(right_row.iter()) {
+        let delta = left_value - right_value;
+        total += delta * delta;
+    }
+
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::LevelGraph;
+    use crate::{DfrrConfig, FlatGraph, Float32Vectors, NodeId};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn p04_m1_08_degree_bounds_respected_after_build() -> TestResult {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![0.1_f32, 0.2_f32],
+            vec![0.4_f32, 0.3_f32],
+            vec![-0.2_f32, -0.1_f32],
+            vec![0.3_f32, 0.5_f32],
+            vec![0.4_f32, 0.5_f32],
+        ])?;
+        let config = DfrrConfig {
+            max_neighbors: 2,
+            ef_construction: 4,
+            ef_search: 10,
+            max_levels: 4,
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let builder = HnswBuilder::new(config)?;
+        let build = builder.build(&mut graph, &vectors)?;
+        let expected = max_neighbors_to_usize(config.max_neighbors)?;
+        assert_eq!(build.node_levels().len(), vectors.len());
+
+        for level in 0..config.max_levels {
+            let layer = graph.level(level)?;
+            for node_index in 0..layer.node_count() {
+                let node = NodeId::try_from_usize(node_index)?;
+                assert!(
+                    layer.degree(node)? <= expected,
+                    "node {node:?} at level {level} exceeds max neighbors"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn p04_m1_09_symmetric_edges_enforced() -> TestResult {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![0.1_f32, 0.2_f32],
+            vec![0.4_f32, 0.3_f32],
+            vec![0.7_f32, 0.6_f32],
+            vec![0.3_f32, 0.5_f32],
+        ])?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ef_construction: 8,
+            ef_search: 10,
+            max_levels: 4,
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let builder = HnswBuilder::new(config)?;
+        builder.build(&mut graph, &vectors)?;
+
+        for level in 0..config.max_levels {
+            let layer = graph.level(level)?;
+            for from_index in 0..layer.node_count() {
+                let from = NodeId::try_from_usize(from_index)?;
+                for to in layer.active_neighbors(from)? {
+                    let reverse = graph.level(level)?.active_neighbors(to)?;
+                    assert!(
+                        reverse.contains(&from),
+                        "missing reverse edge between {from:?} and {to:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn p04_m1_10_deterministic_insert_order() -> TestResult {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![0.0_f32, 0.0_f32],
+            vec![1.0_f32, 0.0_f32],
+            vec![0.0_f32, 1.0_f32],
+            vec![1.0_f32, 1.0_f32],
+        ])?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ef_construction: 8,
+            ef_search: 10,
+            max_levels: 4,
+        };
+        let mut first = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let mut second = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let builder = HnswBuilder::new(config)?;
+
+        let first_build = builder.build(&mut first, &vectors)?;
+        let second_build = builder.build(&mut second, &vectors)?;
+
+        for level in 0..config.max_levels {
+            assert_eq!(
+                first.level(level)?.adjacency,
+                second.level(level)?.adjacency,
+                "level {level} differs"
+            );
+        }
+
+        assert_eq!(first_build.node_levels(), second_build.node_levels());
+        Ok(())
+    }
+
+    #[test]
+    fn p04_m1_14_capacity_overflow_is_typed_when_levels_exceed_u8() -> TestResult {
+        let mut graph = super::FlatGraph {
+            levels: Vec::with_capacity(300),
+            enterpoint: None,
+        };
+        for _ in 0..300 {
+            graph.levels.push(LevelGraph::empty(0, 2)?);
+        }
+
+        let vectors = Float32Vectors::from_f32(&[vec![0.1_f32, 0.2_f32]])?;
+        let config = DfrrConfig {
+            max_neighbors: 2,
+            ef_construction: 2,
+            ef_search: 10,
+            max_levels: 1,
+        };
+
+        let result = build_graph(&mut graph, &vectors, config).unwrap_err();
+        assert!(matches!(
+            result,
+            BuildError::CapacityOverflow {
+                context,
+                value
+            } if context == "graph level count conversion" && value == 300
+        ));
+        Ok(())
+    }
+}

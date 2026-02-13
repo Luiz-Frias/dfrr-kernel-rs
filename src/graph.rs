@@ -128,6 +128,46 @@ impl LevelGraph {
         Ok(count)
     }
 
+    /// Read all active neighbors for this node.
+    pub fn active_neighbors(&self, node: NodeId) -> Result<Vec<NodeId>, GraphError> {
+        let slice = self.neighbor_slice(node)?;
+        let mut active = Vec::new();
+        for raw in slice {
+            if *raw == EMPTY_NEIGHBOR {
+                continue;
+            }
+
+            active.push(NodeId::new(*raw)?);
+        }
+
+        Ok(active)
+    }
+
+    /// Replace all active entries for a node, filling remaining slots with `EMPTY_NEIGHBOR`.
+    pub fn set_neighbors(&mut self, node: NodeId, neighbors: &[NodeId]) -> Result<(), GraphError> {
+        let max_neighbors = self.max_neighbors();
+        if neighbors.len()
+            > usize::try_from(max_neighbors).map_err(|_| GraphError::U32ToUsizeOverflow {
+                value: max_neighbors,
+            })?
+        {
+            return Err(GraphError::NeighborSetOverflow {
+                requested: neighbors.len(),
+                max_neighbors,
+            });
+        }
+
+        let row = self.neighbor_slice_mut(node)?;
+        row.fill(EMPTY_NEIGHBOR);
+        for (slot, neighbor) in neighbors.iter().copied().enumerate() {
+            if let Some(slot_value) = row.get_mut(slot) {
+                *slot_value = neighbor.as_u32();
+            }
+        }
+
+        Ok(())
+    }
+
     /// Append one new node with all slots initialized to `EMPTY_NEIGHBOR`.
     pub fn add_node(&mut self) -> Result<NodeId, GraphError> {
         let node_id = NodeId::try_from_usize(self.node_count())?;
@@ -145,7 +185,7 @@ impl LevelGraph {
             })
     }
 
-    fn node_count_u32(&self) -> Result<u32, GraphError> {
+    pub(crate) fn node_count_u32(&self) -> Result<u32, GraphError> {
         self.node_count()
             .try_into()
             .map_err(|_| GraphError::NodeCountConversionOverflow {

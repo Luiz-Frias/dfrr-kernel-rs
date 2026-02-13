@@ -6,6 +6,8 @@
 //! boundaries first. Search/build/snapshot algorithms are added in later
 //! milestones.
 
+/// HNSW insertion/build helpers.
+pub mod build;
 /// DFRR kernel configuration types.
 pub mod config;
 /// Typed errors for graph and snapshot boundaries.
@@ -21,8 +23,9 @@ pub mod types;
 /// Vector storage and dequantization abstractions.
 pub mod vectors;
 
+pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::DfrrConfig;
-pub use errors::{DfrrConfigError, GraphError, SnapshotError, VectorStoreError};
+pub use errors::{BuildError, DfrrConfigError, GraphError, SnapshotError, VectorStoreError};
 pub use graph::{FlatGraph, LevelGraph};
 pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
