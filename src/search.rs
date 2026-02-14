@@ -24,6 +24,22 @@ const DEFAULT_QUERY_SIGNATURE_CACHE_CAPACITY: usize = 256;
 const DEFAULT_QUERY_SIGNATURE_TTL: Duration = Duration::from_mins(5);
 /// Bounded number of signatures to keep per entry.
 const MAX_CACHED_SIGNATURE_LEN: usize = 8;
+/// Default attempt score weight when converting trace metrics to signal score.
+const SEARCH_SIGNAL_ATTEMPT_WEIGHT: u16 = 50;
+/// Default cache score weight when converting trace metrics to signal score.
+const SEARCH_SIGNAL_CACHE_WEIGHT: u16 = 30;
+/// Default overlap score weight when converting trace metrics to signal score.
+const SEARCH_SIGNAL_OVERLAP_WEIGHT: u16 = 20;
+/// Small-severity score ceiling for trace signal classing.
+const SEARCH_SIGNAL_SMALL_CEILING: u16 = 33;
+/// Medium-severity score ceiling for trace signal classing.
+const SEARCH_SIGNAL_MEDIUM_CEILING: u16 = 66;
+/// Score boundary above which cache locality is treated as a signal.
+const SEARCH_SIGNAL_CACHE_MISS_THRESHOLD: u16 = 45;
+/// Score boundary above which attempts/attempt budget pressure is treated as a signal.
+const SEARCH_SIGNAL_ATTEMPT_PRESSURE_THRESHOLD: u16 = 45;
+/// Score boundary above which recall drift is treated as a signal.
+const SEARCH_SIGNAL_OVERLAP_LOSS_THRESHOLD: u16 = 30;
 
 /// Search mode controls how retries and fallbacks are applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +52,154 @@ pub enum SearchMode {
     Exact,
     /// Increase effort when early ambiguity is detected.
     Adaptive,
+}
+
+/// Preset selection for the supported search-policy profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchPolicyPreset {
+    /// Single-pass behavior with no retries.
+    Fast,
+    /// Bounded low-latency behavior with ambiguity gating.
+    Balanced,
+    /// Deterministic escalation to max attempts.
+    Exact,
+    /// Adaptive escalation on ambiguous top-k neighborhoods.
+    Adaptive,
+}
+
+/// Coarse severity bands for trace signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchSignalSeverity {
+    /// Trace behavior is near baseline.
+    Small,
+    /// Trace behavior is mildly elevated.
+    Medium,
+    /// Trace behavior is materially different.
+    Large,
+}
+
+/// Categorical signal codes for ergonomically exposing trace shifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSignalCode {
+    /// Locality and recall are within expected bounds.
+    Stable,
+    /// Cache locality is the primary contributor.
+    CacheLocalityDrift,
+    /// Retry pressure is the primary contributor.
+    RetryAmplification,
+    /// Recall overlap is showing drift.
+    RecallDrift,
+    /// Both cache and retry pressure are elevated.
+    CombinedDrift,
+}
+
+/// Aggregate trace signal for a query workload snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchTraceSignal {
+    /// Severity bucket for the signal.
+    pub severity: SearchSignalSeverity,
+    /// Coded reason for the delta.
+    pub code: SearchSignalCode,
+    /// Weighted score in `[0, 100]`.
+    pub score: u8,
+    /// Attempt pressure normalized as `[0, 100]`.
+    pub attempt_pressure_norm: u8,
+    /// Cache miss pressure normalized as `[0, 100]`.
+    pub cache_miss_norm: u8,
+    /// Overlap-loss pressure normalized as `[0, 100]`.
+    pub overlap_loss_norm: u8,
+}
+
+/// Runtime metrics needed to classify query-trace shift.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchTraceMetrics {
+    /// Mean attempts used per query.
+    pub avg_attempts: f64,
+    /// Mean cache-hit ratio in `[0, 1]`.
+    pub cache_hit_rate: f64,
+    /// Optional overlap ratio in `[0, 1]` versus an expected top-k.
+    /// When `None`, recall drift is not included in the signal.
+    pub avg_overlap: Option<f64>,
+    /// Search policy attempt budget used for normalization.
+    pub max_attempts: u8,
+}
+
+impl SearchTraceMetrics {
+    /// Convert metrics into an ergonomics-friendly signal.
+    pub fn classify(self) -> SearchTraceSignal {
+        let safe_avg_attempts = if self.avg_attempts.is_finite() && self.avg_attempts >= 0.0 {
+            self.avg_attempts
+        } else {
+            0.0
+        };
+        let safe_cache_hit_rate = if self.cache_hit_rate.is_finite() && self.cache_hit_rate >= 0.0 {
+            self.cache_hit_rate.min(1.0)
+        } else {
+            0.0
+        };
+        let safe_overlap = match self.avg_overlap {
+            Some(raw_overlap) if raw_overlap.is_finite() && raw_overlap >= 0.0 => {
+                raw_overlap.min(1.0)
+            },
+            Some(_) => 0.0,
+            None => 1.0,
+        };
+
+        let max_attempts = u16::from(self.max_attempts.max(1));
+        let attempt_pressure_norm =
+            to_u16_percent((safe_avg_attempts / f64::from(max_attempts)).clamp(0.0, 1.0));
+        let cache_miss_norm = to_u16_percent((1.0 - safe_cache_hit_rate).clamp(0.0, 1.0));
+        let overlap_loss_norm = to_u16_percent((1.0 - safe_overlap).clamp(0.0, 1.0));
+
+        let score = ((attempt_pressure_norm * SEARCH_SIGNAL_ATTEMPT_WEIGHT
+            + cache_miss_norm * SEARCH_SIGNAL_CACHE_WEIGHT
+            + overlap_loss_norm * SEARCH_SIGNAL_OVERLAP_WEIGHT)
+            / (SEARCH_SIGNAL_ATTEMPT_WEIGHT
+                + SEARCH_SIGNAL_CACHE_WEIGHT
+                + SEARCH_SIGNAL_OVERLAP_WEIGHT))
+            .min(100);
+
+        let severity = if score <= SEARCH_SIGNAL_SMALL_CEILING {
+            SearchSignalSeverity::Small
+        } else if score <= SEARCH_SIGNAL_MEDIUM_CEILING {
+            SearchSignalSeverity::Medium
+        } else {
+            SearchSignalSeverity::Large
+        };
+
+        let code = match (
+            attempt_pressure_norm >= SEARCH_SIGNAL_ATTEMPT_PRESSURE_THRESHOLD,
+            cache_miss_norm >= SEARCH_SIGNAL_CACHE_MISS_THRESHOLD,
+            overlap_loss_norm >= SEARCH_SIGNAL_OVERLAP_LOSS_THRESHOLD,
+        ) {
+            (true, true, _) => SearchSignalCode::CombinedDrift,
+            (_, false, true) => SearchSignalCode::RecallDrift,
+            (true, false, false) => SearchSignalCode::RetryAmplification,
+            (false, true, false) => SearchSignalCode::CacheLocalityDrift,
+            _ => SearchSignalCode::Stable,
+        };
+
+        SearchTraceSignal {
+            severity,
+            code,
+            score: u8::try_from(score).unwrap_or(100),
+            attempt_pressure_norm: u8::try_from(attempt_pressure_norm).unwrap_or(100),
+            cache_miss_norm: u8::try_from(cache_miss_norm).unwrap_or(100),
+            overlap_loss_norm: u8::try_from(overlap_loss_norm).unwrap_or(100),
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "percentile math clamps each value to [0, 100] before rounding"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "percentile math clamps values to non-negative ranges"
+)]
+const fn to_u16_percent(value: f64) -> u16 {
+    (value * 100.0).round() as u16
 }
 
 /// Search behavior controls for per-query adaptation and retrying.
@@ -101,6 +265,16 @@ impl SearchPolicy {
             ef_growth_factor: 2.0,
             max_ef_search: 8_192,
             tiny_exact_rerank_neighbors: 6,
+        }
+    }
+
+    /// Build a policy from a stable preset.
+    pub const fn from_preset(preset: SearchPolicyPreset) -> Self {
+        match preset {
+            SearchPolicyPreset::Fast => Self::fast(),
+            SearchPolicyPreset::Balanced => Self::balanced(),
+            SearchPolicyPreset::Exact => Self::exact(),
+            SearchPolicyPreset::Adaptive => Self::adaptive(),
         }
     }
 
@@ -432,6 +606,27 @@ fn signature_key(
     Ok(hasher.finish())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "overlap fraction denominator is small relative to query top-k in this workload"
+)]
+fn compute_overlap_fraction(results: &[SearchResult], expected: &[NodeId], top_k: usize) -> f64 {
+    let denominator = top_k.min(expected.len()).max(1);
+    if results.is_empty() {
+        return 0.0;
+    }
+
+    let mut overlap_count = 0.0_f64;
+    for result in results.iter().take(top_k).map(|result| result.node) {
+        if expected.contains(&result) {
+            overlap_count += 1.0;
+        }
+    }
+
+    let denominator_f64 = denominator as f64;
+    (overlap_count / denominator_f64).clamp(0.0, 1.0)
+}
+
 /// Search from an entered graph using the baseline algorithm.
 pub fn search(
     graph: &FlatGraph,
@@ -467,7 +662,86 @@ pub fn search_with_deleted_and_state(
     deleted: Option<&[u8]>,
     state: &mut SearchState,
 ) -> Result<Vec<SearchResult>, SearchError> {
+    Ok(search_with_deleted_and_state_and_signal(
+        graph, vectors, query, top_k, config, deleted, None, state,
+    )?
+    .0)
+}
+
+/// Search with optional deleted-node bitmap and optional expected overlap baseline.
+pub fn search_with_signal(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+    expected: Option<&[NodeId]>,
+) -> Result<(Vec<SearchResult>, SearchTraceSignal), SearchError> {
+    let mut state = SearchState::new();
+    search_with_deleted_and_state_and_signal(
+        graph, vectors, query, top_k, config, None, expected, &mut state,
+    )
+}
+
+/// Search with deleted-node bitmap and optional expected overlap baseline.
+pub fn search_with_deleted_and_signal(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+    deleted: Option<&[u8]>,
+    expected: Option<&[NodeId]>,
+) -> Result<(Vec<SearchResult>, SearchTraceSignal), SearchError> {
+    let mut state = SearchState::new();
+    search_with_deleted_and_state_and_signal(
+        graph, vectors, query, top_k, config, deleted, expected, &mut state,
+    )
+}
+
+/// Search with deleted-node bitmap, optional overlap baseline, and external state.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateful overload mirrors existing search-with-state API shape"
+)]
+pub fn search_with_deleted_and_state_and_signal(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+    deleted: Option<&[u8]>,
+    expected: Option<&[NodeId]>,
+    state: &mut SearchState,
+) -> Result<(Vec<SearchResult>, SearchTraceSignal), SearchError> {
+    let results = search_core(graph, vectors, query, top_k, config, deleted, state)?;
+    let attempts = f64::from(state.attempts_used());
+    let cache_hit_rate = if state.attempts_used() == 0 { 1.0 } else { 0.0 };
+    let avg_overlap = expected
+        .map(|expected_nodes| compute_overlap_fraction(&results, expected_nodes, top_k.max(1)));
+
+    let signal = SearchTraceMetrics {
+        avg_attempts: attempts,
+        cache_hit_rate,
+        avg_overlap,
+        max_attempts: config.policy.max_attempts,
+    }
+    .classify();
+
+    Ok((results, signal))
+}
+
+fn search_core(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+    deleted: Option<&[u8]>,
+    state: &mut SearchState,
+) -> Result<Vec<SearchResult>, SearchError> {
     if top_k == 0 {
+        state.reset_attempts();
         return Ok(Vec::new());
     }
 
@@ -488,6 +762,7 @@ pub fn search_with_deleted_and_state(
     }
 
     if node_count == 0 {
+        state.reset_attempts();
         return Ok(Vec::new());
     }
 
@@ -503,6 +778,7 @@ pub fn search_with_deleted_and_state(
         });
     }
     if query.is_empty() {
+        state.reset_attempts();
         return Ok(Vec::new());
     }
 
@@ -995,7 +1271,10 @@ fn compare_results(left: &SearchResult, right: &SearchResult) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{DfrrSearchConfig, SearchError, search};
+    use super::{
+        DfrrSearchConfig, SearchError, SearchPolicy, SearchPolicyPreset, SearchSignalCode,
+        SearchSignalSeverity, SearchTraceMetrics, search,
+    };
     use crate::{DfrrConfig, Float32Vectors, build_graph};
 
     fn tiny_fixture() -> Result<(crate::FlatGraph, Float32Vectors), Box<dyn std::error::Error>> {
@@ -1064,6 +1343,63 @@ mod tests {
         let results = search(&graph, &vectors, &query, 3, DfrrSearchConfig::new(4))?;
         assert!(results.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn p04_m2_15_search_policy_preset_exposure() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            SearchPolicy::from_preset(SearchPolicyPreset::Fast),
+            SearchPolicy::fast()
+        );
+        assert_eq!(
+            SearchPolicy::from_preset(SearchPolicyPreset::Balanced),
+            SearchPolicy::balanced()
+        );
+        assert_eq!(
+            SearchPolicy::from_preset(SearchPolicyPreset::Exact),
+            SearchPolicy::exact()
+        );
+        assert_eq!(
+            SearchPolicy::from_preset(SearchPolicyPreset::Adaptive),
+            SearchPolicy::adaptive()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn p04_m2_17_search_trace_signal_classification() {
+        let stable = SearchTraceMetrics {
+            avg_attempts: 1.0,
+            cache_hit_rate: 1.0,
+            avg_overlap: Some(0.95),
+            max_attempts: 5,
+        }
+        .classify();
+        assert_eq!(stable.severity, SearchSignalSeverity::Small);
+        assert_eq!(stable.code, SearchSignalCode::Stable);
+
+        let without_overlap = SearchTraceMetrics {
+            avg_attempts: 2.0,
+            cache_hit_rate: 0.5,
+            avg_overlap: None,
+            max_attempts: 5,
+        }
+        .classify();
+        assert_eq!(without_overlap.overlap_loss_norm, 0);
+
+        let stressed = SearchTraceMetrics {
+            avg_attempts: 5.0,
+            cache_hit_rate: 0.0,
+            avg_overlap: Some(0.4),
+            max_attempts: 5,
+        }
+        .classify();
+        assert_eq!(stressed.severity, SearchSignalSeverity::Large);
+        assert!(matches!(
+            stressed.code,
+            SearchSignalCode::CombinedDrift | SearchSignalCode::RetryAmplification
+        ));
     }
 
     #[test]

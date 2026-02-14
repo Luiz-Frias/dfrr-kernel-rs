@@ -33,8 +33,10 @@ pub use errors::{
 pub use graph::{FlatGraph, LevelGraph};
 pub use mmap::{MmapBytes, MmapGraph};
 pub use search::{
-    DfrrSearchConfig, SearchMode, SearchPolicy, SearchResult, SearchState, search,
-    search_with_deleted, search_with_deleted_and_state,
+    DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult, SearchSignalCode,
+    SearchSignalSeverity, SearchState, SearchTraceMetrics, SearchTraceSignal, search,
+    search_with_deleted, search_with_deleted_and_signal, search_with_deleted_and_state,
+    search_with_deleted_and_state_and_signal, search_with_signal,
 };
 pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,

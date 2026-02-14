@@ -2,8 +2,9 @@
 
 use semantic_code_dfrr_hnsw::{
     DfrrConfig, DfrrSearchConfig, FlatGraph, Float32Vectors, LevelGraph, NodeId, SearchPolicy,
-    SearchResult, SearchState, SnapshotFiles, VectorStoreFormat, build_graph, search,
-    search_with_deleted_and_state, write_f32_snapshot,
+    SearchResult, SearchSignalSeverity, SearchState, SnapshotFiles, VectorStoreFormat, build_graph,
+    search, search_with_deleted_and_signal, search_with_deleted_and_state,
+    search_with_deleted_and_state_and_signal, write_f32_snapshot,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -425,5 +426,64 @@ fn p04_m2_15_search_after_snapshot_reload() -> TestResult {
     assert_eq!(post, pre, "search results changed after snapshot reload");
 
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn p04_m2_18_search_with_signal_uses_exact_baseline_and_state_cache() -> TestResult {
+    let (graph, vectors, storage) = fixture()?;
+    let query = [0.95_f32, 0.06_f32, 0.04_f32];
+    let top_k = 2_usize;
+    let search_config = DfrrSearchConfig::new(12);
+    let expected = exact_top_nodes(&vectors, &query, top_k)?;
+
+    let (fresh_results, fresh_signal) = search_with_deleted_and_signal(
+        &graph,
+        &storage,
+        &query,
+        top_k,
+        search_config,
+        None,
+        Some(&expected),
+    )?;
+    assert_eq!(result_nodes(&fresh_results), expected);
+    assert!(fresh_signal.severity <= SearchSignalSeverity::Medium);
+
+    let mut state = SearchState::new();
+    let (cached_first, first_signal) = search_with_deleted_and_state_and_signal(
+        &graph,
+        &storage,
+        &query,
+        top_k,
+        search_config,
+        None,
+        Some(&expected),
+        &mut state,
+    )?;
+    assert!(state.attempts_used() >= 1);
+    assert_eq!(result_nodes(&cached_first), expected);
+    assert!(first_signal.overlap_loss_norm <= 40);
+
+    let (cached_second, second_signal) = search_with_deleted_and_state_and_signal(
+        &graph,
+        &storage,
+        &query,
+        top_k,
+        search_config,
+        None,
+        Some(&expected),
+        &mut state,
+    )?;
+    assert_eq!(result_nodes(&cached_second), expected);
+    assert_eq!(
+        state.attempts_used(),
+        0,
+        "stateful cache hit should be reflected in attempts"
+    );
+    assert_eq!(
+        second_signal.cache_miss_norm, 0,
+        "cache-hit should produce zero cache-miss pressure"
+    );
+
     Ok(())
 }
