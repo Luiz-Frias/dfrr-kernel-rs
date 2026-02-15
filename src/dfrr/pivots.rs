@@ -70,6 +70,8 @@ pub fn choose_pivots(
     config: PivotConfig,
 ) -> Result<Vec<NodeId>, PivotError> {
     config.validate()?;
+    let query_norm_sq = query_norm_sq(query);
+    let mut scratch = vec![0.0_f32; vectors.dimension()];
 
     let enterpoint = graph.enterpoint().ok_or(PivotError::NoPivotsAvailable)?;
     let layer = graph.level(level)?;
@@ -78,7 +80,7 @@ pub fn choose_pivots(
     let mut seen = std::collections::HashSet::new();
 
     // Start with the enterpoint.
-    let ep_distance = cosine_distance(query, enterpoint, vectors)?;
+    let ep_distance = cosine_distance(query, enterpoint, vectors, query_norm_sq, &mut scratch)?;
     candidates.push(ScoredPivot {
         node: enterpoint,
         distance: ep_distance,
@@ -92,7 +94,7 @@ pub fn choose_pivots(
             continue;
         }
         seen.insert(neighbor);
-        let d = cosine_distance(query, neighbor, vectors)?;
+        let d = cosine_distance(query, neighbor, vectors, query_norm_sq, &mut scratch)?;
         candidates.push(ScoredPivot {
             node: neighbor,
             distance: d,
@@ -163,8 +165,10 @@ pub fn seed_frontier(
     cluster_id: ClusterId,
     rank_index: &RankIndex,
 ) -> Result<(), PivotError> {
+    let query_norm_sq = query_norm_sq(query);
+    let mut scratch = vec![0.0_f32; vectors.dimension()];
     for &pivot in pivots {
-        let distance = cosine_distance(query, pivot, vectors)?;
+        let distance = cosine_distance(query, pivot, vectors, query_norm_sq, &mut scratch)?;
         frontier.push(pivot, distance, cluster_id, rank_index)?;
     }
     Ok(())
@@ -175,23 +179,22 @@ fn cosine_distance(
     query: &[f32],
     node: NodeId,
     vectors: &impl VectorStore,
+    query_norm_sq: f32,
+    scratch: &mut [f32],
 ) -> Result<f32, PivotError> {
-    let dim = vectors.dimension();
-    let mut scratch = vec![0.0_f32; dim];
     vectors
-        .dequantize_into(node, &mut scratch)
+        .dequantize_into(node, scratch)
         .map_err(PivotError::VectorStore)?;
-
-    let mut query_norm_sq = 0.0_f32;
-    for q_val in query {
-        query_norm_sq += q_val * q_val;
-    }
 
     Ok(cosine_distance_from_components(
         query,
         query_norm_sq,
-        &scratch,
+        scratch,
     ))
+}
+
+fn query_norm_sq(query: &[f32]) -> f32 {
+    query.iter().map(|q| q * q).sum()
 }
 
 // Phase 09+ hook: landmark and PQ-based pivot selection.

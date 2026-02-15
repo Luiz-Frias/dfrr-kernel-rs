@@ -211,7 +211,12 @@ impl BucketedFrontier {
         }
 
         for (source_idx, overflow) in overflows {
-            let target_idx = source_idx + 1;
+            let mut target_idx = source_idx + 1;
+            while target_idx < self.buckets.len()
+                && self.complete.get(target_idx).copied().unwrap_or(false)
+            {
+                target_idx += 1;
+            }
             if target_idx < self.buckets.len() {
                 if let Some(target) = self.buckets.get_mut(target_idx) {
                     for entry in overflow {
@@ -598,6 +603,40 @@ mod tests {
 
         assert_eq!(frontier.bucket_sizes().first().copied().unwrap_or(0), 0);
         assert_eq!(frontier.len(), 0);
+    }
+
+    #[test]
+    fn median_split_overflow_skips_complete_target_bucket() {
+        let config = FrontierConfig {
+            bucket_count: 3,
+            pull_size: 8,
+            split_threshold: 3,
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+
+        for i in 0..6u32 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test values small enough for exact f32"
+            )]
+            let rank = (i as f32 + 1.0) * 0.01;
+            frontier.push_with_rank(make_node(i), 0.1, rank);
+        }
+
+        // Simulate a previously pruned adjacent bucket.
+        frontier.mark_complete(1);
+        frontier.median_split();
+
+        let sizes = frontier.bucket_sizes();
+        assert_eq!(sizes.first().copied().unwrap_or(0), 3);
+        assert_eq!(sizes.get(1).copied().unwrap_or(0), 0);
+        assert_eq!(sizes.get(2).copied().unwrap_or(0), 3);
+
+        let first_pull = frontier.pull_small(8);
+        assert_eq!(first_pull.len(), 3);
+        let second_pull = frontier.pull_small(8);
+        assert_eq!(second_pull.len(), 3);
+        assert_eq!(second_pull.first().map(|e| e.node), Some(make_node(3)));
     }
 
     // Prune complete: buckets with min_rank > threshold get marked complete;
