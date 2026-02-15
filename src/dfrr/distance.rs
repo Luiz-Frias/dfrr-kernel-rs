@@ -3,7 +3,7 @@
 /// Compute cosine distance from a query/vector pair.
 ///
 /// Returns `1.0` when either vector has zero or non-finite norm.
-pub(crate) fn cosine_distance_from_components(
+pub(super) fn cosine_distance_from_components(
     query: &[f32],
     query_norm_sq: f32,
     vector: &[f32],
