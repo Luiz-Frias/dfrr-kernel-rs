@@ -85,18 +85,18 @@ pub fn choose_pivots(
     seen.insert(enterpoint);
 
     // Expand through enterpoint's neighbors at this level.
-    if let Ok(neighbors) = layer.active_neighbors(enterpoint) {
-        for neighbor in neighbors {
-            if seen.contains(&neighbor) {
-                continue;
-            }
-            seen.insert(neighbor);
-            let d = cosine_distance(query, neighbor, vectors)?;
-            candidates.push(ScoredPivot {
-                node: neighbor,
-                distance: d,
-            });
+    let neighbors = layer.active_neighbors(enterpoint)?;
+    for neighbor in neighbors {
+        if seen.contains(&neighbor) {
+            continue;
         }
+        seen.insert(neighbor);
+        let d = cosine_distance(query, neighbor, vectors)?;
+        candidates.push(ScoredPivot {
+            node: neighbor,
+            distance: d,
+        });
+    }
     }
 
     // Sort: distance ascending, then node id ascending (deterministic).
