@@ -342,7 +342,7 @@ impl IndexState {
 }
 
 /// Validate recall: sample queries from the dataset, compare flat vs HNSW results.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "sample counts are small relative to f32 precision"
 )]

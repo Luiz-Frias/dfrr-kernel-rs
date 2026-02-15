@@ -204,7 +204,7 @@ impl RankIndex {
             }
         }
 
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "cluster sizes are small relative to f32 precision in this workload"
         )]

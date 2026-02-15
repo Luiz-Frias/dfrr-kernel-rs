@@ -86,10 +86,6 @@ struct ScoredCandidate {
 /// # Errors
 ///
 /// Returns `SearchError` on graph/vector access failures.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "DFRR loop requires all these parameters for correct operation"
-)]
 pub fn dfrr_search(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
@@ -164,7 +160,7 @@ pub fn dfrr_search(
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "level-search helper receives all necessary context from the main loop"
 )]
@@ -229,7 +225,7 @@ fn search_level(
 }
 
 /// Seed the frontier from the given pivot nodes.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "seeding requires access to all search context"
 )]
@@ -271,7 +267,7 @@ fn seed_from_pivots(
 }
 
 /// Run the main expansion loop for one level.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "expansion loop requires full search context"
 )]
@@ -510,7 +506,7 @@ mod tests {
             .map(|i| ClusterAssignment {
                 node: make_node(i),
                 cluster: c0,
-                #[allow(
+                #[expect(
                     clippy::cast_precision_loss,
                     reason = "test values small enough for exact f32"
                 )]

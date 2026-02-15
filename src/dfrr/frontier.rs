@@ -295,7 +295,7 @@ impl BucketedFrontier {
     /// Map a rank in `[0.0, 1.0]` to a bucket index.
     fn rank_to_bucket(&self, rank: f32) -> usize {
         let clamped = rank.clamp(0.0, 1.0);
-        #[allow(
+        #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             clippy::cast_precision_loss,
@@ -389,7 +389,7 @@ mod tests {
         let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
 
         for i in 0..5u32 {
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "test values small enough for exact f32"
             )]
@@ -414,7 +414,7 @@ mod tests {
         let mut frontier = BucketedFrontier::new(config).unwrap();
 
         for i in 0..6u32 {
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "test values small enough for exact f32"
             )]
