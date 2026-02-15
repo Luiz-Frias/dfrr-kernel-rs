@@ -482,6 +482,12 @@ pub enum FrontierError {
         /// Configured pull size.
         size: usize,
     },
+    /// Split threshold must be at least 1.
+    #[error("invalid split threshold: {threshold}, must be >= 1")]
+    InvalidSplitThreshold {
+        /// Configured split threshold.
+        threshold: usize,
+    },
     /// Rank index error during frontier push.
     #[error("rank index error during frontier operation: {0}")]
     RankIndex(#[from] RankIndexError),

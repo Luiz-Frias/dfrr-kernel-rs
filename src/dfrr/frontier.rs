@@ -49,6 +49,11 @@ impl FrontierConfig {
                 size: self.pull_size,
             });
         }
+        if self.split_threshold == 0 {
+            return Err(FrontierError::InvalidSplitThreshold {
+                threshold: self.split_threshold,
+            });
+        }
         Ok(())
     }
 }
@@ -125,6 +130,9 @@ impl BucketedFrontier {
     /// Useful when the rank has already been computed or when testing.
     pub fn push_with_rank(&mut self, node: NodeId, raw_distance: f32, rank: f32) {
         let bucket_idx = self.rank_to_bucket(rank);
+        if self.complete.get(bucket_idx).copied().unwrap_or(true) {
+            return;
+        }
         let entry = FrontierEntry {
             node,
             rank,
@@ -568,7 +576,28 @@ mod tests {
             .is_err()
         );
 
+        assert!(
+            FrontierConfig {
+                bucket_count: 8,
+                pull_size: 4,
+                split_threshold: 0
+            }
+            .validate()
+            .is_err()
+        );
+
         assert!(FrontierConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn push_with_rank_skips_completed_bucket() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+        frontier.mark_complete(0);
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.01);
+
+        assert_eq!(frontier.bucket_sizes().first().copied().unwrap_or(0), 0);
+        assert_eq!(frontier.len(), 0);
     }
 
     // Prune complete: buckets with min_rank > threshold get marked complete;
