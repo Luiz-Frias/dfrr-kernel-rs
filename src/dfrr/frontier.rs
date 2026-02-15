@@ -259,10 +259,17 @@ impl BucketedFrontier {
         }
     }
 
-    /// Total number of entries across all buckets.
+    /// Total number of entries in non-complete buckets.
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.total_count
+    pub fn len(&self) -> usize {
+        let complete_bucket_entries = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.complete.get(*idx).copied().unwrap_or(true))
+            .map(|(_, bucket)| bucket.len())
+            .sum::<usize>();
+        self.total_count.saturating_sub(complete_bucket_entries)
     }
 
     /// Whether the frontier is empty (all buckets empty or complete).
@@ -491,6 +498,24 @@ mod tests {
         let pulled = frontier.pull_small(1);
         assert_eq!(pulled.len(), 1);
         assert_eq!(pulled.first().map(|e| e.node), Some(make_node(1)));
+    }
+
+    #[test]
+    fn len_excludes_entries_in_complete_buckets() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.05); // bucket 0
+        frontier.push_with_rank(make_node(1), 0.2, 0.10); // bucket 0
+        frontier.push_with_rank(make_node(2), 0.5, 0.50); // bucket 4
+
+        frontier.mark_complete(0);
+        assert_eq!(frontier.len(), 1);
+        assert!(!frontier.is_empty());
+
+        let pulled = frontier.pull_small(1);
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(frontier.len(), 0);
+        assert!(frontier.is_empty());
     }
 
     // P05.M2.06 — accessors
