@@ -9,5 +9,7 @@
 
 /// Bucketed frontier with rank-percentile bands.
 pub mod frontier;
+/// Pivot selection for DFRR search descent.
+pub mod pivots;
 /// Per-cluster rank computation for distribution-invariant scoring.
 pub mod rank;

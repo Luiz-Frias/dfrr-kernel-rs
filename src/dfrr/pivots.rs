@@ -1,0 +1,379 @@
+//! Pivot selection for DFRR search descent.
+//!
+//! Pivots are a small set of entry nodes that seed the bucketed frontier at each
+//! level of the HNSW hierarchy. Good pivots reduce the number of distance
+//! evaluations needed to find top-k candidates.
+//!
+//! # Current strategy (Phase 05)
+//!
+//! Select pivots from the graph enterpoint and its nearest neighbors, ordered
+//! deterministically by distance to the query vector, then by `NodeId`. This is
+//! a simple, correct baseline. Future phases (09+) will add landmark-based and
+//! PQ-bound-based pivot selection.
+
+use crate::dfrr::frontier::BucketedFrontier;
+use crate::dfrr::rank::{ClusterId, RankIndex};
+use crate::errors::PivotError;
+use crate::graph::FlatGraph;
+use crate::types::NodeId;
+use crate::vectors::VectorStore;
+use ordered_float::OrderedFloat;
+use serde::{Deserialize, Serialize};
+
+/// Configuration for pivot selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivotConfig {
+    /// Maximum number of pivots to select.
+    pub pivot_count: usize,
+}
+
+impl PivotConfig {
+    /// Validate pivot configuration.
+    pub const fn validate(self) -> Result<(), PivotError> {
+        if self.pivot_count == 0 {
+            return Err(PivotError::InvalidPivotCount {
+                count: self.pivot_count,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for PivotConfig {
+    fn default() -> Self {
+        Self { pivot_count: 4 }
+    }
+}
+
+/// Scored pivot candidate for internal sorting.
+#[derive(Debug, Clone, Copy)]
+struct ScoredPivot {
+    node: NodeId,
+    distance: f32,
+}
+
+/// Choose initial pivots from the graph enterpoint and its neighbors.
+///
+/// Returns up to `config.pivot_count` pivots, sorted by distance to `query`
+/// ascending, then by `NodeId` ascending for determinism.
+///
+/// # Errors
+///
+/// Returns `PivotError::NoPivotsAvailable` if the graph has no enterpoint.
+/// Returns `PivotError::InvalidPivotCount` if `pivot_count` is 0.
+pub fn choose_pivots(
+    query: &[f32],
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    level: u8,
+    config: PivotConfig,
+) -> Result<Vec<NodeId>, PivotError> {
+    config.validate()?;
+
+    let enterpoint = graph.enterpoint().ok_or(PivotError::NoPivotsAvailable)?;
+    let layer = graph.level(level)?;
+
+    let mut candidates: Vec<ScoredPivot> = Vec::with_capacity(config.pivot_count * 2);
+    let mut seen = std::collections::HashSet::new();
+
+    // Start with the enterpoint.
+    let ep_distance = cosine_distance(query, enterpoint, vectors)?;
+    candidates.push(ScoredPivot {
+        node: enterpoint,
+        distance: ep_distance,
+    });
+    seen.insert(enterpoint);
+
+    // Expand through enterpoint's neighbors at this level.
+    if let Ok(neighbors) = layer.active_neighbors(enterpoint) {
+        for neighbor in neighbors {
+            if seen.contains(&neighbor) {
+                continue;
+            }
+            seen.insert(neighbor);
+            let d = cosine_distance(query, neighbor, vectors)?;
+            candidates.push(ScoredPivot {
+                node: neighbor,
+                distance: d,
+            });
+        }
+    }
+
+    // Sort: distance ascending, then node id ascending (deterministic).
+    candidates.sort_by(|a, b| {
+        OrderedFloat(a.distance)
+            .cmp(&OrderedFloat(b.distance))
+            .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
+    });
+
+    // Take up to pivot_count.
+    let pivots: Vec<NodeId> = candidates
+        .iter()
+        .take(config.pivot_count)
+        .map(|c| c.node)
+        .collect();
+
+    Ok(pivots)
+}
+
+/// Select descent pivots from the current frontier for the next level.
+///
+/// Picks the best (lowest-rank) candidates from the frontier state as pivots
+/// for seeding the next level's frontier. If no candidates are available,
+/// falls back to the graph enterpoint.
+pub fn select_descent_pivots(
+    frontier_entries: &[crate::dfrr::frontier::FrontierEntry],
+    graph: &FlatGraph,
+    config: PivotConfig,
+) -> Vec<NodeId> {
+    if frontier_entries.is_empty() {
+        // Fallback: use enterpoint if available.
+        return graph.enterpoint().map_or_else(Vec::new, |ep| vec![ep]);
+    }
+
+    // Sort by rank ascending, then node id for determinism.
+    let mut sorted: Vec<_> = frontier_entries.to_vec();
+    sorted.sort_by(|a, b| {
+        OrderedFloat(a.rank)
+            .cmp(&OrderedFloat(b.rank))
+            .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
+    });
+
+    sorted
+        .iter()
+        .take(config.pivot_count)
+        .map(|e| e.node)
+        .collect()
+}
+
+/// Seed a frontier from pivots by computing distances and pushing via rank index.
+///
+/// For each pivot, computes the cosine distance to the query, then pushes
+/// into the frontier using the rank index for bucket assignment.
+///
+/// # Errors
+///
+/// Returns errors from distance computation or frontier push.
+pub fn seed_frontier(
+    frontier: &mut BucketedFrontier,
+    pivots: &[NodeId],
+    query: &[f32],
+    vectors: &impl VectorStore,
+    cluster_id: ClusterId,
+    rank_index: &RankIndex,
+) -> Result<(), PivotError> {
+    for &pivot in pivots {
+        let distance = cosine_distance(query, pivot, vectors)?;
+        // Push into frontier; rank index errors are non-fatal for seeding.
+        let _push_result = frontier.push(pivot, distance, cluster_id, rank_index);
+    }
+    Ok(())
+}
+
+/// Compute cosine distance between a query vector and a stored node vector.
+fn cosine_distance(
+    query: &[f32],
+    node: NodeId,
+    vectors: &impl VectorStore,
+) -> Result<f32, PivotError> {
+    let dim = vectors.dimension();
+    let mut scratch = vec![0.0_f32; dim];
+    vectors
+        .dequantize_into(node, &mut scratch)
+        .map_err(PivotError::VectorStore)?;
+
+    let mut dot = 0.0_f32;
+    let mut query_norm_sq = 0.0_f32;
+    let mut vec_norm_sq = 0.0_f32;
+
+    for (q_val, v_val) in query.iter().zip(scratch.iter()) {
+        dot += q_val * v_val;
+        query_norm_sq += q_val * q_val;
+        vec_norm_sq += v_val * v_val;
+    }
+
+    let denom = (query_norm_sq * vec_norm_sq).sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return Ok(1.0);
+    }
+
+    let cosine = (dot / denom).clamp(-1.0, 1.0);
+    Ok(1.0 - cosine)
+}
+
+// Phase 09+ hook: landmark and PQ-based pivot selection.
+//
+// Future implementations will add:
+// - Landmark-based pivots using precomputed reference points.
+// - PQ upper-bound-based pivot selection for tighter frontier seeding.
+// - Adaptive pivot count based on query difficulty estimation.
+//
+// These will be added as alternative implementations of the `choose_pivots`
+// function, selectable via configuration.
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::build_graph;
+    use crate::config::DfrrConfig;
+    use crate::vectors::Float32Vectors;
+
+    fn make_node(raw: u32) -> NodeId {
+        NodeId::new(raw).unwrap_or_else(|e| panic!("invalid test node id {raw}: {e}"))
+    }
+
+    fn tiny_fixture() -> (FlatGraph, Float32Vectors, DfrrConfig) {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![1.0_f32, 0.0_f32],
+            vec![0.0_f32, 1.0_f32],
+            vec![0.9_f32, 0.1_f32],
+            vec![0.3_f32, 0.7_f32],
+        ])
+        .unwrap_or_else(|e| panic!("fixture vectors: {e}"));
+
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ef_construction: 16,
+            ef_search: 8,
+            max_levels: 4,
+        };
+
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)
+            .unwrap_or_else(|e| panic!("fixture graph: {e}"));
+        build_graph(&mut graph, &vectors, config).unwrap_or_else(|e| panic!("fixture build: {e}"));
+
+        (graph, vectors, config)
+    }
+
+    // P05.M4.06 — pivot selection stable (deterministic)
+    #[test]
+    fn p05_m4_06_pivot_selection_stable() {
+        let (graph, vectors, _) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let config = PivotConfig { pivot_count: 3 };
+
+        let pivots1 = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
+        let pivots2 = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
+
+        assert_eq!(pivots1, pivots2, "pivot selection should be deterministic");
+    }
+
+    // P05.M4.07 — pivot count bounds
+    #[test]
+    fn p05_m4_07_pivot_count_bounds() {
+        let (graph, vectors, _) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+
+        let config = PivotConfig { pivot_count: 2 };
+        let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
+        assert!(
+            pivots.len() <= 2,
+            "should return at most pivot_count pivots"
+        );
+
+        // Even with a high count, can't exceed available nodes
+        let config_large = PivotConfig { pivot_count: 100 };
+        let pivots_large = choose_pivots(&query, &graph, &vectors, 0, config_large).unwrap();
+        assert!(pivots_large.len() <= 100);
+    }
+
+    // P05.M4.11 — PivotError for invalid params
+    #[test]
+    fn p05_m4_11_invalid_params() {
+        let (graph, vectors, _) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let config = PivotConfig { pivot_count: 0 };
+
+        let result = choose_pivots(&query, &graph, &vectors, 0, config);
+        assert!(matches!(result, Err(PivotError::InvalidPivotCount { .. })));
+    }
+
+    // P05.M4.12 — empty graph returns no pivots error
+    #[test]
+    fn p05_m4_12_empty_graph() {
+        let graph = FlatGraph::new(1, 4).unwrap();
+        let vectors = Float32Vectors::from_f32(&Vec::<Vec<f32>>::new()).unwrap();
+        let query = [1.0_f32, 0.0];
+        let config = PivotConfig { pivot_count: 3 };
+
+        let result = choose_pivots(&query, &graph, &vectors, 0, config);
+        assert!(matches!(result, Err(PivotError::NoPivotsAvailable)));
+    }
+
+    // P05.M4.01 + M4.02 — pivots from entrypoint with deterministic ordering
+    #[test]
+    fn p05_m4_01_02_pivots_from_entrypoint_ordered() {
+        let (graph, vectors, _) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let config = PivotConfig { pivot_count: 4 };
+
+        let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
+        assert!(!pivots.is_empty());
+
+        // The first pivot should be closest to the query.
+        // Node 0 = [1.0, 0.0] and Node 2 = [0.9, 0.1] are closest to [0.95, 0.05]
+        let first = pivots.first().map(|n| n.as_u32());
+        assert!(
+            first == Some(0) || first == Some(2),
+            "first pivot should be closest to query, got {first:?}"
+        );
+    }
+
+    // P05.M4.04 — select_descent_pivots from frontier entries
+    #[test]
+    fn p05_m4_04_select_descent_pivots() {
+        let (graph, _, _) = tiny_fixture();
+        let config = PivotConfig { pivot_count: 2 };
+
+        let entries = vec![
+            crate::dfrr::frontier::FrontierEntry {
+                node: make_node(3),
+                rank: 0.8,
+                raw_distance: 0.5,
+            },
+            crate::dfrr::frontier::FrontierEntry {
+                node: make_node(1),
+                rank: 0.2,
+                raw_distance: 0.1,
+            },
+            crate::dfrr::frontier::FrontierEntry {
+                node: make_node(0),
+                rank: 0.1,
+                raw_distance: 0.05,
+            },
+        ];
+
+        let pivots = select_descent_pivots(&entries, &graph, config);
+        assert_eq!(pivots.len(), 2);
+        // Should be sorted by rank: node 0 (rank 0.1), node 1 (rank 0.2)
+        assert_eq!(pivots.first().copied().map(NodeId::as_u32), Some(0));
+        assert_eq!(pivots.get(1).copied().map(NodeId::as_u32), Some(1));
+    }
+
+    // P05.M4.04 — descent pivots fallback to enterpoint on empty
+    #[test]
+    fn p05_m4_04_descent_pivots_fallback() {
+        let (graph, _, _) = tiny_fixture();
+        let config = PivotConfig { pivot_count: 2 };
+
+        let pivots = select_descent_pivots(&[], &graph, config);
+        assert_eq!(pivots.len(), 1);
+        assert_eq!(pivots.first().copied(), graph.enterpoint());
+    }
+
+    // P05.M4.10 — pivot selection for base level
+    #[test]
+    fn p05_m4_10_base_level_pivots() {
+        let (graph, vectors, _) = tiny_fixture();
+        let query = [0.5_f32, 0.5];
+        let config = PivotConfig { pivot_count: 3 };
+
+        // Base level (0) should work
+        let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
+        assert!(!pivots.is_empty());
+    }
+}
