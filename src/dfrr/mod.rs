@@ -1,0 +1,11 @@
+//! DFRR (Deterministic Frontier-Reduced Retrieval) kernel modules.
+//!
+//! This module hierarchy implements the rank-based DFRR search algorithm:
+//!
+//! - `rank`: Per-cluster rank index for distribution-invariant scoring
+//! - `frontier`: Bucketed frontier with rank-percentile bands
+//! - `pivots`: Pivot selection and frontier seeding
+//! - `search`: Core DFRR search loop
+
+/// Per-cluster rank computation for distribution-invariant scoring.
+pub mod rank;

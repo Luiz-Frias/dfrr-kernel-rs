@@ -1,6 +1,6 @@
 //! Typed DFRR errors.
 
-use crate::types::NodeIdError;
+use crate::types::{NodeId, NodeIdError};
 use semantic_code_vector::quantization::QuantizationError;
 use std::io;
 use std::path::PathBuf;
@@ -424,6 +424,121 @@ pub enum SearchError {
     Graph(#[from] GraphError),
     /// Search path failed while touching vector internals.
     #[error("search vector error: {0}")]
+    VectorStore(#[from] VectorStoreError),
+}
+
+/// Errors for the per-cluster rank index used by DFRR frontiers.
+#[derive(Debug, Clone, Error, PartialEq)]
+pub enum RankIndexError {
+    /// Cluster id value exceeds the valid range.
+    #[error(
+        "invalid cluster id: {raw} exceeds max {}",
+        crate::dfrr::rank::ClusterId::MAX_RAW
+    )]
+    InvalidClusterId {
+        /// Raw value received.
+        raw: u32,
+    },
+    /// Requested cluster is not present in the index.
+    #[error("unknown cluster: {}", cluster_id.as_u32())]
+    UnknownCluster {
+        /// Cluster that was looked up.
+        cluster_id: crate::dfrr::rank::ClusterId,
+    },
+    /// Cluster exists but has no members.
+    #[error("empty cluster: {}", cluster_id.as_u32())]
+    EmptyCluster {
+        /// Empty cluster.
+        cluster_id: crate::dfrr::rank::ClusterId,
+    },
+    /// Distance value is non-finite (`NaN` or infinity).
+    #[error(
+        "invalid distance {distance} for node {} in cluster {}",
+        node.as_u32(),
+        cluster.as_u32()
+    )]
+    InvalidDistance {
+        /// Node involved.
+        node: NodeId,
+        /// Cluster involved.
+        cluster: crate::dfrr::rank::ClusterId,
+        /// Non-finite distance.
+        distance: f32,
+    },
+}
+
+/// Errors for the bucketed frontier used by DFRR search.
+#[derive(Debug, Clone, Error, PartialEq)]
+pub enum FrontierError {
+    /// Bucket count must be at least 1.
+    #[error("invalid bucket count: {count}, must be >= 1")]
+    InvalidBucketCount {
+        /// Configured bucket count.
+        count: usize,
+    },
+    /// Pull size must be at least 1.
+    #[error("invalid pull size: {size}, must be >= 1")]
+    InvalidPullSize {
+        /// Configured pull size.
+        size: usize,
+    },
+    /// Rank index error during frontier push.
+    #[error("rank index error during frontier operation: {0}")]
+    RankIndex(#[from] RankIndexError),
+}
+
+/// Errors for the `IndexState` lane architecture.
+#[derive(Debug, Clone, Error, PartialEq)]
+pub enum IndexStateError {
+    /// Promotion failed because completeness is below threshold.
+    #[error("promote failed: completeness {completeness:.2} below threshold {threshold:.2}")]
+    PromoteFailed {
+        /// Current completeness.
+        completeness: f32,
+        /// Required threshold.
+        threshold: f32,
+    },
+    /// Promotion failed because recall is below threshold.
+    #[error("promote failed: recall@{k} = {recall:.2} below threshold {threshold:.2}")]
+    RecallBelowThreshold {
+        /// Top-k used.
+        k: usize,
+        /// Measured recall.
+        recall: f32,
+        /// Required threshold.
+        threshold: f32,
+    },
+    /// Background build encountered an error.
+    #[error("background HNSW build error: {reason}")]
+    BuildError {
+        /// Error description.
+        reason: String,
+    },
+    /// Query dispatched during a transition that has no active index.
+    #[error("query during index state transition")]
+    QueryDuringTransition,
+}
+
+/// Errors for pivot selection.
+#[derive(Debug, Error)]
+pub enum PivotError {
+    /// Pivot count must be at least 1.
+    #[error("invalid pivot count: {count}, must be >= 1")]
+    InvalidPivotCount {
+        /// Configured pivot count.
+        count: usize,
+    },
+    /// No pivots could be selected from the graph.
+    #[error("no pivots available: graph has no enterpoint or nodes")]
+    NoPivotsAvailable,
+    /// Graph error during pivot selection.
+    #[error("graph error during pivot selection: {0}")]
+    Graph(#[from] GraphError),
+    /// Search error during pivot distance computation.
+    #[error("search error during pivot selection: {0}")]
+    Search(#[from] SearchError),
+    /// Vector store error during pivot selection.
+    #[error("vector store error during pivot selection: {0}")]
     VectorStore(#[from] VectorStoreError),
 }
 

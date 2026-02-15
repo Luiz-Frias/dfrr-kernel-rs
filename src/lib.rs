@@ -10,6 +10,8 @@
 pub mod build;
 /// DFRR kernel configuration types.
 pub mod config;
+/// DFRR search kernel modules (rank, frontier, pivots, search loop).
+pub mod dfrr;
 /// Typed errors for graph and snapshot boundaries.
 pub mod errors;
 /// Graph storage skeleton for flat adjacency data.
@@ -27,8 +29,10 @@ pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::DfrrConfig;
+pub use dfrr::rank::{ClusterAssignment, ClusterId, RankIndex};
 pub use errors::{
-    BuildError, DfrrConfigError, GraphError, SearchError, SnapshotError, VectorStoreError,
+    BuildError, DfrrConfigError, FrontierError, GraphError, IndexStateError, PivotError,
+    RankIndexError, SearchError, SnapshotError, VectorStoreError,
 };
 pub use graph::{FlatGraph, LevelGraph};
 pub use mmap::{MmapBytes, MmapGraph};
