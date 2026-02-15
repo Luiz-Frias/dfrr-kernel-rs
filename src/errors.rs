@@ -520,8 +520,10 @@ pub enum IndexStateError {
         /// Error description.
         reason: String,
     },
-    /// Index promotion is currently in-flight for this transition.
-    #[error("index promotion in progress during transition")]
+    /// Promotion is currently unavailable.
+    /// This variant is returned when `try_promote` is called during an in-flight
+    /// build or after promotion has already completed.
+    #[error("index promotion is currently in-flight or already completed")]
     QueryDuringTransition,
 }
 
