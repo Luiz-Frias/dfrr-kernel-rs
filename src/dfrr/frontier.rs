@@ -293,16 +293,20 @@ impl BucketedFrontier {
     }
 
     /// Map a rank in `[0.0, 1.0]` to a bucket index.
+    ///
+    /// Uses `self.buckets.len()` (not `self.config.bucket_count`) so that
+    /// buckets created by `median_split` are reachable by subsequent pushes.
     fn rank_to_bucket(&self, rank: f32) -> usize {
+        let current_count = self.buckets.len();
         let clamped = rank.clamp(0.0, 1.0);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             clippy::cast_precision_loss,
-            reason = "bucket_count is small; product fits in usize"
+            reason = "bucket count is small; product fits in usize"
         )]
-        let idx = (clamped * self.config.bucket_count as f32) as usize;
-        idx.min(self.config.bucket_count.saturating_sub(1))
+        let idx = (clamped * current_count as f32) as usize;
+        idx.min(current_count.saturating_sub(1))
     }
 }
 
@@ -537,5 +541,54 @@ mod tests {
         let pulled = frontier.pull_small(5);
         assert!(pulled.is_empty());
         assert!(frontier.is_empty());
+    }
+
+    // Regression: after median_split grows buckets, new pushes must reach
+    // the newly created buckets. Previously rank_to_bucket used the fixed
+    // config.bucket_count, making post-split buckets unreachable.
+    #[test]
+    fn push_reaches_buckets_created_by_median_split() {
+        // 2 initial buckets, split threshold of 3 — easy to trigger a split
+        // that appends a new bucket.
+        let config = FrontierConfig {
+            bucket_count: 2,
+            pull_size: 4,
+            split_threshold: 3,
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+
+        // Fill the second bucket (rank 0.5–1.0) past the split threshold.
+        for i in 0..6u32 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test values small enough for exact f32"
+            )]
+            let rank = 0.5 + (i as f32) * 0.08; // ranks 0.50..0.90
+            frontier.push_with_rank(make_node(i), 0.5, rank);
+        }
+
+        assert!(frontier.too_big());
+        frontier.median_split();
+
+        // After the split, the last bucket (idx 1) should have overflowed
+        // into a new bucket (idx 2).
+        let count_after_split = frontier.bucket_count();
+        assert!(
+            count_after_split > 2,
+            "median_split should have created a new bucket, got {count_after_split}"
+        );
+
+        // Now push an entry with a high rank that should land in the new
+        // bucket (idx 2). If rank_to_bucket still used config.bucket_count
+        // (2), this would be clamped to bucket 1 instead.
+        frontier.push_with_rank(make_node(99), 0.9, 0.95);
+
+        let sizes = frontier.bucket_sizes();
+        let last_bucket_size = sizes.last().copied().unwrap_or(0);
+        assert!(
+            last_bucket_size > 0,
+            "entry with rank 0.95 should land in the newly created bucket, \
+             but bucket sizes are {sizes:?}"
+        );
     }
 }
