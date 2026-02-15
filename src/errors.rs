@@ -540,6 +540,9 @@ pub enum PivotError {
     /// Vector store error during pivot selection.
     #[error("vector store error during pivot selection: {0}")]
     VectorStore(#[from] VectorStoreError),
+    /// Frontier push error during pivot seeding.
+    #[error("frontier error during pivot seeding: {0}")]
+    Frontier(#[from] FrontierError),
 }
 
 /// Vector storage errors for u8 quantized and f32 vector pathways.

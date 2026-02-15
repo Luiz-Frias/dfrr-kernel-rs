@@ -74,6 +74,9 @@ struct SearchState {
     total_expansions: usize,
     scratch: Vec<f32>,
     query_norm_sq: f32,
+    /// Beam width: `max(ef_search, top_k)`. Controls how many candidates
+    /// are tracked during search for recall tuning.
+    beam_width: usize,
 }
 
 /// Internal scored candidate for result tracking.
@@ -127,12 +130,19 @@ pub fn dfrr_search(
     let mut pivots = choose_pivots(query, graph, vectors, top_level, config.pivots)
         .map_err(pivot_to_search_error)?;
 
+    // Beam width: ef_search controls how many candidates we track during
+    // search, while top_k is how many we return. The beam must be at least
+    // top_k but should respect ef_search for tunable recall.
+    // Note: u32-to-usize never truncates on 32-bit+ targets.
+    let beam_width = (config.ef_search as usize).max(top_k);
+
     let mut state = SearchState {
         visited: vec![false; vectors.len()],
-        best_results: Vec::with_capacity(top_k * 2),
+        best_results: Vec::with_capacity(beam_width),
         total_expansions: 0,
         scratch: vec![0.0_f32; dim],
         query_norm_sq,
+        beam_width,
     };
 
     for level_idx in (0..level_count).rev() {
@@ -146,7 +156,6 @@ pub fn dfrr_search(
             query,
             &pivots,
             level,
-            top_k,
             rank_index,
             default_cluster,
             &config,
@@ -172,7 +181,6 @@ fn search_level(
     query: &[f32],
     pivots: &[NodeId],
     level: u8,
-    top_k: usize,
     rank_index: &RankIndex,
     default_cluster: ClusterId,
     config: &DfrrLoopConfig,
@@ -191,7 +199,6 @@ fn search_level(
         vectors,
         rank_index,
         default_cluster,
-        top_k,
         state,
     )?;
 
@@ -202,7 +209,6 @@ fn search_level(
         vectors,
         query,
         level,
-        top_k,
         rank_index,
         default_cluster,
         config,
@@ -227,10 +233,6 @@ fn search_level(
 }
 
 /// Seed the frontier from the given pivot nodes.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "seeding requires access to all search context"
-)]
 fn seed_from_pivots(
     frontier: &mut BucketedFrontier,
     pivots: &[NodeId],
@@ -238,7 +240,6 @@ fn seed_from_pivots(
     vectors: &impl VectorStore,
     rank_index: &RankIndex,
     default_cluster: ClusterId,
-    top_k: usize,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     for &pivot in pivots {
@@ -263,7 +264,7 @@ fn seed_from_pivots(
             }
             state.total_expansions += 1;
         }
-        insert_candidate(&mut state.best_results, pivot, distance, top_k * 2);
+        insert_candidate(&mut state.best_results, pivot, distance, state.beam_width);
     }
     Ok(())
 }
@@ -279,7 +280,6 @@ fn expand_level(
     vectors: &impl VectorStore,
     query: &[f32],
     level: u8,
-    top_k: usize,
     rank_index: &RankIndex,
     default_cluster: ClusterId,
     config: &DfrrLoopConfig,
@@ -321,7 +321,12 @@ fn expand_level(
 
                 let rank = rank_to_percentile(distance, rank_index, default_cluster);
                 frontier.push_with_rank(neighbor, distance, rank);
-                insert_candidate(&mut state.best_results, neighbor, distance, top_k * 2);
+                insert_candidate(
+                    &mut state.best_results,
+                    neighbor,
+                    distance,
+                    state.beam_width,
+                );
             }
         }
 
@@ -373,17 +378,30 @@ fn finalize_results(
     }
 }
 
-/// Insert a candidate into the best-results list, keeping it sorted and bounded.
+/// Insert a candidate into the best-results list, keeping it sorted, bounded,
+/// and **deduplicated by `NodeId`**.
+///
+/// If `node` already exists in `results`:
+/// - Update its distance only if the new distance is strictly better (lower).
+/// - Otherwise, skip the insertion entirely.
+///
+/// This prevents the same node from appearing multiple times (e.g., when a
+/// pivot is re-seeded across levels), which would crowd out distinct neighbors
+/// and degrade top-k recall.
 fn insert_candidate(
     results: &mut Vec<ScoredCandidate>,
     node: NodeId,
     distance: f32,
     max_size: usize,
 ) {
-    if let Some(existing_pos) = results.iter().position(|existing| existing.node == node) {
-        if OrderedFloat(results[existing_pos].distance) <= OrderedFloat(distance) {
+    // Check for existing entry with the same node.
+    if let Some(existing_pos) = results.iter().position(|c| c.node == node) {
+        let existing = results.get(existing_pos).map(|c| c.distance);
+        if existing.is_some_and(|d| d <= distance) {
+            // Already have this node with equal or better distance — skip.
             return;
         }
+        // Remove the stale entry; we'll re-insert at the correct sorted position.
         results.remove(existing_pos);
     }
 
@@ -460,6 +478,10 @@ fn pivot_to_search_error(e: PivotError) -> SearchError {
         PivotError::Graph(g) => SearchError::Graph(g),
         PivotError::Search(s) => s,
         PivotError::VectorStore(v) => SearchError::VectorStore(v),
+        PivotError::Frontier(_) => SearchError::CapacityOverflow {
+            context: "frontier push during pivot seeding",
+            value: 0,
+        },
     }
 }
 

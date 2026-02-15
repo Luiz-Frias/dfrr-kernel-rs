@@ -98,7 +98,6 @@ pub fn choose_pivots(
             distance: d,
         });
     }
-    }
 
     // Sort: distance ascending, then node id ascending (deterministic).
     candidates.sort_by(|a, b| {
@@ -154,7 +153,8 @@ pub fn select_descent_pivots(
 ///
 /// # Errors
 ///
-/// Returns errors from distance computation or frontier push.
+/// Returns errors from distance computation or frontier push (e.g., unknown
+/// cluster or invalid distance in the rank index).
 pub fn seed_frontier(
     frontier: &mut BucketedFrontier,
     pivots: &[NodeId],
@@ -165,8 +165,7 @@ pub fn seed_frontier(
 ) -> Result<(), PivotError> {
     for &pivot in pivots {
         let distance = cosine_distance(query, pivot, vectors)?;
-        // Push into frontier; rank index errors are non-fatal for seeding.
-        let _push_result = frontier.push(pivot, distance, cluster_id, rank_index);
+        frontier.push(pivot, distance, cluster_id, rank_index)?;
     }
     Ok(())
 }

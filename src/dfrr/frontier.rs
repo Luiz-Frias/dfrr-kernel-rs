@@ -235,8 +235,16 @@ impl BucketedFrontier {
         self.complete.get(bucket_idx).copied().unwrap_or(true)
     }
 
-    /// Prune complete buckets: mark any bucket whose minimum rank is ≥ the
-    /// given threshold as complete.
+    /// Prune complete buckets: mark any non-empty bucket whose minimum rank
+    /// is **strictly greater than** the given threshold as complete.
+    ///
+    /// Uses strict `>` (not `>=`) to avoid pruning buckets that contain
+    /// candidates at the same quality as `best_rank`. In particular, when
+    /// `best_rank` is `0.0` (the nearest candidate so far), `>=` would mark
+    /// every bucket complete and terminate search prematurely.
+    ///
+    /// Empty buckets are left untouched — they are already skipped by
+    /// `pull_small` and do not need to be marked complete.
     pub fn prune_complete(&mut self, best_rank: f32) {
         for idx in 0..self.buckets.len() {
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
@@ -248,7 +256,7 @@ impl BucketedFrontier {
                 .buckets
                 .get(idx)
                 .and_then(|bucket| bucket.first())
-                .is_none_or(|first| first.rank >= best_rank);
+                .is_some_and(|first| first.rank > best_rank);
 
             if should_complete {
                 self.complete
@@ -306,7 +314,6 @@ impl BucketedFrontier {
     fn rank_to_bucket(&self, rank: f32) -> usize {
         let current_count = self.buckets.len();
         let clamped = rank.clamp(0.0, 1.0);
-        let bucket_count = self.buckets.len();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -564,7 +571,8 @@ mod tests {
         assert!(FrontierConfig::default().validate().is_ok());
     }
 
-    // Prune complete: buckets with min_rank >= threshold get marked complete
+    // Prune complete: buckets with min_rank > threshold get marked complete;
+    // buckets with min_rank == threshold are kept active (strict >).
     #[test]
     fn prune_complete_marks_high_rank_buckets() {
         let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
@@ -576,8 +584,37 @@ mod tests {
         frontier.prune_complete(0.50);
 
         assert!(!frontier.is_bucket_complete(0)); // rank 0.05 < 0.50
-        assert!(frontier.is_bucket_complete(4)); // rank 0.50 >= 0.50
-        assert!(frontier.is_bucket_complete(7)); // rank 0.95 >= 0.50
+        assert!(!frontier.is_bucket_complete(4)); // rank 0.50 == 0.50 (kept active)
+        assert!(frontier.is_bucket_complete(7)); // rank 0.95 > 0.50
+    }
+
+    // Regression: prune_complete with best_rank == 0.0 must not kill all
+    // buckets. Previously `>=` caused every bucket to be marked complete
+    // because all ranks satisfy `rank >= 0.0`.
+    #[test]
+    fn prune_complete_zero_rank_does_not_kill_all() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.01, 0.00); // best possible rank
+        frontier.push_with_rank(make_node(1), 0.1, 0.10); // bucket 0
+        frontier.push_with_rank(make_node(2), 0.5, 0.50); // bucket 4
+        frontier.push_with_rank(make_node(3), 0.9, 0.95); // bucket 7
+
+        frontier.prune_complete(0.0);
+
+        // With strict >, bucket 0 (min_rank 0.0 == best_rank) stays active.
+        assert!(
+            !frontier.is_bucket_complete(0),
+            "bucket 0 must not be pruned at rank 0.0"
+        );
+        // Buckets with rank > 0.0 get pruned.
+        assert!(frontier.is_bucket_complete(4), "bucket 4 should be pruned");
+        assert!(frontier.is_bucket_complete(7), "bucket 7 should be pruned");
+        // Frontier is not empty — bucket 0 is still active.
+        assert!(
+            !frontier.is_empty(),
+            "frontier should not be empty after prune at 0.0"
+        );
     }
 
     // Empty frontier behavior
