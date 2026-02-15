@@ -245,10 +245,9 @@ fn seed_from_pivots(
 ) -> Result<(), SearchError> {
     for &pivot in pivots {
         let pivot_idx = pivot.try_to_usize().map_err(GraphError::from)?;
-        if state.visited.get(pivot_idx).copied().unwrap_or(true) {
-            continue;
-        }
 
+        // Always seed pivots into the frontier (even if visited at a higher
+        // level) so descent pivots actually participate in lower-level expansion.
         let distance = cosine_distance(
             query,
             pivot,
@@ -259,10 +258,13 @@ fn seed_from_pivots(
         let rank = rank_to_percentile(distance, rank_index, default_cluster);
         frontier.push_with_rank(pivot, distance, rank);
 
-        if let Some(v) = state.visited.get_mut(pivot_idx) {
-            *v = true;
+        let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(true);
+        if !was_visited {
+            if let Some(v) = state.visited.get_mut(pivot_idx) {
+                *v = true;
+            }
+            state.total_expansions += 1;
         }
-        state.total_expansions += 1;
         insert_candidate(&mut state.best_results, pivot, distance, top_k * 2);
     }
     Ok(())
