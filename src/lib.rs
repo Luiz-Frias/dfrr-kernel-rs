@@ -16,6 +16,8 @@ pub mod dfrr;
 pub mod errors;
 /// Graph storage skeleton for flat adjacency data.
 pub mod graph;
+/// Three-lane index state architecture (staging/ready).
+pub mod index_state;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;
 /// Baseline search API for phase 04.
@@ -36,6 +38,7 @@ pub use errors::{
     RankIndexError, SearchError, SnapshotError, VectorStoreError,
 };
 pub use graph::{FlatGraph, LevelGraph};
+pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};
 pub use mmap::{MmapBytes, MmapGraph};
 pub use search::{
     DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult, SearchSignalCode,
