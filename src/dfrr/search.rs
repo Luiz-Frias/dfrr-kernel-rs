@@ -297,9 +297,7 @@ fn expand_level(
         }
 
         for entry in &batch {
-            let Ok(neighbors) = layer.active_neighbors(entry.node) else {
-                continue;
-            };
+            let neighbors = layer.active_neighbors(entry.node)?;
 
             for neighbor in neighbors {
                 let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
