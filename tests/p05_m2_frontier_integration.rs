@@ -164,15 +164,14 @@ fn p05_m2_13_stress_split_and_drain() -> TestResult {
 
     // Verify ordering: pulled entries should be in rank order
     for window in all_pulled.windows(2) {
-        let (a, b) = (window.first(), window.get(1));
-        if let (Some(a), Some(b)) = (a, b) {
-            assert!(
-                a.rank <= b.rank || (a.rank - b.rank).abs() < f32::EPSILON,
-                "pulled entries should be rank-ordered: {} vs {}",
-                a.rank,
-                b.rank
-            );
-        }
+        let a = &window[0];
+        let b = &window[1];
+        assert!(
+            a.rank <= b.rank || (a.rank - b.rank).abs() < f32::EPSILON,
+            "pulled entries should be rank-ordered: {} vs {}",
+            a.rank,
+            b.rank
+        );
     }
 
     Ok(())

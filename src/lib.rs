@@ -16,7 +16,7 @@ pub mod dfrr;
 pub mod errors;
 /// Graph storage skeleton for flat adjacency data.
 pub mod graph;
-/// Three-lane index state architecture (staging/ready).
+/// Three-lane index state architecture (staging/building/ready).
 pub mod index_state;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;

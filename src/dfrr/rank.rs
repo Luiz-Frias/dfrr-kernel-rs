@@ -19,8 +19,9 @@
 //! storing them in a `BTreeMap<OrderedFloat<f32>, Vec<NodeId>>` per cluster.
 //!
 //! At query time, `percentile_rank` converts a raw distance into a `[0.0, 1.0]`
-//! percentile via binary-search position in the sorted tree. Lower percentile =
-//! better candidate.
+//! percentile by counting entries strictly below that distance in sorted order.
+//! The scan is linear in cluster size because this baseline stores distances
+//! in an in-memory map.
 
 use crate::errors::RankIndexError;
 use crate::types::NodeId;
@@ -84,7 +85,7 @@ impl From<ClusterId> for u32 {
 ///
 /// Each cluster maintains a sorted map from distance to node ids. At query time,
 /// a raw distance is converted to a percentile rank in `[0.0, 1.0]` by counting
-/// the fraction of entries at or below that distance.
+/// the fraction of entries strictly below that distance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RankIndex {
     /// Per-cluster sorted distance maps.
@@ -154,6 +155,7 @@ impl RankIndex {
     /// Returns a value in `[0.0, 1.0]` where lower = better (closer to reference).
     /// The percentile is the fraction of cluster members whose distance is
     /// **strictly less than** `raw_distance`, divided by total count.
+    /// Complexity is O(n) due to linear scan of the cluster distribution.
     ///
     /// # Special cases
     ///

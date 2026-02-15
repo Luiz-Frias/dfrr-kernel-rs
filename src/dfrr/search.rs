@@ -225,6 +225,16 @@ fn search_level(
             raw_distance: candidate.distance,
         });
     }
+
+    descent_entries.sort_by(|a, b| {
+        OrderedFloat(a.rank)
+            .cmp(&OrderedFloat(b.rank))
+            .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
+    });
+
+    let mut seen_nodes = HashSet::with_capacity(descent_entries.len());
+    descent_entries.retain(|entry| seen_nodes.insert(entry.node));
+
     Ok(select_descent_pivots(
         &descent_entries,
         graph,
@@ -254,17 +264,17 @@ fn seed_from_pivots(
             state.query_norm_sq,
             &mut state.scratch,
         )?;
+        state.total_expansions += 1;
         let rank = rank_to_percentile(distance, rank_index, default_cluster);
         frontier.push_with_rank(pivot, distance, rank);
 
-        let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(true);
+        let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(false);
         if !was_visited {
             if let Some(v) = state.visited.get_mut(pivot_idx) {
                 *v = true;
             }
-            state.total_expansions += 1;
+            insert_candidate(&mut state.best_results, pivot, distance, state.beam_width);
         }
-        insert_candidate(&mut state.best_results, pivot, distance, state.beam_width);
     }
     Ok(())
 }
@@ -291,7 +301,7 @@ fn expand_level(
     while !frontier.is_empty() && iterations < config.max_iterations {
         iterations += 1;
 
-        let batch = frontier.pull_small(0);
+        let batch = frontier.pull_small(config.frontier.pull_size);
         if batch.is_empty() {
             break;
         }
@@ -472,6 +482,9 @@ fn pivot_to_search_error(e: PivotError) -> SearchError {
         PivotError::NoPivotsAvailable => SearchError::MissingEnterpoint,
         PivotError::InvalidPivotCount { count } => SearchError::InvalidEfSearch {
             value: u32::try_from(count).unwrap_or(u32::MAX),
+        },
+        PivotError::InvalidDimension { expected, found } => {
+            SearchError::DimensionMismatch { expected, found }
         },
         PivotError::Graph(g) => SearchError::Graph(g),
         PivotError::Search(s) => s,

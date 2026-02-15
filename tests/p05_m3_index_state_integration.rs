@@ -1,6 +1,10 @@
 //! Integration tests for P05 Milestone 3 — `IndexState` lane architecture.
 
-use semantic_code_dfrr_hnsw::{DfrrConfig, Float32Vectors, IndexState, PromoteConfig};
+use semantic_code_dfrr_hnsw::{
+    DfrrConfig, Float32Vectors, IndexState, IndexStateError, PromoteConfig,
+};
+use std::io;
+use tokio::time::{Duration, sleep};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -26,8 +30,8 @@ fn fixture_config() -> DfrrConfig {
 }
 
 // P05.M3.13 — Integration test: full lifecycle staging → promote → ready
-#[test]
-fn p05_m3_13_full_lifecycle_staging_promote_ready() -> TestResult {
+#[tokio::test]
+async fn p05_m3_13_full_lifecycle_staging_promote_ready() -> TestResult {
     let vectors = fixture_vectors();
     let config = fixture_config();
     let promote = PromoteConfig {
@@ -47,8 +51,36 @@ fn p05_m3_13_full_lifecycle_staging_promote_ready() -> TestResult {
     let staging_top = staging_results.first().map(|r| r.node.as_u32());
     assert_eq!(staging_top, Some(0), "staging should find node 0");
 
-    // 3. Promote to ready
-    let ready_state = state.try_promote(config, promote).map_err(|(_, e)| e)?;
+    // 3. Start promotion; this should move to Building.
+    let mut state = state
+        .try_promote(config, promote)
+        .await
+        .map_err(|(_, e)| e)?;
+    assert!(state.is_building());
+
+    // Queries remain available while in Building.
+    let building_results = state.query(&[1.0, 0.0, 0.0], 3)?;
+    assert_eq!(building_results.first().map(|r| r.node.as_u32()), Some(0));
+
+    // Poll until Ready.
+    let mut attempts = 0_u32;
+    let ready_state = loop {
+        attempts += 1;
+        if attempts > 128 {
+            return Err(
+                io::Error::other("promotion did not become ready within polling budget").into(),
+            );
+        }
+        match state.try_promote(config, promote).await {
+            Ok(state) => break state,
+            Err((next_state, IndexStateError::QueryDuringTransition)) => {
+                state = next_state;
+                sleep(Duration::from_millis(1)).await;
+            },
+            Err((_, err)) => return Err(err.into()),
+        }
+    };
+
     assert!(ready_state.is_ready());
 
     // 4. Query while ready — should use HNSW
@@ -67,11 +99,8 @@ fn p05_m3_13_full_lifecycle_staging_promote_ready() -> TestResult {
 }
 
 // P05.M3.14 — Integration test: concurrent queries during background build
-// Note: This test verifies that staging queries work correctly while HNSW
-// could be building in background. Since try_promote is synchronous in v1,
-// we simulate the concurrency by interleaving queries and promotion.
-#[test]
-fn p05_m3_14_queries_during_build_simulation() -> TestResult {
+#[tokio::test]
+async fn p05_m3_14_queries_during_build() -> TestResult {
     let vectors = fixture_vectors();
     let config = fixture_config();
 
@@ -93,16 +122,48 @@ fn p05_m3_14_queries_during_build_simulation() -> TestResult {
         );
     }
 
-    // Promote
+    // Start asynchronous promotion.
     let promote = PromoteConfig {
         completeness_threshold: 0.0,
         recall_threshold: 0.0,
         recall_k: 2,
         sample_count: 2,
     };
-    let ready = state.try_promote(config, promote).map_err(|(_, e)| e)?;
+    let mut state = state
+        .try_promote(config, promote)
+        .await
+        .map_err(|(_, e)| e)?;
 
-    // Issue the same queries in ready mode
+    // Poll once while issueing more staging queries.
+    let mut query_rounds = 0;
+    let ready = loop {
+        match state.try_promote(config, promote).await {
+            Ok(state) => {
+                break state;
+            },
+            Err((next_state, IndexStateError::QueryDuringTransition)) => {
+                state = next_state;
+                for query in &queries {
+                    let results = state.query(query, 2)?;
+                    assert!(
+                        !results.is_empty(),
+                        "building query should return results for {query:?}"
+                    );
+                }
+                query_rounds += 1;
+                if query_rounds > 50 {
+                    return Err(io::Error::other(
+                        "promotion did not become ready within polling budget",
+                    )
+                    .into());
+                }
+                sleep(Duration::from_millis(1)).await;
+            },
+            Err((_, err)) => return Err(err.into()),
+        }
+    };
+
+    // Issue the same queries in ready mode.
     for query in &queries {
         let results = ready.query(query, 2)?;
         assert!(

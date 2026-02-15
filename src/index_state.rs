@@ -22,7 +22,7 @@
 //! 1. **Completeness** ≥ threshold: `indexed_count / total_count`.
 //! 2. **Recall\@k** ≥ threshold: sample queries compared between flat and HNSW.
 
-use crate::build::build_graph;
+use crate::build::build_graph_with_progress;
 use crate::config::DfrrConfig;
 use crate::errors::IndexStateError;
 use crate::graph::FlatGraph;
@@ -30,6 +30,9 @@ use crate::search::{DfrrSearchConfig, SearchResult, search};
 use crate::types::NodeId;
 use crate::vectors::{Float32Vectors, VectorStore};
 use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 /// Promotion configuration for `try_promote`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,7 +168,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0_f32, |acc, v| acc + v)
 }
 
-/// Index state: staging (flat brute-force) or ready (HNSW).
+/// Index state across staging, background build, and ready query lanes.
 #[derive(Debug)]
 pub enum IndexState {
     /// Lane 1: flat brute-force serving while HNSW builds in background.
@@ -174,6 +177,19 @@ pub enum IndexState {
         flat_index: FlatCosineIndex,
         /// Completeness: `indexed_count / total_count`.
         completeness: f32,
+    },
+    /// Lane 2: background HNSW build in progress.
+    Building {
+        /// Brute-force cosine index for staged queries.
+        flat_index: FlatCosineIndex,
+        /// Shared counter for build progress, and resulting graph once ready.
+        build_task: BuildTaskState,
+        /// Source vectors for final recall validation.
+        vectors: Float32Vectors,
+        /// DFRR configuration used to finish and validate HNSW build.
+        dfrr_config: DfrrConfig,
+        /// Promotion gate config used for the pending transition.
+        promote_config: PromoteConfig,
     },
     /// Lane 3: HNSW search after successful promotion.
     Ready {
@@ -184,6 +200,33 @@ pub enum IndexState {
         /// DFRR configuration used for search.
         dfrr_config: DfrrConfig,
     },
+}
+
+/// Progress tracking state for background HNSW construction.
+#[derive(Debug)]
+pub struct BuildTaskState {
+    handle: tokio::task::JoinHandle<Result<FlatGraph, String>>,
+    indexed_count: Arc<AtomicUsize>,
+    total_count: usize,
+}
+
+impl BuildTaskState {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "ratio requires floating-point conversion to report completeness"
+    )]
+    fn completeness(&self) -> f32 {
+        if self.total_count == 0 {
+            return 1.0;
+        }
+
+        let indexed = self.indexed_count.load(AtomicOrdering::Acquire);
+        (indexed as f32 / self.total_count as f32).clamp(0.0, 1.0)
+    }
+
+    fn is_running(&self) -> bool {
+        !self.handle.is_finished()
+    }
 }
 
 impl IndexState {
@@ -208,7 +251,9 @@ impl IndexState {
     /// Dispatch a query to the active index variant.
     pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, IndexStateError> {
         match self {
-            Self::Staging { flat_index, .. } => flat_index.query(q, k),
+            Self::Staging { flat_index, .. } | Self::Building { flat_index, .. } => {
+                flat_index.query(q, k)
+            },
             Self::Ready {
                 graph,
                 vectors,
@@ -225,11 +270,18 @@ impl IndexState {
 
     /// Current completeness value.
     #[must_use]
-    pub const fn completeness(&self) -> f32 {
+    pub fn completeness(&self) -> f32 {
         match self {
             Self::Staging { completeness, .. } => *completeness,
+            Self::Building { build_task, .. } => build_task.completeness(),
             Self::Ready { .. } => 1.0,
         }
+    }
+
+    /// Whether this state is actively building.
+    #[must_use]
+    pub const fn is_building(&self) -> bool {
+        matches!(self, Self::Building { .. })
     }
 
     /// Whether this state is staging (flat index).
@@ -246,98 +298,155 @@ impl IndexState {
 
     /// Attempt to promote from staging to ready.
     ///
-    /// Builds the HNSW graph synchronously, validates recall against the flat
-    /// index, and transitions to `Ready` if both completeness and recall pass.
+    /// On `Staging`, this launches a background HNSW build and transitions to
+    /// `Building` when completeness allows. On `Building`, it polls the active
+    /// task and transitions to `Ready` only when build and recall validation
+    /// both pass.
     ///
     /// # Errors
     ///
     /// Returns `IndexStateError::PromoteFailed` if completeness is below threshold.
+    /// Returns `IndexStateError::QueryDuringTransition` if a promotion is already
+    /// in progress.
     /// Returns `IndexStateError::RecallBelowThreshold` if recall is insufficient.
     /// Returns `IndexStateError::BuildError` on HNSW construction failure.
-    /// Returns `IndexStateError::QueryDuringTransition` if called on `Ready`.
-    pub fn try_promote(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "promotion flow combines validation, background scheduling, polling, and recall checks"
+    )]
+    pub async fn try_promote(
         self,
         dfrr_config: DfrrConfig,
         promote_config: PromoteConfig,
     ) -> Result<Self, (Self, IndexStateError)> {
-        let Self::Staging {
-            flat_index,
-            completeness,
-        } = self
-        else {
-            return Err((self, IndexStateError::QueryDuringTransition));
-        };
+        match self {
+            Self::Staging {
+                flat_index,
+                completeness,
+            } => {
+                if completeness < promote_config.completeness_threshold {
+                    return Err((
+                        Self::Staging {
+                            flat_index,
+                            completeness,
+                        },
+                        IndexStateError::PromoteFailed {
+                            completeness,
+                            threshold: promote_config.completeness_threshold,
+                        },
+                    ));
+                }
 
-        // Gate 1: completeness
-        if completeness < promote_config.completeness_threshold {
-            return Err((
-                Self::Staging {
+                let vectors = flat_index.vectors().clone();
+                let vectors_for_build = vectors.clone();
+                let indexed_count = Arc::new(AtomicUsize::new(0));
+                let indexed_count_for_task = Arc::clone(&indexed_count);
+
+                let handle = tokio::task::spawn_blocking(move || -> Result<FlatGraph, String> {
+                    let mut graph =
+                        FlatGraph::new(dfrr_config.max_levels, dfrr_config.max_neighbors)
+                            .map_err(|e| format!("graph creation: {e}"))?;
+                    let mut on_progress = move |indexed: usize| {
+                        indexed_count_for_task.store(indexed, AtomicOrdering::Release);
+                    };
+                    build_graph_with_progress(
+                        &mut graph,
+                        &vectors_for_build,
+                        dfrr_config,
+                        &mut on_progress,
+                    )
+                    .map_err(|e| format!("HNSW build: {e}"))?;
+                    Ok(graph)
+                });
+
+                Ok(Self::Building {
                     flat_index,
-                    completeness,
-                },
-                IndexStateError::PromoteFailed {
-                    completeness,
-                    threshold: promote_config.completeness_threshold,
-                },
-            ));
-        }
-
-        // Build HNSW graph
-        let vectors = flat_index.vectors().clone();
-        let mut graph =
-            FlatGraph::new(dfrr_config.max_levels, dfrr_config.max_neighbors).map_err(|e| {
-                (
-                    Self::Staging {
-                        flat_index: FlatCosineIndex::new(vectors.clone()),
-                        completeness,
+                    build_task: BuildTaskState {
+                        handle,
+                        indexed_count,
+                        total_count: vectors.len(),
                     },
-                    IndexStateError::BuildError {
-                        reason: format!("graph creation: {e}"),
+                    vectors,
+                    dfrr_config,
+                    promote_config,
+                })
+            },
+            Self::Building {
+                flat_index,
+                build_task,
+                vectors,
+                dfrr_config,
+                promote_config,
+            } => {
+                if build_task.is_running() {
+                    return Err((
+                        Self::Building {
+                            flat_index,
+                            build_task,
+                            vectors,
+                            dfrr_config,
+                            promote_config,
+                        },
+                        IndexStateError::QueryDuringTransition,
+                    ));
+                }
+
+                let task_completeness = build_task.completeness();
+                let graph = match build_task.handle.await {
+                    Ok(Ok(graph)) => graph,
+                    Ok(Err(reason)) => {
+                        return Err((
+                            Self::Staging {
+                                flat_index,
+                                completeness: task_completeness,
+                            },
+                            IndexStateError::BuildError { reason },
+                        ));
                     },
-                )
-            })?;
+                    Err(error) => {
+                        return Err((
+                            Self::Staging {
+                                flat_index,
+                                completeness: task_completeness,
+                            },
+                            IndexStateError::BuildError {
+                                reason: format!("spawn_blocking join error: {error}"),
+                            },
+                        ));
+                    },
+                };
 
-        let _build_result = build_graph(&mut graph, &vectors, dfrr_config).map_err(|e| {
-            (
-                Self::Staging {
-                    flat_index: FlatCosineIndex::new(vectors.clone()),
-                    completeness,
-                },
-                IndexStateError::BuildError {
-                    reason: format!("HNSW build: {e}"),
-                },
-            )
-        })?;
+                let recall = validate_recall(
+                    &flat_index,
+                    &graph,
+                    &vectors,
+                    dfrr_config,
+                    promote_config.recall_k,
+                    promote_config.sample_count,
+                );
 
-        // Gate 2: recall@k validation
-        let recall = validate_recall(
-            &flat_index,
-            &graph,
-            &vectors,
-            dfrr_config,
-            promote_config.recall_k,
-            promote_config.sample_count,
-        );
+                if recall < promote_config.recall_threshold {
+                    return Err((
+                        Self::Staging {
+                            flat_index,
+                            completeness: task_completeness,
+                        },
+                        IndexStateError::RecallBelowThreshold {
+                            k: promote_config.recall_k,
+                            recall,
+                            threshold: promote_config.recall_threshold,
+                        },
+                    ));
+                }
 
-        if recall < promote_config.recall_threshold {
-            return Err((
-                Self::Staging {
-                    flat_index: FlatCosineIndex::new(vectors),
-                    completeness,
-                },
-                IndexStateError::RecallBelowThreshold {
-                    k: promote_config.recall_k,
-                    recall,
-                    threshold: promote_config.recall_threshold,
-                },
-            ));
+                Ok(Self::Ready {
+                    graph,
+                    vectors,
+                    dfrr_config,
+                })
+            },
+            Self::Ready { .. } => Err((self, IndexStateError::QueryDuringTransition)),
         }
-
-        Ok(Self::Ready {
-            graph,
-            vectors,
-            dfrr_config,
-        })
     }
 }
 
@@ -392,21 +501,21 @@ fn validate_recall(
         };
 
         // Compute overlap.
-        let flat_nodes: Vec<NodeId> = flat_results.iter().map(|r| r.node).collect();
+        let flat_set: HashSet<NodeId> = flat_results.iter().map(|r| r.node).collect();
         let mut overlap = 0u32;
         for hnsw_result in &hnsw_results {
-            if flat_nodes.contains(&hnsw_result.node) {
+            if flat_set.contains(&hnsw_result.node) {
                 overlap += 1;
             }
         }
 
-        let denominator = flat_nodes.len().max(1) as f32;
+        let denominator = flat_set.len().max(1) as f32;
         total_recall += overlap as f32 / denominator;
         valid_samples += 1;
     }
 
     if valid_samples == 0 {
-        return 1.0;
+        return 0.0;
     }
 
     total_recall / valid_samples as f32
@@ -419,6 +528,7 @@ fn validate_recall(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::{Duration, sleep};
 
     fn tiny_vectors() -> Float32Vectors {
         Float32Vectors::from_f32(&[
@@ -463,7 +573,7 @@ mod tests {
         let vectors = tiny_vectors();
         let config = tiny_dfrr_config();
         let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors).unwrap();
-        build_graph(&mut graph, &vectors, config).unwrap();
+        crate::build::build_graph(&mut graph, &vectors, config).unwrap();
 
         let state = IndexState::ready(graph, vectors, config);
         assert!(state.is_ready());
@@ -480,8 +590,8 @@ mod tests {
     }
 
     // P05.M3.11 — promote fails when completeness below threshold
-    #[test]
-    fn p05_m3_11_promote_fails_low_completeness() {
+    #[tokio::test]
+    async fn p05_m3_11_promote_fails_low_completeness() {
         let vectors = tiny_vectors();
         let mut state = IndexState::staging(vectors);
 
@@ -500,7 +610,7 @@ mod tests {
             ..PromoteConfig::default()
         };
 
-        let result = state.try_promote(config, promote);
+        let result = state.try_promote(config, promote).await;
         assert!(result.is_err());
         let (returned_state, err) = result.unwrap_err();
         assert!(returned_state.is_staging());
@@ -508,13 +618,13 @@ mod tests {
     }
 
     // P05.M3.12 — promote fails when recall below threshold (contrived)
-    #[test]
-    fn p05_m3_12_promote_fails_low_recall() {
+    #[tokio::test]
+    async fn p05_m3_12_promote_fails_low_recall() {
         let vectors = tiny_vectors();
         let state = IndexState::staging(vectors);
         let config = tiny_dfrr_config();
 
-        // Set impossibly high recall threshold
+        // Set an impossibly high recall threshold.
         let promote = PromoteConfig {
             completeness_threshold: 0.0,
             recall_threshold: 1.1, // impossible
@@ -522,11 +632,26 @@ mod tests {
             sample_count: 2,
         };
 
-        let result = state.try_promote(config, promote);
-        assert!(result.is_err());
-        let (returned_state, err) = result.unwrap_err();
-        assert!(returned_state.is_staging());
-        assert!(matches!(err, IndexStateError::RecallBelowThreshold { .. }));
+        let mut state = state.try_promote(config, promote).await.unwrap();
+        assert!(state.is_building());
+
+        loop {
+            match state.try_promote(config, promote).await {
+                Ok(state) => {
+                    panic!(
+                        "expected recall gate failure for threshold 1.1, got ready state {state:?}"
+                    );
+                },
+                Err((next_state, IndexStateError::QueryDuringTransition)) => {
+                    state = next_state;
+                    sleep(Duration::from_millis(1)).await;
+                },
+                Err((_, err)) => {
+                    assert!(matches!(err, IndexStateError::RecallBelowThreshold { .. }));
+                    break;
+                },
+            }
+        }
     }
 
     // P05.M3.07 — completeness tracking
@@ -542,9 +667,9 @@ mod tests {
         assert!((empty_state.completeness() - 0.0).abs() < f32::EPSILON);
     }
 
-    // Full lifecycle: staging → promote → ready
-    #[test]
-    fn p05_m3_13_full_lifecycle() {
+    // P05.M3.13 — query during Building and poll to ready
+    #[tokio::test]
+    async fn p05_m3_13_building_query_and_full_lifecycle() {
         let vectors = tiny_vectors();
         let state = IndexState::staging(vectors);
         assert!(state.is_staging());
@@ -553,7 +678,7 @@ mod tests {
         let staging_results = state.query(&[1.0, 0.0], 2).unwrap();
         assert!(!staging_results.is_empty());
 
-        // Promote
+        // Start background promotion.
         let config = tiny_dfrr_config();
         let promote = PromoteConfig {
             completeness_threshold: 0.5,
@@ -562,10 +687,33 @@ mod tests {
             sample_count: 2,
         };
 
-        let ready_state = state.try_promote(config, promote).unwrap();
+        let mut state = state.try_promote(config, promote).await.unwrap();
+        assert!(state.is_building());
+
+        let building_query = state.query(&[1.0, 0.0], 2).unwrap();
+        assert_eq!(building_query, staging_results);
+
+        let ready_state = loop {
+            match state.try_promote(config, promote).await {
+                Ok(state) if state.is_ready() => break state,
+                Err((next_state, IndexStateError::QueryDuringTransition)) => {
+                    state = next_state;
+                    let poll_results = state.query(&[1.0, 0.0], 2).unwrap();
+                    assert!(!poll_results.is_empty());
+                    sleep(Duration::from_millis(1)).await;
+                },
+                Ok(state) => {
+                    assert!(state.is_ready());
+                    break state;
+                },
+                Err((_, err)) => {
+                    panic!("promotion failed while building: {err}");
+                },
+            }
+        };
         assert!(ready_state.is_ready());
 
-        // Query in ready mode
+        // Query in ready mode.
         let ready_results = ready_state.query(&[1.0, 0.0], 2).unwrap();
         assert!(!ready_results.is_empty());
 
@@ -576,6 +724,48 @@ mod tests {
             staging_top, ready_top,
             "staging and ready should agree on top-1"
         );
+    }
+
+    // P05.M3.14 — completeness is tracked dynamically while building.
+    #[tokio::test]
+    async fn p05_m3_14_building_completeness_reflects_progress() {
+        let vectors = tiny_vectors();
+        let state = IndexState::staging(vectors);
+
+        let config = tiny_dfrr_config();
+        let promote = PromoteConfig {
+            completeness_threshold: 0.0,
+            recall_threshold: 0.0,
+            recall_k: 1,
+            sample_count: 1,
+        };
+
+        let mut state = state.try_promote(config, promote).await.unwrap();
+        assert!(state.is_building());
+
+        let mut max_observed = state.completeness();
+        for _ in 0..128 {
+            max_observed = max_observed.max(state.completeness());
+            match state.try_promote(config, promote).await {
+                Ok(state) => {
+                    assert!(state.is_ready());
+                    assert!((state.completeness() - 1.0).abs() < f32::EPSILON);
+                    return;
+                },
+                Err((next_state, IndexStateError::QueryDuringTransition)) => {
+                    state = next_state;
+                    let current = state.completeness();
+                    assert!(current >= max_observed);
+                    max_observed = max_observed.max(current);
+                    sleep(Duration::from_millis(1)).await;
+                },
+                Err((_, err)) => {
+                    panic!("promotion unexpectedly failed while tracking completeness: {err}");
+                },
+            }
+        }
+
+        panic!("promotion did not finish while monitoring completeness");
     }
 
     #[test]
@@ -597,15 +787,15 @@ mod tests {
     }
 
     // Promote on already ready state returns error
-    #[test]
-    fn promote_on_ready_returns_error() {
+    #[tokio::test]
+    async fn promote_on_ready_returns_error() {
         let vectors = tiny_vectors();
         let config = tiny_dfrr_config();
         let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors).unwrap();
-        build_graph(&mut graph, &vectors, config).unwrap();
+        crate::build::build_graph(&mut graph, &vectors, config).unwrap();
 
         let state = IndexState::ready(graph, vectors, config);
-        let result = state.try_promote(config, PromoteConfig::default());
+        let result = state.try_promote(config, PromoteConfig::default()).await;
         assert!(result.is_err());
         let (_, err) = result.unwrap_err();
         assert!(matches!(err, IndexStateError::QueryDuringTransition));

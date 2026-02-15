@@ -180,14 +180,14 @@ fn p05_e2e_01_dfrr_results_score_ordered() -> TestResult {
     let result = dfrr_search(&graph, &vectors, &query, 8, &rank_index, c0, config)?;
 
     for window in result.results.windows(2) {
-        if let (Some(a), Some(b)) = (window.first(), window.get(1)) {
-            assert!(
-                a.score >= b.score - 1e-6,
-                "results should be score-descending: {} vs {}",
-                a.score,
-                b.score
-            );
-        }
+        let a = &window[0];
+        let b = &window[1];
+        assert!(
+            a.score >= b.score - 1e-6,
+            "results should be score-descending: {} vs {}",
+            a.score,
+            b.score
+        );
     }
 
     Ok(())

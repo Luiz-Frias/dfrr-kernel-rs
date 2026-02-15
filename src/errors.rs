@@ -520,14 +520,22 @@ pub enum IndexStateError {
         /// Error description.
         reason: String,
     },
-    /// Query dispatched during a transition that has no active index.
-    #[error("query during index state transition")]
+    /// Index promotion is currently in-flight for this transition.
+    #[error("index promotion in progress during transition")]
     QueryDuringTransition,
 }
 
 /// Errors for pivot selection.
 #[derive(Debug, Error)]
 pub enum PivotError {
+    /// Query vector dimensionality does not match index dimensionality.
+    #[error("query dimension mismatch: expected {expected}, found {found}")]
+    InvalidDimension {
+        /// Expected vector dimension.
+        expected: usize,
+        /// Dimension on input query vector.
+        found: usize,
+    },
     /// Pivot count must be at least 1.
     #[error("invalid pivot count: {count}, must be >= 1")]
     InvalidPivotCount {

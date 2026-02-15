@@ -45,8 +45,25 @@ pub fn build_graph(
     vectors: &impl VectorStore,
     config: DfrrConfig,
 ) -> Result<BuildResult, BuildError> {
+    build_graph_with_progress(graph, vectors, config, &mut |_| {})
+}
+
+/// Build an HNSW graph with per-node progress callbacks.
+///
+/// The `on_progress` callback receives the number of nodes inserted so far.
+/// The callback is invoked after each insertion attempt, including the first
+/// node.
+pub fn build_graph_with_progress<F>(
+    graph: &mut FlatGraph,
+    vectors: &impl VectorStore,
+    config: DfrrConfig,
+    on_progress: &mut F,
+) -> Result<BuildResult, BuildError>
+where
+    F: FnMut(usize),
+{
     let builder = HnswBuilder::new(config)?;
-    builder.build(graph, vectors)
+    builder.build_with_progress(graph, vectors, on_progress)
 }
 
 /// Stateful HNSW builder for insert-only graph construction.
@@ -84,6 +101,22 @@ impl HnswBuilder {
         graph: &mut FlatGraph,
         vectors: &impl VectorStore,
     ) -> Result<BuildResult, BuildError> {
+        self.build_with_progress(graph, vectors, &mut |_| {})
+    }
+
+    /// Build graph and vector payload graph in deterministic order.
+    ///
+    /// The `on_progress` callback is called after each insertion attempt with
+    /// the 1-based count of inserted nodes.
+    pub fn build_with_progress<F>(
+        &self,
+        graph: &mut FlatGraph,
+        vectors: &impl VectorStore,
+        on_progress: &mut F,
+    ) -> Result<BuildResult, BuildError>
+    where
+        F: FnMut(usize),
+    {
         let expected_levels = usize::from(self.config.max_levels);
         let expected_neighbors = self.config.max_neighbors;
 
@@ -146,6 +179,8 @@ impl HnswBuilder {
             if index > 0 {
                 self.insert_node(graph, &rows, index, node, &node_levels)?;
             }
+
+            on_progress(index + 1);
 
             let enterpoint = graph
                 .enterpoint()

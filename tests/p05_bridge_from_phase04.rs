@@ -4,10 +4,6 @@ use semantic_code_dfrr_hnsw::{
     BuildResult, DfrrConfig, DfrrSearchConfig, FlatGraph, Float32Vectors, NodeId, VectorStore,
     build_graph, search,
 };
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn fixture_vectors() -> Float32Vectors {
@@ -95,12 +91,12 @@ fn p05_bt02_baseline_search_returns_correct_results() -> TestResult {
     assert_eq!(top, Some(0), "top result should be exact match node 0");
 
     for window in results.windows(2) {
-        if let (Some(a), Some(b)) = (window.first(), window.get(1)) {
-            assert!(
-                a.score >= b.score - 1e-6,
-                "results should be score-descending"
-            );
-        }
+        let a = &window[0];
+        let b = &window[1];
+        assert!(
+            a.score >= b.score - 1e-6,
+            "results should be score-descending"
+        );
     }
 
     let query2 = [0.0_f32, 1.0, 0.0];
@@ -126,7 +122,7 @@ fn p05_bt02_baseline_search_returns_correct_results() -> TestResult {
 fn p05_bt03_memory_safety_hardening() -> TestResult {
     let (graph, vectors, config, _) = build_fixture_graph();
 
-    let temp = TempDir::create("p05-bt03")?;
+    let temp = tempfile::Builder::new().prefix("p05-bt03").tempdir()?;
     let manifest = semantic_code_dfrr_hnsw::write_f32_snapshot(temp.path(), &graph, &vectors)?;
 
     #[allow(
@@ -158,36 +154,4 @@ fn p05_bt03_memory_safety_hardening() -> TestResult {
     assert!(graph.level(config.max_levels).is_err());
 
     Ok(())
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn create(prefix: &str) -> std::io::Result<Self> {
-        let path = unique_temp_path(prefix);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_path()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn unique_temp_path(prefix: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{seq}"))
 }

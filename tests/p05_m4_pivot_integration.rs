@@ -104,7 +104,7 @@ fn p05_m4_08_pivots_seed_frontier() -> TestResult {
 
     // Frontier should have entries
     assert!(
-        frontier.len() > 0,
+        !frontier.is_empty(),
         "frontier should have entries after seeding"
     );
     assert!(

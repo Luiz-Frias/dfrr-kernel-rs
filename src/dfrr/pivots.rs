@@ -182,6 +182,13 @@ fn cosine_distance(
     query_norm_sq: f32,
     scratch: &mut [f32],
 ) -> Result<f32, PivotError> {
+    let dim = vectors.dimension();
+    if query.len() != dim {
+        return Err(PivotError::InvalidDimension {
+            expected: dim,
+            found: query.len(),
+        });
+    }
     vectors
         .dequantize_into(node, scratch)
         .map_err(PivotError::VectorStore)?;

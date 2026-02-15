@@ -19,7 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 hnsw_rs.workspace = true
 semantic-code-testkit.workspace = true
+tempfile = "3"
