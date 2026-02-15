@@ -34,6 +34,7 @@ pub use config::DfrrConfig;
 pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 pub use dfrr::pivots::{PivotConfig, choose_pivots, seed_frontier, select_descent_pivots};
 pub use dfrr::rank::{ClusterAssignment, ClusterId, RankIndex};
+pub use dfrr::search::{DfrrLoopConfig, DfrrSearchResult, dfrr_search};
 pub use errors::{
     BuildError, DfrrConfigError, FrontierError, GraphError, IndexStateError, PivotError,
     RankIndexError, SearchError, SnapshotError, VectorStoreError,

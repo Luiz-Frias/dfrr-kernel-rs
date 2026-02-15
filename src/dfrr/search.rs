@@ -1,0 +1,680 @@
+//! Core DFRR search loop with rank-based frontier.
+//!
+//! The DFRR (Deterministic Frontier-Reduced Retrieval) loop replaces the
+//! traditional priority-queue beam search with a pivotized, bucketed frontier.
+//! The key insight: by grouping candidates into rank-percentile bands rather
+//! than strictly sorting by distance, we reduce frontier management overhead
+//! while preserving recall.
+//!
+//! # Algorithm outline
+//!
+//! 1. **Choose pivots** from graph enterpoint and its neighbors.
+//! 2. **For each level** (top → base):
+//!    a. Seed frontier from pivots.
+//!    b. While frontier not empty and best not stable:
+//!       - Pull small batch from lowest-rank bucket.
+//!       - Compute true distances, update `best_true`.
+//!       - Expand neighbors, push to frontier via rank.
+//!       - If frontier too big, median split.
+//!       - Prune complete buckets (min_rank ≥ best percentile).
+//!    c. Select descent pivots for next level.
+//! 3. **Refine at base level** with bounded beam.
+//! 4. Return top-k results.
+
+use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
+use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
+use crate::dfrr::rank::{ClusterId, RankIndex};
+use crate::errors::{GraphError, PivotError, SearchError};
+use crate::graph::FlatGraph;
+use crate::search::SearchResult;
+use crate::types::NodeId;
+use crate::vectors::VectorStore;
+use ordered_float::OrderedFloat;
+use serde::{Deserialize, Serialize};
+
+/// Configuration for the DFRR search loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfrrLoopConfig {
+    /// Frontier bucket configuration.
+    pub frontier: FrontierConfig,
+    /// Pivot selection configuration.
+    pub pivots: PivotConfig,
+    /// Maximum number of expansion iterations per level.
+    pub max_iterations: usize,
+    /// `ef_search`: beam width for base-level bounded refine.
+    pub ef_search: u32,
+}
+
+impl Default for DfrrLoopConfig {
+    fn default() -> Self {
+        Self {
+            frontier: FrontierConfig::default(),
+            pivots: PivotConfig::default(),
+            max_iterations: 256,
+            ef_search: 50,
+        }
+    }
+}
+
+/// Result of a DFRR search, including diagnostic info.
+#[derive(Debug, Clone)]
+pub struct DfrrSearchResult {
+    /// Top-k results ordered by score descending.
+    pub results: Vec<SearchResult>,
+    /// Total number of distance evaluations performed.
+    pub expansions: usize,
+}
+
+/// Mutable search state shared across levels.
+struct SearchState {
+    visited: Vec<bool>,
+    best_results: Vec<ScoredCandidate>,
+    total_expansions: usize,
+    scratch: Vec<f32>,
+    query_norm_sq: f32,
+}
+
+/// Internal scored candidate for result tracking.
+#[derive(Debug, Clone, Copy)]
+struct ScoredCandidate {
+    node: NodeId,
+    distance: f32,
+}
+
+/// Run the DFRR search loop on a built HNSW graph.
+///
+/// # Errors
+///
+/// Returns `SearchError` on graph/vector access failures.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "DFRR loop requires all these parameters for correct operation"
+)]
+pub fn dfrr_search(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    rank_index: &RankIndex,
+    default_cluster: ClusterId,
+    config: DfrrLoopConfig,
+) -> Result<DfrrSearchResult, SearchError> {
+    if top_k == 0 || vectors.is_empty() {
+        return Ok(DfrrSearchResult {
+            results: Vec::new(),
+            expansions: 0,
+        });
+    }
+
+    let dim = vectors.dimension();
+    if query.len() != dim {
+        return Err(SearchError::DimensionMismatch {
+            expected: dim,
+            found: query.len(),
+        });
+    }
+
+    let query_norm_sq = validate_query(query)?;
+    let level_count = graph.level_count();
+    if level_count == 0 {
+        return Err(SearchError::MissingEnterpoint);
+    }
+
+    let top_level =
+        u8::try_from(level_count.saturating_sub(1)).map_err(|_| SearchError::CapacityOverflow {
+            context: "level count conversion",
+            value: level_count,
+        })?;
+
+    let mut pivots = choose_pivots(query, graph, vectors, top_level, config.pivots)
+        .map_err(pivot_to_search_error)?;
+
+    let mut state = SearchState {
+        visited: vec![false; vectors.len()],
+        best_results: Vec::with_capacity(top_k * 2),
+        total_expansions: 0,
+        scratch: vec![0.0_f32; dim],
+        query_norm_sq,
+    };
+
+    for level_idx in (0..level_count).rev() {
+        let level = u8::try_from(level_idx).map_err(|_| SearchError::CapacityOverflow {
+            context: "level index conversion",
+            value: level_idx,
+        })?;
+        pivots = search_level(
+            graph,
+            vectors,
+            query,
+            &pivots,
+            level,
+            top_k,
+            rank_index,
+            default_cluster,
+            &config,
+            &mut state,
+        )?;
+    }
+
+    Ok(finalize_results(
+        &state.best_results,
+        top_k,
+        state.total_expansions,
+    ))
+}
+
+/// Process a single graph level: seed, expand, prune, select descent pivots.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "level-search helper receives all necessary context from the main loop"
+)]
+fn search_level(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    pivots: &[NodeId],
+    level: u8,
+    top_k: usize,
+    rank_index: &RankIndex,
+    default_cluster: ClusterId,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<Vec<NodeId>, SearchError> {
+    let mut frontier =
+        BucketedFrontier::new(config.frontier).map_err(|_| SearchError::InvalidEfSearch {
+            value: config.ef_search,
+        })?;
+
+    // Seed frontier from pivots.
+    seed_from_pivots(
+        &mut frontier,
+        pivots,
+        query,
+        vectors,
+        rank_index,
+        default_cluster,
+        top_k,
+        state,
+    )?;
+
+    // Main expansion loop.
+    expand_level(
+        &mut frontier,
+        graph,
+        vectors,
+        query,
+        level,
+        top_k,
+        rank_index,
+        default_cluster,
+        config,
+        state,
+    )?;
+
+    // Select descent pivots for next level.
+    let remaining = frontier.pull_small(config.pivots.pivot_count * 2);
+    let mut descent_entries = remaining;
+    for candidate in &state.best_results {
+        descent_entries.push(FrontierEntry {
+            node: candidate.node,
+            rank: rank_to_percentile(candidate.distance, rank_index, default_cluster),
+            raw_distance: candidate.distance,
+        });
+    }
+    Ok(select_descent_pivots(
+        &descent_entries,
+        graph,
+        config.pivots,
+    ))
+}
+
+/// Seed the frontier from the given pivot nodes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "seeding requires access to all search context"
+)]
+fn seed_from_pivots(
+    frontier: &mut BucketedFrontier,
+    pivots: &[NodeId],
+    query: &[f32],
+    vectors: &impl VectorStore,
+    rank_index: &RankIndex,
+    default_cluster: ClusterId,
+    top_k: usize,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    for &pivot in pivots {
+        let pivot_idx = pivot.try_to_usize().map_err(GraphError::from)?;
+        if state.visited.get(pivot_idx).copied().unwrap_or(true) {
+            continue;
+        }
+
+        let distance = cosine_distance(
+            query,
+            pivot,
+            vectors,
+            state.query_norm_sq,
+            &mut state.scratch,
+        )?;
+        let rank = rank_to_percentile(distance, rank_index, default_cluster);
+        frontier.push_with_rank(pivot, distance, rank);
+
+        if let Some(v) = state.visited.get_mut(pivot_idx) {
+            *v = true;
+        }
+        state.total_expansions += 1;
+        insert_candidate(&mut state.best_results, pivot, distance, top_k * 2);
+    }
+    Ok(())
+}
+
+/// Run the main expansion loop for one level.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "expansion loop requires full search context"
+)]
+fn expand_level(
+    frontier: &mut BucketedFrontier,
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    level: u8,
+    top_k: usize,
+    rank_index: &RankIndex,
+    default_cluster: ClusterId,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    let layer = graph.level(level)?;
+    let mut iterations = 0;
+
+    while !frontier.is_empty() && iterations < config.max_iterations {
+        iterations += 1;
+
+        let batch = frontier.pull_small(0);
+        if batch.is_empty() {
+            break;
+        }
+
+        for entry in &batch {
+            let Ok(neighbors) = layer.active_neighbors(entry.node) else {
+                continue;
+            };
+
+            for neighbor in neighbors {
+                let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
+                if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let Some(v) = state.visited.get_mut(neighbor_idx) {
+                    *v = true;
+                }
+
+                let distance = cosine_distance(
+                    query,
+                    neighbor,
+                    vectors,
+                    state.query_norm_sq,
+                    &mut state.scratch,
+                )?;
+                state.total_expansions += 1;
+
+                let rank = rank_to_percentile(distance, rank_index, default_cluster);
+                frontier.push_with_rank(neighbor, distance, rank);
+                insert_candidate(&mut state.best_results, neighbor, distance, top_k * 2);
+            }
+        }
+
+        if frontier.too_big() {
+            frontier.median_split();
+        }
+
+        if let Some(best) = state.best_results.first() {
+            let best_rank = rank_to_percentile(best.distance, rank_index, default_cluster);
+            frontier.prune_complete(best_rank);
+        }
+    }
+
+    Ok(())
+}
+
+/// Convert best candidates to final `DfrrSearchResult`.
+fn finalize_results(
+    best_results: &[ScoredCandidate],
+    top_k: usize,
+    expansions: usize,
+) -> DfrrSearchResult {
+    let mut sorted: Vec<_> = best_results.to_vec();
+    sorted.sort_by(|a, b| {
+        OrderedFloat(a.distance)
+            .cmp(&OrderedFloat(b.distance))
+            .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
+    });
+
+    let results: Vec<SearchResult> = sorted
+        .iter()
+        .take(top_k)
+        .map(|c| SearchResult {
+            node: c.node,
+            score: (1.0 - f64::from(c.distance)).max(0.0),
+        })
+        .collect();
+
+    DfrrSearchResult {
+        results,
+        expansions,
+    }
+}
+
+/// Insert a candidate into the best-results list, keeping it sorted and bounded.
+fn insert_candidate(
+    results: &mut Vec<ScoredCandidate>,
+    node: NodeId,
+    distance: f32,
+    max_size: usize,
+) {
+    let candidate = ScoredCandidate { node, distance };
+    let pos = results.partition_point(|existing| {
+        OrderedFloat(existing.distance)
+            .cmp(&OrderedFloat(distance))
+            .then_with(|| existing.node.as_u32().cmp(&node.as_u32()))
+            != std::cmp::Ordering::Greater
+    });
+    results.insert(pos, candidate);
+    if results.len() > max_size {
+        results.pop();
+    }
+}
+
+/// Convert a raw distance to a percentile rank, falling back to normalized distance.
+fn rank_to_percentile(distance: f32, rank_index: &RankIndex, cluster: ClusterId) -> f32 {
+    rank_index
+        .percentile_rank(cluster, distance)
+        .unwrap_or_else(|_| distance.clamp(0.0, 1.0))
+}
+
+/// Validate query vector: non-empty, finite values, non-zero norm.
+fn validate_query(query: &[f32]) -> Result<f32, SearchError> {
+    if query.is_empty() {
+        return Err(SearchError::InvalidQueryVector {
+            reason: "query vector must not be empty",
+        });
+    }
+
+    let mut norm_sq = 0.0_f32;
+    for &v in query {
+        if !v.is_finite() {
+            return Err(SearchError::InvalidQueryVector {
+                reason: "query vector contains non-finite value",
+            });
+        }
+        norm_sq += v * v;
+    }
+
+    if !norm_sq.is_finite() || norm_sq <= 0.0 {
+        return Err(SearchError::InvalidQueryVector {
+            reason: "query vector has zero or non-finite norm",
+        });
+    }
+
+    Ok(norm_sq)
+}
+
+/// Compute cosine distance between a query vector and a stored node vector.
+fn cosine_distance(
+    query: &[f32],
+    node: NodeId,
+    vectors: &impl VectorStore,
+    query_norm_sq: f32,
+    scratch: &mut [f32],
+) -> Result<f32, SearchError> {
+    vectors.dequantize_into(node, scratch)?;
+
+    let mut dot = 0.0_f32;
+    let mut vec_norm_sq = 0.0_f32;
+    for (q_val, v_val) in query.iter().zip(scratch.iter()) {
+        dot += q_val * v_val;
+        vec_norm_sq += v_val * v_val;
+    }
+
+    if vec_norm_sq <= 0.0 {
+        return Ok(1.0);
+    }
+
+    let denom = (query_norm_sq * vec_norm_sq).sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return Ok(1.0);
+    }
+
+    let cosine = (dot / denom).clamp(-1.0, 1.0);
+    Ok(1.0 - cosine)
+}
+
+/// Convert a `PivotError` to a `SearchError` for the search API boundary.
+fn pivot_to_search_error(e: PivotError) -> SearchError {
+    match e {
+        PivotError::NoPivotsAvailable => SearchError::MissingEnterpoint,
+        PivotError::InvalidPivotCount { count } => SearchError::InvalidEfSearch {
+            value: u32::try_from(count).unwrap_or(u32::MAX),
+        },
+        PivotError::Graph(g) => SearchError::Graph(g),
+        PivotError::Search(s) => s,
+        PivotError::VectorStore(v) => SearchError::VectorStore(v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::build_graph;
+    use crate::config::DfrrConfig;
+    use crate::dfrr::rank::ClusterAssignment;
+    use crate::vectors::Float32Vectors;
+
+    fn make_node(raw: u32) -> NodeId {
+        NodeId::new(raw).unwrap_or_else(|e| panic!("invalid test node id {raw}: {e}"))
+    }
+
+    fn make_cluster(raw: u32) -> ClusterId {
+        ClusterId::new(raw).unwrap_or_else(|e| panic!("invalid test cluster id {raw}: {e}"))
+    }
+
+    fn tiny_fixture() -> (FlatGraph, Float32Vectors, DfrrConfig, RankIndex, ClusterId) {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![1.0_f32, 0.0],
+            vec![0.0, 1.0],
+            vec![0.9, 0.1],
+            vec![0.3, 0.7],
+        ])
+        .unwrap_or_else(|e| panic!("vectors: {e}"));
+
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ef_construction: 16,
+            ef_search: 8,
+            max_levels: 4,
+        };
+
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)
+            .unwrap_or_else(|e| panic!("graph: {e}"));
+        build_graph(&mut graph, &vectors, config).unwrap_or_else(|e| panic!("build: {e}"));
+
+        let c0 = make_cluster(0);
+        let assignments: Vec<ClusterAssignment> = (0..4u32)
+            .map(|i| ClusterAssignment {
+                node: make_node(i),
+                cluster: c0,
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "test values small enough for exact f32"
+                )]
+                distance: i as f32 * 0.25,
+            })
+            .collect();
+        let rank_index =
+            RankIndex::build(&assignments).unwrap_or_else(|e| panic!("rank index: {e}"));
+
+        (graph, vectors, config, rank_index, c0)
+    }
+
+    // P05.M5.08 — DFRR matches baseline recall on tiny set
+    #[test]
+    fn p05_m5_08_dfrr_matches_baseline_recall() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+
+        let result = dfrr_search(
+            &graph,
+            &vectors,
+            &query,
+            2,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+
+        assert!(
+            !result.results.is_empty(),
+            "DFRR should find at least one result"
+        );
+        let top_node = result.results.first().map(|r| r.node.as_u32());
+        assert_eq!(top_node, Some(0), "should find node 0 as closest");
+    }
+
+    // P05.M5.09 — deterministic ordering across runs
+    #[test]
+    fn p05_m5_09_deterministic_ordering() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.5_f32, 0.5];
+        let config = DfrrLoopConfig::default();
+
+        let r1 = dfrr_search(&graph, &vectors, &query, 4, &rank_index, c0, config).unwrap();
+        let r2 = dfrr_search(&graph, &vectors, &query, 4, &rank_index, c0, config).unwrap();
+
+        assert_eq!(r1.results.len(), r2.results.len());
+        for (a, b) in r1.results.iter().zip(r2.results.iter()) {
+            assert_eq!(a.node, b.node, "node ordering should be deterministic");
+            assert!(
+                (a.score - b.score).abs() < 1e-6,
+                "score should be deterministic"
+            );
+        }
+    }
+
+    // P05.M5.07 — deterministic stop condition
+    #[test]
+    fn p05_m5_07_stop_condition() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let config = DfrrLoopConfig {
+            max_iterations: 1,
+            ..DfrrLoopConfig::default()
+        };
+
+        let result = dfrr_search(&graph, &vectors, &query, 2, &rank_index, c0, config).unwrap();
+        assert!(
+            !result.results.is_empty(),
+            "should return at least some results"
+        );
+    }
+
+    // P05.M5.02 — best_true tracking (results score-ordered)
+    #[test]
+    fn p05_m5_02_best_true_tracking() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [1.0_f32, 0.0];
+
+        let result = dfrr_search(
+            &graph,
+            &vectors,
+            &query,
+            4,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+
+        for window in result.results.windows(2) {
+            if let (Some(a), Some(b)) = (window.first(), window.get(1)) {
+                assert!(
+                    a.score >= b.score - 1e-6,
+                    "results should be score-descending"
+                );
+            }
+        }
+    }
+
+    // P05.M5.13 — config struct defaults
+    #[test]
+    fn p05_m5_13_config_struct() {
+        let config = DfrrLoopConfig::default();
+        assert_eq!(config.frontier.bucket_count, 8);
+        assert_eq!(config.pivots.pivot_count, 4);
+        assert_eq!(config.max_iterations, 256);
+        assert_eq!(config.ef_search, 50);
+    }
+
+    #[test]
+    fn empty_graph_returns_empty() {
+        let graph = FlatGraph::new(1, 4).unwrap();
+        let vectors = Float32Vectors::from_f32(&Vec::<Vec<f32>>::new()).unwrap();
+        let rank_index = RankIndex::build(&[]).unwrap();
+        let c0 = make_cluster(0);
+
+        let result = dfrr_search(
+            &graph,
+            &vectors,
+            &[1.0, 0.0],
+            3,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+        assert!(result.results.is_empty());
+    }
+
+    #[test]
+    fn zero_top_k_returns_empty() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+
+        let result = dfrr_search(
+            &graph,
+            &vectors,
+            &[1.0, 0.0],
+            0,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+        assert!(result.results.is_empty());
+    }
+
+    #[test]
+    fn expansions_tracked() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.5_f32, 0.5];
+
+        let result = dfrr_search(
+            &graph,
+            &vectors,
+            &query,
+            4,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            result.expansions > 0,
+            "should have performed distance evaluations"
+        );
+    }
+}

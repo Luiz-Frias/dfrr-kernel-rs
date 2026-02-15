@@ -13,3 +13,5 @@ pub mod frontier;
 pub mod pivots;
 /// Per-cluster rank computation for distribution-invariant scoring.
 pub mod rank;
+/// Core DFRR search loop with rank-based frontier.
+pub mod search;
