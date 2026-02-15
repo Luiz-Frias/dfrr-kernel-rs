@@ -7,5 +7,7 @@
 //! - `pivots`: Pivot selection and frontier seeding
 //! - `search`: Core DFRR search loop
 
+/// Bucketed frontier with rank-percentile bands.
+pub mod frontier;
 /// Per-cluster rank computation for distribution-invariant scoring.
 pub mod rank;
