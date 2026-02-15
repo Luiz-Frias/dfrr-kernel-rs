@@ -11,6 +11,7 @@
 //! a simple, correct baseline. Future phases (09+) will add landmark-based and
 //! PQ-bound-based pivot selection.
 
+use crate::dfrr::distance::cosine_distance_from_components;
 use crate::dfrr::frontier::BucketedFrontier;
 use crate::dfrr::rank::{ClusterId, RankIndex};
 use crate::errors::PivotError;
@@ -182,23 +183,16 @@ fn cosine_distance(
         .dequantize_into(node, &mut scratch)
         .map_err(PivotError::VectorStore)?;
 
-    let mut dot = 0.0_f32;
     let mut query_norm_sq = 0.0_f32;
-    let mut vec_norm_sq = 0.0_f32;
-
-    for (q_val, v_val) in query.iter().zip(scratch.iter()) {
-        dot += q_val * v_val;
+    for q_val in query {
         query_norm_sq += q_val * q_val;
-        vec_norm_sq += v_val * v_val;
     }
 
-    let denom = (query_norm_sq * vec_norm_sq).sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return Ok(1.0);
-    }
-
-    let cosine = (dot / denom).clamp(-1.0, 1.0);
-    Ok(1.0 - cosine)
+    Ok(cosine_distance_from_components(
+        query,
+        query_norm_sq,
+        &scratch,
+    ))
 }
 
 // Phase 09+ hook: landmark and PQ-based pivot selection.

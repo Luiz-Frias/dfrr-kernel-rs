@@ -130,7 +130,7 @@ impl FlatCosineIndex {
             }
 
             let cosine = (dot(q, &scratch) / denom).clamp(-1.0, 1.0);
-            let score = cosine.midpoint(1.0).max(0.0); // Map [-1,1] to [0,1]
+            let score = cosine.max(0.0);
 
             results.push(SearchResult {
                 node,
@@ -575,6 +575,24 @@ mod tests {
         assert_eq!(
             staging_top, ready_top,
             "staging and ready should agree on top-1"
+        );
+    }
+
+    #[test]
+    fn staging_scores_match_cosine_similarity_scale() {
+        let vectors = tiny_vectors();
+        let index = FlatCosineIndex::new(vectors);
+        let results = index.query(&[1.0, 0.0], 4).unwrap();
+
+        let orthogonal_score = results
+            .iter()
+            .find(|result| result.node.as_u32() == 1)
+            .map(|result| result.score)
+            .unwrap_or(-1.0);
+
+        assert!(
+            orthogonal_score.abs() < 1e-9,
+            "orthogonal vectors should score as zero cosine similarity"
         );
     }
 

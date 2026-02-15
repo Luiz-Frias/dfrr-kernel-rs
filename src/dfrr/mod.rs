@@ -7,6 +7,8 @@
 //! - `pivots`: Pivot selection and frontier seeding
 //! - `search`: Core DFRR search loop
 
+/// Shared cosine-distance helpers.
+pub(crate) mod distance;
 /// Bucketed frontier with rank-percentile bands.
 pub mod frontier;
 /// Pivot selection for DFRR search descent.

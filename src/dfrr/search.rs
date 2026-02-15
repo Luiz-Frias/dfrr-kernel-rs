@@ -21,6 +21,7 @@
 //! 3. **Refine at base level** with bounded beam.
 //! 4. Return top-k results.
 
+use crate::dfrr::distance::cosine_distance_from_components;
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{ClusterId, RankIndex};
@@ -31,6 +32,7 @@ use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Configuration for the DFRR search loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,13 +351,20 @@ fn finalize_results(
             .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
     });
 
+    let mut seen_nodes = HashSet::with_capacity(top_k.min(sorted.len()));
     let results: Vec<SearchResult> = sorted
         .iter()
-        .take(top_k)
-        .map(|c| SearchResult {
-            node: c.node,
-            score: (1.0 - f64::from(c.distance)).max(0.0),
+        .filter_map(|c| {
+            if seen_nodes.insert(c.node) {
+                Some(SearchResult {
+                    node: c.node,
+                    score: (1.0 - f64::from(c.distance)).max(0.0),
+                })
+            } else {
+                None
+            }
         })
+        .take(top_k)
         .collect();
 
     DfrrSearchResult {
@@ -371,6 +380,13 @@ fn insert_candidate(
     distance: f32,
     max_size: usize,
 ) {
+    if let Some(existing_pos) = results.iter().position(|existing| existing.node == node) {
+        if OrderedFloat(results[existing_pos].distance) <= OrderedFloat(distance) {
+            return;
+        }
+        results.remove(existing_pos);
+    }
+
     let candidate = ScoredCandidate { node, distance };
     let pos = results.partition_point(|existing| {
         OrderedFloat(existing.distance)
@@ -427,25 +443,11 @@ fn cosine_distance(
     scratch: &mut [f32],
 ) -> Result<f32, SearchError> {
     vectors.dequantize_into(node, scratch)?;
-
-    let mut dot = 0.0_f32;
-    let mut vec_norm_sq = 0.0_f32;
-    for (q_val, v_val) in query.iter().zip(scratch.iter()) {
-        dot += q_val * v_val;
-        vec_norm_sq += v_val * v_val;
-    }
-
-    if vec_norm_sq <= 0.0 {
-        return Ok(1.0);
-    }
-
-    let denom = (query_norm_sq * vec_norm_sq).sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return Ok(1.0);
-    }
-
-    let cosine = (dot / denom).clamp(-1.0, 1.0);
-    Ok(1.0 - cosine)
+    Ok(cosine_distance_from_components(
+        query,
+        query_norm_sq,
+        scratch,
+    ))
 }
 
 /// Convert a `PivotError` to a `SearchError` for the search API boundary.
@@ -673,6 +675,43 @@ mod tests {
         assert!(
             result.expansions > 0,
             "should have performed distance evaluations"
+        );
+    }
+
+    #[test]
+    fn insert_candidate_deduplicates_node() {
+        let mut best_results = Vec::new();
+        let node = make_node(0);
+        insert_candidate(&mut best_results, node, 0.1, 8);
+        insert_candidate(&mut best_results, node, 0.1, 8);
+        assert_eq!(best_results.len(), 1, "duplicate node should be ignored");
+    }
+
+    #[test]
+    fn finalize_results_deduplicates_nodes() {
+        let node0 = make_node(0);
+        let node2 = make_node(2);
+        let best_results = vec![
+            ScoredCandidate {
+                node: node0,
+                distance: 0.01,
+            },
+            ScoredCandidate {
+                node: node0,
+                distance: 0.01,
+            },
+            ScoredCandidate {
+                node: node2,
+                distance: 0.05,
+            },
+        ];
+
+        let finalized = finalize_results(&best_results, 2, 3);
+        let nodes: Vec<u32> = finalized.results.iter().map(|r| r.node.as_u32()).collect();
+        assert_eq!(
+            nodes,
+            vec![0, 2],
+            "final results should contain unique nodes"
         );
     }
 }
