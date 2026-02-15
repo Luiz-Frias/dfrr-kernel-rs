@@ -299,6 +299,7 @@ impl BucketedFrontier {
     fn rank_to_bucket(&self, rank: f32) -> usize {
         let current_count = self.buckets.len();
         let clamped = rank.clamp(0.0, 1.0);
+        let bucket_count = self.buckets.len();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -433,6 +434,26 @@ mod tests {
 
         let size_after = frontier.bucket_sizes().first().copied().unwrap_or(0);
         assert!(size_after < size_before, "split should reduce bucket size");
+    }
+
+    #[test]
+    fn median_split_growth_remains_addressable_for_new_pushes() {
+        let config = FrontierConfig {
+            bucket_count: 1,
+            pull_size: 4,
+            split_threshold: 1,
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.10);
+        frontier.push_with_rank(make_node(1), 0.2, 0.20);
+        frontier.median_split();
+        assert_eq!(frontier.bucket_count(), 2);
+
+        let size_before = frontier.bucket_sizes().get(1).copied().unwrap_or(0);
+        frontier.push_with_rank(make_node(2), 0.9, 0.99);
+        let size_after = frontier.bucket_sizes().get(1).copied().unwrap_or(0);
+        assert_eq!(size_after, size_before + 1);
     }
 
     // P05.M2.12 — cross-cluster candidates sorted correctly by rank
