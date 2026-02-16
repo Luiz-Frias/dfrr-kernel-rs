@@ -700,10 +700,6 @@ pub fn search_with_deleted_and_signal(
 }
 
 /// Search with deleted-node bitmap, optional overlap baseline, and external state.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "stateful overload mirrors existing search-with-state API shape"
-)]
 pub fn search_with_deleted_and_state_and_signal(
     graph: &FlatGraph,
     vectors: &impl VectorStore,

@@ -186,10 +186,6 @@ pub fn dfrr_search(
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "level-search helper receives all necessary context from the main loop"
-)]
 fn search_level(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
@@ -286,10 +282,6 @@ fn seed_from_pivots(
 }
 
 /// Run the main expansion loop for one level.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "expansion loop requires full search context"
-)]
 fn expand_level(
     frontier: &mut BucketedFrontier,
     graph: &FlatGraph,

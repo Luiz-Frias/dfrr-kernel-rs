@@ -72,6 +72,32 @@ pub struct HnswBuilder {
     level_seed: u64,
 }
 
+#[derive(Debug)]
+struct BuildIterationState {
+    level_entrypoints: Vec<Option<NodeId>>,
+    visit_marks: Vec<u32>,
+    visit_token: u32,
+}
+
+impl BuildIterationState {
+    fn new(node_count: usize, level_count: usize) -> Self {
+        Self {
+            level_entrypoints: vec![None; level_count],
+            visit_marks: vec![0; node_count],
+            visit_token: 0,
+        }
+    }
+
+    fn next_visit_token(&mut self) -> u32 {
+        self.visit_token = self.visit_token.wrapping_add(1);
+        if self.visit_token == 0 {
+            self.visit_marks.fill(0);
+            self.visit_token = 1;
+        }
+        self.visit_token
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     node: NodeId,
@@ -161,6 +187,8 @@ impl HnswBuilder {
 
         let rows = materialize_vectors(vectors)?;
         let mut node_levels = Vec::with_capacity(rows.len());
+        let mut iteration_state = BuildIterationState::new(rows.len(), expected_levels);
+        let mut highest_enterpoint_level = u8::MIN;
 
         for index in 0..rows.len() {
             let node = graph.add_node()?;
@@ -174,22 +202,34 @@ impl HnswBuilder {
                 });
             }
             node_levels.push(level);
+            let visit_token = iteration_state.next_visit_token();
 
             if index > 0 {
-                self.insert_node(graph, &rows, index, node, &node_levels)?;
+                self.insert_node(
+                    graph,
+                    &rows,
+                    index,
+                    node,
+                    &node_levels,
+                    &iteration_state.level_entrypoints,
+                    &mut iteration_state.visit_marks,
+                    visit_token,
+                )?;
             }
 
             on_progress(index + 1);
 
-            let enterpoint = graph
-                .enterpoint()
-                .ok_or_else(|| BuildError::GraphLayoutMismatch {
-                    context: "enterpoint initialization",
-                    found: 0,
-                    expected: node.as_u32(),
-                })?;
-            if node_level(enterpoint, &node_levels)? < level {
+            if index == 0 || level > highest_enterpoint_level {
                 graph.set_enterpoint(node)?;
+                highest_enterpoint_level = level;
+            }
+
+            for entrypoint_level in 0..=usize::from(level) {
+                if let Some(entrypoint_slot) =
+                    iteration_state.level_entrypoints.get_mut(entrypoint_level)
+                {
+                    *entrypoint_slot = Some(node);
+                }
             }
         }
 
@@ -216,6 +256,9 @@ impl HnswBuilder {
         index: usize,
         node: NodeId,
         node_levels: &[u8],
+        level_entrypoints: &[Option<NodeId>],
+        visit_marks: &mut [u32],
+        visit_token: u32,
     ) -> Result<(), BuildError> {
         let node_level = node_level(node, node_levels)?;
         let max_level = self.config.max_levels.saturating_sub(1);
@@ -228,8 +271,11 @@ impl HnswBuilder {
         })?;
 
         for level in (0..=max_level).rev() {
-            let level_entrypoint = entrypoint_for_level(node_levels, index, level)?
-                .map_or(entrypoint, |level_entrypoint| level_entrypoint);
+            let level_entrypoint = level_entrypoints
+                .get(usize::from(level))
+                .copied()
+                .flatten()
+                .unwrap_or(entrypoint);
             entrypoint = greedy_descent(
                 graph,
                 rows,
@@ -244,18 +290,17 @@ impl HnswBuilder {
                 continue;
             }
 
-            let mut candidates = search_level(
-                &SearchContext {
-                    graph,
-                    rows,
-                    level,
-                    index,
-                    node_levels,
-                    ef_construction: self.config.ef_construction,
-                },
-                node,
-                entrypoint,
-            )?;
+            let mut search_context = SearchContext {
+                graph,
+                rows,
+                level,
+                index,
+                node_levels,
+                ef_construction: self.config.ef_construction,
+                visit_marks,
+                visit_token,
+            };
+            let mut candidates = search_level(&mut search_context, node, entrypoint)?;
             keep_best(&mut candidates, max_neighbors_usize);
             let selected: Vec<NodeId> = candidates.iter().map(|candidate| candidate.node).collect();
 
@@ -303,33 +348,6 @@ const fn splitmix64(mut state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn entrypoint_for_level(
-    node_levels: &[u8],
-    index: usize,
-    level: u8,
-) -> Result<Option<NodeId>, BuildError> {
-    if index == 0 {
-        return Ok(None);
-    }
-    let max_level = max_level_for(node_levels);
-    for raw in (0..index).rev() {
-        let node = NodeId::try_from_usize(raw).map_err(BuildError::NodeId)?;
-        let node_level = node_levels
-            .get(raw)
-            .copied()
-            .ok_or(BuildError::NodeLevelOutOfBounds {
-                node: node.as_u32(),
-                level,
-                max_level,
-            })?;
-
-        if node_level >= level {
-            return Ok(Some(node));
-        }
-    }
-    Ok(None)
-}
-
 fn node_level(node: NodeId, node_levels: &[u8]) -> Result<u8, BuildError> {
     let index = node.try_to_usize()?;
     let max_level = max_level_for(node_levels);
@@ -362,11 +380,11 @@ fn max_level_for(node_levels: &[u8]) -> u8 {
 
 fn materialize_vectors(vectors: &impl VectorStore) -> Result<Vec<Vec<f32>>, BuildError> {
     let mut rows = Vec::with_capacity(vectors.len());
-    let mut scratch = vec![0.0_f32; vectors.dimension()];
     for raw in 0..vectors.len() {
         let node = NodeId::try_from_usize(raw)?;
-        vectors.dequantize_into(node, &mut scratch)?;
-        rows.push(scratch.clone());
+        let mut row = vec![0.0_f32; vectors.dimension()];
+        vectors.dequantize_into(node, &mut row)?;
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -391,7 +409,15 @@ fn keep_bidirectional_neighbors(
     max_neighbors: usize,
 ) -> Result<(), BuildError> {
     let mut active = level.active_neighbors(from)?;
-    if !active.contains(&incoming) {
+    let mut has_incoming = false;
+    for neighbor in &active {
+        if *neighbor == incoming {
+            has_incoming = true;
+            break;
+        }
+    }
+
+    if !has_incoming {
         active.push(incoming);
     }
     let mut weighted = Vec::with_capacity(active.len());
@@ -458,10 +484,12 @@ struct SearchContext<'a> {
     index: usize,
     node_levels: &'a [u8],
     ef_construction: u32,
+    visit_marks: &'a mut [u32],
+    visit_token: u32,
 }
 
 fn search_level(
-    ctx: &SearchContext<'_>,
+    ctx: &mut SearchContext<'_>,
     query: NodeId,
     entrypoint: NodeId,
 ) -> Result<Vec<Candidate>, BuildError> {
@@ -475,20 +503,21 @@ fn search_level(
     if entrypoint_index >= ctx.index {
         return Ok(Vec::new());
     }
-
-    let mut visited = vec![false; ctx.index];
-    match visited.get_mut(entrypoint_index) {
-        Some(entry_seen) => *entry_seen = true,
-        None => return Ok(Vec::new()),
+    if entrypoint_index >= ctx.visit_marks.len() {
+        return Ok(Vec::new());
     }
+    let Some(entrypoint_visit) = ctx.visit_marks.get_mut(entrypoint_index) else {
+        return Ok(Vec::new());
+    };
+    *entrypoint_visit = ctx.visit_token;
 
     let entry_distance = distance(ctx.rows, query, entrypoint)?;
     let entry_candidate = Candidate {
         node: entrypoint,
         distance: entry_distance,
     };
-    let mut candidates = Vec::new();
-    let mut to_process = Vec::new();
+    let mut candidates = Vec::with_capacity(ef);
+    let mut to_process = Vec::with_capacity(ef);
     insert_ordered(&mut candidates, entry_candidate);
     insert_ordered(&mut to_process, entry_candidate);
 
@@ -512,14 +541,16 @@ fn search_level(
             }
 
             let neighbor_index = neighbor.try_to_usize()?;
-            if visited.get(neighbor_index).copied().unwrap_or_default() {
+            if neighbor_index >= ctx.index || neighbor_index >= ctx.visit_marks.len() {
                 continue;
             }
-            if let Some(spot) = visited.get_mut(neighbor_index) {
-                *spot = true;
-            } else {
+            let Some(neighbor_visit) = ctx.visit_marks.get_mut(neighbor_index) else {
+                continue;
+            };
+            if *neighbor_visit == ctx.visit_token {
                 continue;
             }
+            *neighbor_visit = ctx.visit_token;
 
             let candidate = Candidate {
                 node: neighbor,
