@@ -167,16 +167,15 @@ impl RankIndex {
     ///
     /// Returns `RankIndexError::UnknownCluster` if the cluster is not indexed.
     /// Returns `RankIndexError::EmptyCluster` if the cluster has no members.
-    /// Returns `RankIndexError::InvalidDistance` if the distance is non-finite.
+    /// Returns `RankIndexError::InvalidQueryDistance` if the distance is non-finite.
     pub fn percentile_rank(
         &self,
         cluster_id: ClusterId,
         raw_distance: f32,
     ) -> Result<f32, RankIndexError> {
         if !raw_distance.is_finite() {
-            return Err(RankIndexError::InvalidDistance {
-                node: NodeId::new(0).map_err(|_| RankIndexError::EmptyCluster { cluster_id })?,
-                cluster: cluster_id,
+            return Err(RankIndexError::InvalidQueryDistance {
+                cluster_id,
                 distance: raw_distance,
             });
         }
@@ -387,12 +386,12 @@ mod tests {
         // Non-finite distance
         assert!(matches!(
             index.percentile_rank(make_cluster(0), f32::NAN),
-            Err(RankIndexError::InvalidDistance { .. })
+            Err(RankIndexError::InvalidQueryDistance { .. })
         ));
 
         assert!(matches!(
             index.percentile_rank(make_cluster(0), f32::INFINITY),
-            Err(RankIndexError::InvalidDistance { .. })
+            Err(RankIndexError::InvalidQueryDistance { .. })
         ));
     }
 

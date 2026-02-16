@@ -11,7 +11,7 @@
 //! a simple, correct baseline. Future phases (09+) will add landmark-based and
 //! PQ-bound-based pivot selection.
 
-use crate::dfrr::distance::cosine_distance_from_components;
+use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::BucketedFrontier;
 use crate::dfrr::rank::{ClusterId, RankIndex};
 use crate::errors::PivotError;
@@ -189,22 +189,17 @@ fn cosine_distance(
     query_norm_sq: f32,
     scratch: &mut [f32],
 ) -> Result<f32, PivotError> {
-    let dim = vectors.dimension();
-    if query.len() != dim {
-        return Err(PivotError::InvalidDimension {
-            expected: dim,
-            found: query.len(),
-        });
-    }
-    vectors
-        .dequantize_into(node, scratch)
-        .map_err(PivotError::VectorStore)?;
+    cosine_distance_for_node(query, node, vectors, query_norm_sq, scratch)
+        .map_err(distance_eval_to_pivot_error)
+}
 
-    Ok(cosine_distance_from_components(
-        query,
-        query_norm_sq,
-        scratch,
-    ))
+const fn distance_eval_to_pivot_error(error: DistanceEvalError) -> PivotError {
+    match error {
+        DistanceEvalError::DimensionMismatch { expected, found } => {
+            PivotError::InvalidDimension { expected, found }
+        },
+        DistanceEvalError::VectorStore(err) => PivotError::VectorStore(err),
+    }
 }
 
 fn query_norm_sq(query: &[f32]) -> f32 {

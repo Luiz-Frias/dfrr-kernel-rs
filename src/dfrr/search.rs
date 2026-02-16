@@ -21,7 +21,7 @@
 //! 3. **Refine at base level** with bounded beam.
 //! 4. Return top-k results.
 
-use crate::dfrr::distance::cosine_distance_from_components;
+use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{ClusterId, RankIndex};
@@ -468,12 +468,17 @@ fn cosine_distance(
     query_norm_sq: f32,
     scratch: &mut [f32],
 ) -> Result<f32, SearchError> {
-    vectors.dequantize_into(node, scratch)?;
-    Ok(cosine_distance_from_components(
-        query,
-        query_norm_sq,
-        scratch,
-    ))
+    cosine_distance_for_node(query, node, vectors, query_norm_sq, scratch)
+        .map_err(distance_eval_to_search_error)
+}
+
+const fn distance_eval_to_search_error(error: DistanceEvalError) -> SearchError {
+    match error {
+        DistanceEvalError::DimensionMismatch { expected, found } => {
+            SearchError::DimensionMismatch { expected, found }
+        },
+        DistanceEvalError::VectorStore(err) => SearchError::VectorStore(err),
+    }
 }
 
 /// Convert a `PivotError` to a `SearchError` for the search API boundary.

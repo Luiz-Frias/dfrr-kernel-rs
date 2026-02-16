@@ -465,6 +465,17 @@ pub enum RankIndexError {
         /// Non-finite distance.
         distance: f32,
     },
+    /// Query-time distance input is non-finite (`NaN` or infinity).
+    #[error(
+        "invalid query distance {distance} for cluster {}",
+        cluster_id.as_u32()
+    )]
+    InvalidQueryDistance {
+        /// Cluster queried.
+        cluster_id: crate::dfrr::rank::ClusterId,
+        /// Non-finite input distance.
+        distance: f32,
+    },
 }
 
 /// Errors for the bucketed frontier used by DFRR search.
