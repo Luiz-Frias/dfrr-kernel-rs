@@ -5,7 +5,7 @@ use crate::errors::BuildError;
 use crate::graph::FlatGraph;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 
 /// Fixed seed used to produce deterministic node levels for `P04.M1`.
 pub const DEFAULT_LEVEL_SEED: u64 = 0xD4F6_59DE_0A97_2B4F_u64;
@@ -102,6 +102,26 @@ impl BuildIterationState {
 struct Candidate {
     node: NodeId,
     distance: f32,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.distance.to_bits() == other.distance.to_bits()
+    }
+}
+
+impl Eq for Candidate {}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_candidate(*self, *other)
+    }
 }
 
 impl HnswBuilder {
@@ -285,7 +305,6 @@ impl HnswBuilder {
                 index,
                 node_levels,
             )?;
-
             if level > node_level {
                 continue;
             }
@@ -354,7 +373,7 @@ fn node_level(node: NodeId, node_levels: &[u8]) -> Result<u8, BuildError> {
     node_levels
         .get(index)
         .copied()
-        .ok_or(BuildError::NodeLevelOutOfBounds {
+        .ok_or_else(|| BuildError::NodeLevelOutOfBounds {
             node: node.as_u32(),
             level: u8::MAX,
             max_level,
@@ -460,11 +479,14 @@ fn greedy_descent(
                 node: neighbor,
                 distance: candidate_distance,
             };
-            let current_best = Candidate {
-                node: best,
-                distance: best_distance,
-            };
-            if compare_candidate(candidate, current_best) == Ordering::Less {
+            if compare_candidate(
+                candidate,
+                Candidate {
+                    node: best,
+                    distance: best_distance,
+                },
+            ) == Ordering::Less
+            {
                 best = neighbor;
                 best_distance = candidate_distance;
             }
@@ -473,6 +495,7 @@ fn greedy_descent(
         if best == current {
             return Ok(current);
         }
+
         current = best;
     }
 }
@@ -498,12 +521,9 @@ fn search_level(
         context: "ef_construction conversion",
         value: ctx.ef_construction as usize,
     })?;
-
     let entrypoint_index = entrypoint.try_to_usize()?;
-    if entrypoint_index >= ctx.index {
-        return Ok(Vec::new());
-    }
-    if entrypoint_index >= ctx.visit_marks.len() {
+
+    if entrypoint_index >= ctx.index || entrypoint_index >= ctx.visit_marks.len() {
         return Ok(Vec::new());
     }
     let Some(entrypoint_visit) = ctx.visit_marks.get_mut(entrypoint_index) else {
@@ -516,22 +536,17 @@ fn search_level(
         node: entrypoint,
         distance: entry_distance,
     };
-    let mut candidates = Vec::with_capacity(ef);
-    let mut to_process = Vec::with_capacity(ef);
-    insert_ordered(&mut candidates, entry_candidate);
-    insert_ordered(&mut to_process, entry_candidate);
 
-    let mut cursor = 0usize;
-    while cursor < to_process.len() {
-        let Some(current) = to_process.get(cursor).copied() else {
+    let mut candidates = std::collections::BinaryHeap::with_capacity(ef + 1);
+    let mut to_process = std::collections::BinaryHeap::with_capacity(ef + 1);
+    candidates.push(Reverse(entry_candidate));
+    to_process.push(Reverse(entry_candidate));
+
+    while let Some(Reverse(current)) = to_process.pop() {
+        let Some(Reverse(worst)) = candidates.peek() else {
             break;
         };
-        cursor += 1;
-        let Some(worst) = candidates.last().copied() else {
-            break;
-        };
-        let should_continue = compare_candidate(current, worst) != Ordering::Greater;
-        if !should_continue {
+        if compare_candidate(current, *worst) == Ordering::Greater {
             break;
         }
 
@@ -539,7 +554,6 @@ fn search_level(
             if !node_is_active_for_level(neighbor, ctx.index, ctx.level, ctx.node_levels)? {
                 continue;
             }
-
             let neighbor_index = neighbor.try_to_usize()?;
             if neighbor_index >= ctx.index || neighbor_index >= ctx.visit_marks.len() {
                 continue;
@@ -558,25 +572,24 @@ fn search_level(
             };
 
             if candidates.len() < ef {
-                insert_ordered(&mut candidates, candidate);
-                insert_ordered(&mut to_process, candidate);
-            } else if let Some(worst) = candidates.last().copied()
-                && compare_candidate(candidate, worst) == Ordering::Less
+                candidates.push(Reverse(candidate));
+                to_process.push(Reverse(candidate));
+            } else if let Some(Reverse(worst)) = candidates.peek()
+                && compare_candidate(candidate, *worst) == Ordering::Less
             {
-                insert_ordered(&mut candidates, candidate);
                 candidates.pop();
-                insert_ordered(&mut to_process, candidate);
+                candidates.push(Reverse(candidate));
+                to_process.push(Reverse(candidate));
             }
         }
     }
 
-    Ok(candidates)
-}
-
-fn insert_ordered(list: &mut Vec<Candidate>, candidate: Candidate) {
-    let insertion_point =
-        list.partition_point(|existing| compare_candidate(*existing, candidate) == Ordering::Less);
-    list.insert(insertion_point, candidate);
+    let mut ordered = candidates
+        .into_iter()
+        .map(|Reverse(candidate)| candidate)
+        .collect::<Vec<_>>();
+    ordered.sort_unstable_by(|left, right| compare_candidate(*left, *right));
+    Ok(ordered)
 }
 
 fn compare_candidate(left: Candidate, right: Candidate) -> Ordering {
@@ -602,7 +615,7 @@ fn distance(rows: &[Vec<f32>], left: NodeId, right: NodeId) -> Result<f32, Build
         value: right_index,
     })?;
 
-    let mut total = 0.0_f32;
+    let mut total = 0.0;
     if left_row.len() != right_row.len() {
         return Ok(total);
     }
@@ -610,7 +623,6 @@ fn distance(rows: &[Vec<f32>], left: NodeId, right: NodeId) -> Result<f32, Build
         let delta = left_value - right_value;
         total += delta * delta;
     }
-
     Ok(total)
 }
 
