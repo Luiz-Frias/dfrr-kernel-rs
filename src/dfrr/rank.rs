@@ -23,6 +23,7 @@
 //! The scan is linear in cluster size because this baseline stores distances
 //! in an in-memory map.
 
+use crate::dfrr::distance::cosine_distance_from_components;
 use crate::errors::RankIndexError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
@@ -63,6 +64,97 @@ impl ClusterId {
     }
 }
 
+/// Query-aware routing strategy for resolving DFRR rank context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueryRankStrategy {
+    /// Keep legacy behavior and use a fixed cluster for the entire query.
+    StaticCluster {
+        /// Cluster id to use for all rank lookups during the query.
+        cluster_id: ClusterId,
+    },
+
+    /// Resolve cluster per-query using nearest preconfigured centroid.
+    ///
+    /// `fallback_cluster` is used only when centroid routing cannot run.
+    /// If `fallback_cluster` is `None`, routing failures are surfaced as
+    /// explicit `RankIndexError` values.
+    NearestCentroid {
+        /// Optional fallback cluster if centroid routing is unavailable.
+        fallback_cluster: Option<ClusterId>,
+    },
+
+    /// Resolve query cluster by probing multiple nearest centroids and
+    /// preferring sufficiently populated clusters.
+    ///
+    /// This can reduce routing brittleness when clusters are imbalanced.
+    NearestCentroidMultiProbe {
+        /// Optional fallback cluster if centroid routing is unavailable.
+        fallback_cluster: Option<ClusterId>,
+        /// Number of nearest centroids to probe (effective minimum: 1).
+        probe_count: usize,
+        /// Minimum cluster size accepted immediately.
+        ///
+        /// If no probed cluster meets this threshold, the largest probed
+        /// cluster is selected deterministically.
+        min_cluster_size: usize,
+    },
+}
+
+impl QueryRankStrategy {
+    /// Legacy-compatible static-cluster strategy.
+    pub const fn static_cluster(cluster_id: ClusterId) -> Self {
+        Self::StaticCluster { cluster_id }
+    }
+
+    /// Nearest-centroid strategy with optional fallback.
+    pub const fn nearest_centroid(fallback_cluster: Option<ClusterId>) -> Self {
+        Self::NearestCentroid { fallback_cluster }
+    }
+
+    /// Multi-probe nearest-centroid strategy with optional fallback.
+    pub const fn nearest_centroid_multi_probe(
+        fallback_cluster: Option<ClusterId>,
+        probe_count: usize,
+        min_cluster_size: usize,
+    ) -> Self {
+        Self::NearestCentroidMultiProbe {
+            fallback_cluster,
+            probe_count,
+            min_cluster_size,
+        }
+    }
+}
+
+fn fallback_to_known_cluster(
+    clusters: &HashMap<ClusterId, ClusterDistribution>,
+    fallback_cluster: Option<ClusterId>,
+    fallback_error: RankIndexError,
+) -> Result<ClusterId, RankIndexError> {
+    fallback_cluster.map_or(Err(fallback_error), |cluster_id| {
+        if clusters.contains_key(&cluster_id) {
+            Ok(cluster_id)
+        } else {
+            Err(RankIndexError::UnknownCluster { cluster_id })
+        }
+    })
+}
+
+/// Query centroid definition used for nearest-centroid routing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryCentroid {
+    /// Cluster represented by this centroid.
+    pub cluster_id: ClusterId,
+    /// Centroid vector (used only for query routing).
+    pub vector: Vec<f32>,
+}
+
+/// Query-aware cluster resolution helper.
+///
+/// Uses nearest-centroid strategy with no fallback.
+pub fn resolve_cluster(query: &[f32], rank_index: &RankIndex) -> Result<ClusterId, RankIndexError> {
+    rank_index.resolve_cluster_for_query(query, QueryRankStrategy::nearest_centroid(None))
+}
+
 impl TryFrom<u32> for ClusterId {
     type Error = RankIndexError;
 
@@ -90,6 +182,9 @@ impl From<ClusterId> for u32 {
 pub struct RankIndex {
     /// Per-cluster sorted distance maps.
     clusters: HashMap<ClusterId, ClusterDistribution>,
+    /// Optional per-cluster centroid vectors for query routing.
+    #[serde(default)]
+    centroids: HashMap<ClusterId, Vec<f32>>,
 }
 
 /// Sorted distance distribution for a single cluster.
@@ -113,6 +208,212 @@ pub struct ClusterAssignment {
 }
 
 impl RankIndex {
+    /// Attach centroid vectors used by query-aware routing.
+    ///
+    /// This is optional and can be added after `build`.
+    pub fn set_cluster_centroids(
+        &mut self,
+        centroids: Vec<QueryCentroid>,
+    ) -> Result<(), RankIndexError> {
+        self.centroids.clear();
+        let mut expected_dim: Option<usize> = None;
+
+        for centroid in centroids {
+            if centroid.vector.is_empty() {
+                return Err(RankIndexError::InvalidCentroidDimension {
+                    cluster_id: centroid.cluster_id,
+                    expected: expected_dim.unwrap_or(0),
+                    found: 0,
+                });
+            }
+
+            if centroid.vector.iter().any(|value| !value.is_finite()) {
+                return Err(RankIndexError::InvalidCentroidValue {
+                    cluster_id: centroid.cluster_id,
+                    value: centroid
+                        .vector
+                        .iter()
+                        .find(|value| !value.is_finite())
+                        .copied()
+                        .unwrap_or(f32::NAN),
+                });
+            }
+
+            if let Some(expected) = expected_dim {
+                if centroid.vector.len() != expected {
+                    return Err(RankIndexError::InvalidCentroidDimension {
+                        cluster_id: centroid.cluster_id,
+                        expected,
+                        found: centroid.vector.len(),
+                    });
+                }
+            } else {
+                expected_dim = Some(centroid.vector.len());
+            }
+
+            self.centroids.insert(centroid.cluster_id, centroid.vector);
+        }
+
+        Ok(())
+    }
+
+    /// Return the number of configured query-aware centroids.
+    #[must_use]
+    pub fn centroid_count(&self) -> usize {
+        self.centroids.len()
+    }
+
+    /// Resolve query cluster under a strategy.
+    ///
+    /// This function does not silently fall back. For centroid routing without
+    /// fallback, errors are surfaced as `RankIndexError` values.
+    pub fn resolve_cluster_for_query(
+        &self,
+        query: &[f32],
+        strategy: QueryRankStrategy,
+    ) -> Result<ClusterId, RankIndexError> {
+        match strategy {
+            QueryRankStrategy::StaticCluster { cluster_id } => {
+                if self.clusters.contains_key(&cluster_id) {
+                    return Ok(cluster_id);
+                }
+
+                Err(RankIndexError::UnknownCluster { cluster_id })
+            },
+            QueryRankStrategy::NearestCentroid { fallback_cluster } => {
+                self.resolve_cluster_via_centroids(query, fallback_cluster, 1, 0)
+            },
+            QueryRankStrategy::NearestCentroidMultiProbe {
+                fallback_cluster,
+                probe_count,
+                min_cluster_size,
+            } => self.resolve_cluster_via_centroids(
+                query,
+                fallback_cluster,
+                probe_count.max(1),
+                min_cluster_size,
+            ),
+        }
+    }
+
+    fn resolve_cluster_via_centroids(
+        &self,
+        query: &[f32],
+        fallback_cluster: Option<ClusterId>,
+        probe_count: usize,
+        min_cluster_size: usize,
+    ) -> Result<ClusterId, RankIndexError> {
+        let Some((first_id, first_vector)) = self.centroids.iter().next() else {
+            return fallback_to_known_cluster(
+                &self.clusters,
+                fallback_cluster,
+                RankIndexError::MissingCentroids,
+            );
+        };
+
+        if query.len() != first_vector.len() {
+            return fallback_to_known_cluster(
+                &self.clusters,
+                fallback_cluster,
+                RankIndexError::InvalidQueryDimension {
+                    expected: first_vector.len(),
+                    found: query.len(),
+                },
+            );
+        }
+
+        let query_norm_sq = query.iter().map(|value| value * value).sum();
+        let mut ranked_centroids = Vec::with_capacity(self.centroids.len());
+
+        for (cluster_id, centroid) in &self.centroids {
+            if centroid.len() != first_vector.len() {
+                return Err(RankIndexError::InvalidCentroidDimension {
+                    cluster_id: *cluster_id,
+                    expected: first_vector.len(),
+                    found: centroid.len(),
+                });
+            }
+
+            let distance = cosine_distance_from_components(query, query_norm_sq, centroid);
+            if !distance.is_finite() {
+                return Err(RankIndexError::InvalidCentroidDistance {
+                    cluster_id: *cluster_id,
+                    distance,
+                });
+            }
+
+            ranked_centroids.push((*cluster_id, distance));
+        }
+
+        if ranked_centroids.is_empty() {
+            return fallback_to_known_cluster(
+                &self.clusters,
+                fallback_cluster,
+                RankIndexError::UnknownCluster {
+                    cluster_id: *first_id,
+                },
+            );
+        }
+
+        ranked_centroids.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+
+        let effective_probe_count = probe_count.max(1).min(ranked_centroids.len());
+        let mut nearest_valid: Option<(ClusterId, usize, f32)> = None;
+        let mut largest_valid: Option<(ClusterId, usize, f32)> = None;
+
+        for (cluster_id, centroid_distance) in
+            ranked_centroids.iter().take(effective_probe_count).copied()
+        {
+            let Some(distribution) = self.clusters.get(&cluster_id) else {
+                continue;
+            };
+            let cluster_size = distribution.total_nodes;
+
+            if nearest_valid.is_none() {
+                nearest_valid = Some((cluster_id, cluster_size, centroid_distance));
+            }
+
+            if cluster_size >= min_cluster_size {
+                return Ok(cluster_id);
+            }
+
+            let should_take_larger = match largest_valid {
+                None => true,
+                Some((best_cluster, best_size, best_distance)) => {
+                    let distance_order = centroid_distance.total_cmp(&best_distance);
+                    cluster_size > best_size
+                        || (cluster_size == best_size
+                            && (distance_order == std::cmp::Ordering::Less
+                                || (distance_order == std::cmp::Ordering::Equal
+                                    && cluster_id < best_cluster)))
+                },
+            };
+            if should_take_larger {
+                largest_valid = Some((cluster_id, cluster_size, centroid_distance));
+            }
+        }
+
+        if let Some((cluster_id, _, _)) = largest_valid.or(nearest_valid) {
+            return Ok(cluster_id);
+        }
+
+        let fallback_unknown_cluster = ranked_centroids
+            .first()
+            .map_or(*first_id, |(cluster_id, _)| *cluster_id);
+
+        fallback_to_known_cluster(
+            &self.clusters,
+            fallback_cluster,
+            RankIndexError::UnknownCluster {
+                cluster_id: fallback_unknown_cluster,
+            },
+        )
+    }
+
     /// Build a rank index from precomputed cluster assignments.
     ///
     /// Each assignment carries a node, its cluster, and a distance to a reference
@@ -147,7 +448,10 @@ impl RankIndex {
             dist.total_nodes += 1;
         }
 
-        Ok(Self { clusters })
+        Ok(Self {
+            clusters,
+            centroids: HashMap::new(),
+        })
     }
 
     /// Compute the percentile rank of `raw_distance` within `cluster_id`.
@@ -501,5 +805,104 @@ mod tests {
         // Node at 1.0 should have rank 0.75 (3 out of 4 below it)
         let rank_high = index.percentile_rank(c, 1.0).unwrap();
         assert!((rank_high - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn p05_m1_14_query_cluster_nearest_centroid() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let mut index = RankIndex::build(&[
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c1,
+                distance: 0.2,
+            },
+        ])
+        .unwrap();
+
+        index
+            .set_cluster_centroids(vec![
+                QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0_f32, 0.0_f32],
+                },
+                QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.0_f32, 1.0_f32],
+                },
+            ])
+            .unwrap();
+
+        let query_for_c0 = [0.95_f32, 0.05_f32];
+        let cluster = index
+            .resolve_cluster_for_query(&query_for_c0, QueryRankStrategy::nearest_centroid(None))
+            .unwrap();
+        assert_eq!(cluster, c0);
+
+        let query_for_c1 = [0.05_f32, 0.95_f32];
+        let cluster = index
+            .resolve_cluster_for_query(&query_for_c1, QueryRankStrategy::nearest_centroid(None))
+            .unwrap();
+        assert_eq!(cluster, c1);
+    }
+
+    #[test]
+    fn p05_m1_14_resolve_cluster_fallback_and_errors() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let index = RankIndex::build(&[
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c1,
+                distance: 0.2,
+            },
+        ])
+        .unwrap();
+
+        assert!(matches!(
+            index.resolve_cluster_for_query(&[0.1_f32], QueryRankStrategy::nearest_centroid(None)),
+            Err(RankIndexError::MissingCentroids)
+        ));
+
+        assert_eq!(
+            index
+                .resolve_cluster_for_query(
+                    &[0.1_f32],
+                    QueryRankStrategy::nearest_centroid(Some(c0))
+                )
+                .unwrap(),
+            c0
+        );
+    }
+
+    #[test]
+    fn p05_m1_14_free_resolve_cluster_function() {
+        let c0 = make_cluster(0);
+        let mut index = RankIndex::build(&[ClusterAssignment {
+            node: make_node(0),
+            cluster: c0,
+            distance: 0.1,
+        }])
+        .unwrap();
+
+        index
+            .set_cluster_centroids(vec![QueryCentroid {
+                cluster_id: c0,
+                vector: vec![1.0_f32, 0.0_f32],
+            }])
+            .unwrap();
+
+        let query = [1.0_f32, 0.0_f32];
+        assert_eq!(resolve_cluster(&query, &index).unwrap(), c0);
     }
 }

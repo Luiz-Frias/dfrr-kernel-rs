@@ -24,8 +24,8 @@
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
-use crate::dfrr::rank::{ClusterId, RankIndex};
-use crate::errors::{FrontierError, GraphError, PivotError, SearchError};
+use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
+use crate::errors::{FrontierError, GraphError, PivotError, RankIndexError, SearchError};
 use crate::graph::FlatGraph;
 use crate::search::SearchResult;
 use crate::types::NodeId;
@@ -100,6 +100,29 @@ pub fn dfrr_search(
     default_cluster: ClusterId,
     config: DfrrLoopConfig,
 ) -> Result<DfrrSearchResult, SearchError> {
+    dfrr_search_with_strategy(
+        graph,
+        vectors,
+        query,
+        top_k,
+        rank_index,
+        QueryRankStrategy::StaticCluster {
+            cluster_id: default_cluster,
+        },
+        config,
+    )
+}
+
+/// Run the DFRR search loop on a built HNSW graph with query-aware rank routing.
+pub fn dfrr_search_with_strategy(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    rank_index: &RankIndex,
+    rank_strategy: QueryRankStrategy,
+    config: DfrrLoopConfig,
+) -> Result<DfrrSearchResult, SearchError> {
     if top_k == 0 || vectors.is_empty() {
         return Ok(DfrrSearchResult {
             results: Vec::new(),
@@ -116,6 +139,9 @@ pub fn dfrr_search(
     }
 
     let query_norm_sq = validate_query(query)?;
+    let query_cluster = rank_index
+        .resolve_cluster_for_query(query, rank_strategy)
+        .map_err(rank_index_to_search_error)?;
     let level_count = graph.level_count();
     if level_count == 0 {
         return Err(SearchError::MissingEnterpoint);
@@ -172,7 +198,7 @@ pub fn dfrr_search(
             &pivots,
             level,
             rank_index,
-            default_cluster,
+            query_cluster,
             &config,
             &mut state,
         )?;
@@ -193,7 +219,7 @@ fn search_level(
     pivots: &[NodeId],
     level: u8,
     rank_index: &RankIndex,
-    default_cluster: ClusterId,
+    query_cluster: ClusterId,
     config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<Vec<NodeId>, SearchError> {
@@ -209,7 +235,7 @@ fn search_level(
         query,
         vectors,
         rank_index,
-        default_cluster,
+        query_cluster,
         state,
     )?;
 
@@ -221,7 +247,7 @@ fn search_level(
         query,
         level,
         rank_index,
-        default_cluster,
+        query_cluster,
         config,
         state,
     )?;
@@ -232,7 +258,7 @@ fn search_level(
     for candidate in &state.best_results {
         descent_entries.push(FrontierEntry {
             node: candidate.node,
-            rank: rank_to_percentile(candidate.distance, rank_index, default_cluster)?,
+            rank: rank_to_percentile(candidate.distance, rank_index, query_cluster)?,
             raw_distance: candidate.distance,
         });
     }
@@ -251,7 +277,7 @@ fn seed_from_pivots(
     query: &[f32],
     vectors: &impl VectorStore,
     rank_index: &RankIndex,
-    default_cluster: ClusterId,
+    query_cluster: ClusterId,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     for &pivot in pivots {
@@ -267,7 +293,7 @@ fn seed_from_pivots(
             &mut state.scratch,
         )?;
         state.total_expansions += 1;
-        let rank = rank_to_percentile(distance, rank_index, default_cluster)?;
+        let rank = rank_to_percentile(distance, rank_index, query_cluster)?;
         frontier.push_with_rank(pivot, distance, rank);
 
         let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(false);
@@ -289,7 +315,7 @@ fn expand_level(
     query: &[f32],
     level: u8,
     rank_index: &RankIndex,
-    default_cluster: ClusterId,
+    query_cluster: ClusterId,
     config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
@@ -325,7 +351,7 @@ fn expand_level(
                 )?;
                 state.total_expansions += 1;
 
-                let rank = rank_to_percentile(distance, rank_index, default_cluster)?;
+                let rank = rank_to_percentile(distance, rank_index, query_cluster)?;
                 frontier.push_with_rank(neighbor, distance, rank);
                 insert_candidate(
                     &mut state.best_results,
@@ -341,7 +367,7 @@ fn expand_level(
         }
 
         if let Some(best) = state.best_results.first() {
-            let best_rank = rank_to_percentile(best.distance, rank_index, default_cluster)?;
+            let best_rank = rank_to_percentile(best.distance, rank_index, query_cluster)?;
             frontier.prune_complete(best_rank);
         }
     }
@@ -433,6 +459,10 @@ fn rank_to_percentile(
     rank_index
         .percentile_rank(cluster, distance)
         .map_err(|error| SearchError::Frontier(FrontierError::RankIndex(error)))
+}
+
+const fn rank_index_to_search_error(error: RankIndexError) -> SearchError {
+    SearchError::Frontier(FrontierError::RankIndex(error))
 }
 
 /// Validate query vector: non-empty, finite values, non-zero norm.

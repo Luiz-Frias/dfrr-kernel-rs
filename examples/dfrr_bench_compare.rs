@@ -1,0 +1,1233 @@
+//! DFRR vs baseline benchmark on a real codebase corpus.
+//!
+//! This benchmark intentionally uses public, user-facing APIs for each path:
+//! - `semantic_code_vector::VectorIndex::search` (main crate baseline)
+//! - `semantic_code_dfrr_hnsw::search` (kernel HNSW baseline)
+//! - `semantic_code_dfrr_hnsw::dfrr_search_with_strategy` (DFRR static/query-aware)
+//!
+//! It reads source code from `tmp/dspy/dspy` by default, embeds up to 1,000
+//! chunks deterministically, and sweeps a small DFRR tuning grid.
+
+use semantic_code_dfrr_hnsw::{
+    ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
+    Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
+    RankIndex, SearchResult, build_graph, dfrr_search_with_strategy, search,
+};
+use semantic_code_vector::{HnswParams, VectorIndex, VectorMatch, VectorRecord};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use std::{env, fs, io};
+
+type BenchResult<T> = Result<T, String>;
+
+const DATASET_SIZE: usize = 1_000;
+const CLUSTER_COUNT: usize = 8;
+const DEFAULT_DIMENSION: usize = 192;
+const DEFAULT_QUERY_COUNT: usize = 200;
+const DEFAULT_TOP_K: usize = 10;
+const DEFAULT_QUERY_NOISE: f32 = 0.0;
+const DEFAULT_SEED: u64 = 0xD5A9_24F1_72B3_6C8D;
+const DEFAULT_REPO_PATH: &str = "tmp/dspy/dspy";
+
+#[derive(Debug, Clone)]
+struct BenchArgs {
+    repo_path: PathBuf,
+    dimension: usize,
+    query_count: usize,
+    top_k: usize,
+    query_noise: f32,
+    cluster_count: usize,
+    centroid_mode: CentroidMode,
+    fallback_mode: FallbackMode,
+    qa_mode: QueryAwareMode,
+    qa_probe_count: usize,
+    qa_min_cluster_size: usize,
+    seed: u64,
+    json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackMode {
+    Fixed,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CentroidMode {
+    Stride,
+    RandomSample,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryAwareMode {
+    Nearest,
+    MultiProbe,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct SweepConfig {
+    name: &'static str,
+    ef_search: u32,
+    pivot_count: usize,
+    pull_size: usize,
+    max_iterations: usize,
+}
+
+const SWEEP_CONFIGS: [SweepConfig; 5] = [
+    SweepConfig {
+        name: "s1_conservative",
+        ef_search: 32,
+        pivot_count: 4,
+        pull_size: 4,
+        max_iterations: 128,
+    },
+    SweepConfig {
+        name: "s2_balanced",
+        ef_search: 64,
+        pivot_count: 4,
+        pull_size: 4,
+        max_iterations: 256,
+    },
+    SweepConfig {
+        name: "s3_wider_pivots",
+        ef_search: 64,
+        pivot_count: 8,
+        pull_size: 4,
+        max_iterations: 256,
+    },
+    SweepConfig {
+        name: "s4_wider_pull",
+        ef_search: 64,
+        pivot_count: 8,
+        pull_size: 8,
+        max_iterations: 256,
+    },
+    SweepConfig {
+        name: "s5_high_recall",
+        ef_search: 96,
+        pivot_count: 8,
+        pull_size: 8,
+        max_iterations: 512,
+    },
+];
+
+#[derive(Debug, Clone, Serialize)]
+struct CorpusStats {
+    files_seen: usize,
+    files_ignored: usize,
+    chunks_used: usize,
+    lines_used: usize,
+    words_used: usize,
+    chars_used: usize,
+}
+
+#[derive(Debug, Default, Clone)]
+struct AlgoAccumulator {
+    latency_ms: Vec<f64>,
+    recall_sum: f64,
+    expansion_sum: usize,
+    samples: usize,
+}
+
+impl AlgoAccumulator {
+    fn push(&mut self, latency_ms: f64, recall: f64, expansions: usize) {
+        self.latency_ms.push(latency_ms);
+        self.recall_sum += recall;
+        self.expansion_sum = self.expansion_sum.saturating_add(expansions);
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn summarize(&self) -> AlgoSummary {
+        let sample_count = self.samples.max(1);
+        let sample_count_f = usize_to_f64(sample_count);
+
+        let mean_ms = if self.latency_ms.is_empty() {
+            0.0
+        } else {
+            let sum = self.latency_ms.iter().sum::<f64>();
+            sum / usize_to_f64(self.latency_ms.len())
+        };
+
+        let p50_ms = percentile_ms(&self.latency_ms, 50);
+        let p95_ms = percentile_ms(&self.latency_ms, 95);
+
+        AlgoSummary {
+            p50_ms,
+            p95_ms,
+            mean_ms,
+            mean_recall: self.recall_sum / sample_count_f,
+            mean_expansions: usize_to_f64(self.expansion_sum) / sample_count_f,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AlgoSummary {
+    p50_ms: f64,
+    p95_ms: f64,
+    mean_ms: f64,
+    mean_recall: f64,
+    mean_expansions: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConfigSummary {
+    config: SweepConfig,
+    exact: AlgoSummary,
+    vector_main: AlgoSummary,
+    hnsw_kernel: AlgoSummary,
+    dfrr_static: AlgoSummary,
+    dfrr_query_aware: AlgoSummary,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonReport {
+    repo: String,
+    dataset_size_target: usize,
+    dimension: usize,
+    query_count: usize,
+    top_k: usize,
+    query_noise: f32,
+    cluster_count: usize,
+    centroid_mode: String,
+    fallback_mode: String,
+    qa_mode: String,
+    qa_probe_count: usize,
+    qa_min_cluster_size: usize,
+    seed: u64,
+    corpus: CorpusStats,
+    configs: Vec<ConfigSummary>,
+    best_query_aware_config: String,
+    lift_min: f64,
+    lift_max: f64,
+}
+
+#[derive(Debug)]
+struct Splitmix64 {
+    state: u64,
+}
+
+impl Splitmix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        let bytes = self.next_u64().to_le_bytes();
+        let numerator = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let ratio = f64::from(numerator) / f64::from(u32::MAX);
+        (ratio * 2.0 - 1.0) as f32
+    }
+
+    fn next_index(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        let bound_u64 = u64::try_from(bound).unwrap_or(u64::MAX);
+        let raw = self.next_u64() % bound_u64;
+        usize::try_from(raw).unwrap_or(0)
+    }
+}
+
+fn main() {
+    match run() {
+        Ok(()) => {},
+        Err(error) => {
+            eprintln!("dfrr_bench_compare failed: {error}");
+            std::process::exit(1);
+        },
+    }
+}
+
+fn run() -> BenchResult<()> {
+    let args = parse_args()?;
+    let (chunks, corpus_stats) = read_repo_chunks(&args.repo_path, DATASET_SIZE)
+        .map_err(|error| format!("failed to read repo corpus: {error}"))?;
+
+    if chunks.is_empty() {
+        return Err(format!(
+            "no usable source chunks found under {}",
+            args.repo_path.display()
+        ));
+    }
+
+    let vectors = chunks
+        .iter()
+        .map(|chunk| embed_text_to_unit_vector(chunk, args.dimension))
+        .collect::<Vec<_>>();
+    let queries = build_queries(&vectors, args.query_count, args.query_noise, args.seed);
+
+    if queries.is_empty() {
+        return Err("failed to build query set".to_string());
+    }
+
+    let vectors_store =
+        Float32Vectors::from_f32(&vectors).map_err(|error| format!("vector store: {error}"))?;
+    let centroids =
+        build_seed_centroids(&vectors, args.cluster_count, args.centroid_mode, args.seed);
+    let (rank_index, default_cluster) = build_rank_index(&vectors, &centroids)?;
+    let fallback_cluster = match args.fallback_mode {
+        FallbackMode::Fixed => Some(default_cluster),
+        FallbackMode::None => None,
+    };
+    let query_strategy = match args.qa_mode {
+        QueryAwareMode::Nearest => QueryRankStrategy::nearest_centroid(fallback_cluster),
+        QueryAwareMode::MultiProbe => QueryRankStrategy::nearest_centroid_multi_probe(
+            fallback_cluster,
+            args.qa_probe_count.max(1),
+            args.qa_min_cluster_size,
+        ),
+    };
+
+    let dimension_u32 = u32::try_from(args.dimension)
+        .map_err(|_| format!("dimension overflow: {}", args.dimension))?;
+
+    let mut summaries = Vec::with_capacity(SWEEP_CONFIGS.len());
+    for sweep in SWEEP_CONFIGS {
+        let summary = run_sweep_config(
+            &vectors,
+            &vectors_store,
+            &queries,
+            &rank_index,
+            default_cluster,
+            query_strategy,
+            args.top_k,
+            dimension_u32,
+            sweep,
+        )?;
+        summaries.push(summary);
+    }
+
+    if args.json {
+        print_json_report(&args, &corpus_stats, &summaries)?;
+    } else {
+        print_text_report(&args, &corpus_stats, &summaries);
+    }
+
+    Ok(())
+}
+
+fn parse_args() -> BenchResult<BenchArgs> {
+    let mut args = env::args().skip(1);
+    let mut repo_path = PathBuf::from(DEFAULT_REPO_PATH);
+    let mut dimension = DEFAULT_DIMENSION;
+    let mut query_count = DEFAULT_QUERY_COUNT;
+    let mut top_k = DEFAULT_TOP_K;
+    let mut query_noise = DEFAULT_QUERY_NOISE;
+    let mut cluster_count = CLUSTER_COUNT;
+    let mut centroid_mode = CentroidMode::Stride;
+    let mut fallback_mode = FallbackMode::Fixed;
+    let mut qa_mode = QueryAwareMode::Nearest;
+    let mut qa_probe_count = 3usize;
+    let mut qa_min_cluster_size = 64usize;
+    let mut seed = DEFAULT_SEED;
+    let mut json = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--repo" => {
+                repo_path = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--repo requires a path".to_string())?,
+                );
+            },
+            "--dim" => {
+                dimension = args
+                    .next()
+                    .ok_or_else(|| "--dim requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --dim value".to_string())?;
+                if dimension == 0 {
+                    return Err("--dim must be >= 1".to_string());
+                }
+            },
+            "--queries" => {
+                query_count = args
+                    .next()
+                    .ok_or_else(|| "--queries requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --queries value".to_string())?;
+                if query_count == 0 {
+                    return Err("--queries must be >= 1".to_string());
+                }
+            },
+            "--top-k" => {
+                top_k = args
+                    .next()
+                    .ok_or_else(|| "--top-k requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --top-k value".to_string())?;
+                if top_k == 0 {
+                    return Err("--top-k must be >= 1".to_string());
+                }
+            },
+            "--query-noise" => {
+                query_noise = args
+                    .next()
+                    .ok_or_else(|| "--query-noise requires float".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --query-noise value".to_string())?;
+                if !(0.0..=1.0).contains(&query_noise) {
+                    return Err("--query-noise must be in [0.0, 1.0]".to_string());
+                }
+            },
+            "--cluster-count" => {
+                cluster_count = args
+                    .next()
+                    .ok_or_else(|| "--cluster-count requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --cluster-count value".to_string())?;
+                if cluster_count == 0 {
+                    return Err("--cluster-count must be >= 1".to_string());
+                }
+            },
+            "--centroid-mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--centroid-mode requires value".to_string())?;
+                centroid_mode = match value.as_str() {
+                    "stride" => CentroidMode::Stride,
+                    "random" => CentroidMode::RandomSample,
+                    _ => return Err("--centroid-mode must be one of: stride, random".to_string()),
+                };
+            },
+            "--fallback" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--fallback requires value".to_string())?;
+                fallback_mode = match value.as_str() {
+                    "fixed" => FallbackMode::Fixed,
+                    "none" => FallbackMode::None,
+                    _ => return Err("--fallback must be one of: fixed, none".to_string()),
+                };
+            },
+            "--qa-mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--qa-mode requires value".to_string())?;
+                qa_mode = match value.as_str() {
+                    "nearest" => QueryAwareMode::Nearest,
+                    "multiprobe" => QueryAwareMode::MultiProbe,
+                    _ => return Err("--qa-mode must be one of: nearest, multiprobe".to_string()),
+                };
+            },
+            "--qa-probe-count" => {
+                qa_probe_count = args
+                    .next()
+                    .ok_or_else(|| "--qa-probe-count requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --qa-probe-count value".to_string())?;
+                if qa_probe_count == 0 {
+                    return Err("--qa-probe-count must be >= 1".to_string());
+                }
+            },
+            "--qa-min-cluster-size" => {
+                qa_min_cluster_size = args
+                    .next()
+                    .ok_or_else(|| "--qa-min-cluster-size requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --qa-min-cluster-size value".to_string())?;
+            },
+            "--seed" => {
+                seed = args
+                    .next()
+                    .ok_or_else(|| "--seed requires integer".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --seed value".to_string())?;
+            },
+            "--json" => json = true,
+            "--help" | "-h" => {
+                print_usage();
+                std::process::exit(0);
+            },
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    Ok(BenchArgs {
+        repo_path,
+        dimension,
+        query_count,
+        top_k,
+        query_noise,
+        cluster_count,
+        centroid_mode,
+        fallback_mode,
+        qa_mode,
+        qa_probe_count,
+        qa_min_cluster_size,
+        seed,
+        json,
+    })
+}
+
+fn print_usage() {
+    println!(
+        "dfrr_bench_compare.rs -- real-corpus benchmark matrix\n\
+        --repo <path>      codebase root (default: tmp/dspy/dspy)\n\
+        --dim <n>          vector dimension (default: 192)\n\
+        --queries <n>      query count (default: 200)\n\
+        --top-k <n>        top-k for recall and latency (default: 10)\n\
+        --query-noise <f>  query perturbation in [0,1] (default: 0.0)\n\
+        --cluster-count <n> centroid/rank clusters (default: 8)\n\
+        --centroid-mode <stride|random> centroid initialization (default: stride)\n\
+        --fallback <fixed|none> query-aware routing fallback (default: fixed)\n\
+        --qa-mode <nearest|multiprobe> query-aware routing strategy (default: nearest)\n\
+        --qa-probe-count <n> probed centroids for multiprobe (default: 3)\n\
+        --qa-min-cluster-size <n> minimum accepted cluster size in multiprobe (default: 64)\n\
+        --seed <u64>       deterministic seed (default: 15401181094845556365)\n\
+        --json             emit machine-readable JSON report"
+    );
+}
+
+fn run_sweep_config(
+    vectors: &[Vec<f32>],
+    vectors_store: &Float32Vectors,
+    queries: &[Vec<f32>],
+    rank_index: &RankIndex,
+    default_cluster: ClusterId,
+    query_strategy: QueryRankStrategy,
+    top_k: usize,
+    dimension_u32: u32,
+    sweep: SweepConfig,
+) -> BenchResult<ConfigSummary> {
+    let vector_index = build_vector_main_index(vectors, dimension_u32, sweep)?;
+
+    let mut graph = FlatGraph::new(16, 16).map_err(|error| format!("graph init: {error}"))?;
+    let dfrr_config = DfrrConfig {
+        max_neighbors: 16,
+        ef_construction: 200,
+        ef_search: sweep.ef_search,
+        max_levels: 16,
+    };
+    build_graph(&mut graph, vectors_store, dfrr_config)
+        .map_err(|error| format!("graph build [{}]: {error}", sweep.name))?;
+
+    let hnsw_config = DfrrSearchConfig::new(sweep.ef_search);
+    let dfrr_loop_config = DfrrLoopConfig {
+        frontier: FrontierConfig {
+            pull_size: sweep.pull_size,
+            ..FrontierConfig::default()
+        },
+        pivots: PivotConfig {
+            pivot_count: sweep.pivot_count,
+        },
+        max_iterations: sweep.max_iterations,
+        ef_search: sweep.ef_search,
+    };
+
+    let mut exact_acc = AlgoAccumulator::default();
+    let mut vector_acc = AlgoAccumulator::default();
+    let mut kernel_hnsw_acc = AlgoAccumulator::default();
+    let mut dfrr_static_acc = AlgoAccumulator::default();
+    let mut dfrr_query_acc = AlgoAccumulator::default();
+
+    for query in queries {
+        let t0 = Instant::now();
+        let exact_nodes = exact_top_k_node_ids(vectors, query, top_k)?;
+        let exact_latency_ms = duration_ms(t0.elapsed());
+        exact_acc.push(exact_latency_ms, 1.0, 0);
+
+        let t1 = Instant::now();
+        let baseline = vector_index
+            .search(query, top_k)
+            .map_err(|error| format!("vector baseline search [{}]: {error}", sweep.name))?;
+        let baseline_latency_ms = duration_ms(t1.elapsed());
+        let baseline_nodes = vector_matches_to_node_ids(&baseline)?;
+        let baseline_recall = recall_at_k(&exact_nodes, &baseline_nodes);
+        vector_acc.push(baseline_latency_ms, baseline_recall, 0);
+
+        let t2 = Instant::now();
+        let kernel_hnsw = search(&graph, vectors_store, query, top_k, hnsw_config)
+            .map_err(|error| format!("kernel hnsw search [{}]: {error}", sweep.name))?;
+        let kernel_hnsw_latency_ms = duration_ms(t2.elapsed());
+        let kernel_nodes = kernel_results_to_node_ids(&kernel_hnsw)?;
+        let kernel_recall = recall_at_k(&exact_nodes, &kernel_nodes);
+        kernel_hnsw_acc.push(kernel_hnsw_latency_ms, kernel_recall, 0);
+
+        let t3 = Instant::now();
+        let dfrr_static = dfrr_search_with_strategy(
+            &graph,
+            vectors_store,
+            query,
+            top_k,
+            rank_index,
+            QueryRankStrategy::StaticCluster {
+                cluster_id: default_cluster,
+            },
+            dfrr_loop_config,
+        )
+        .map_err(|error| format!("dfrr static search [{}]: {error}", sweep.name))?;
+        let dfrr_static_latency_ms = duration_ms(t3.elapsed());
+        let dfrr_static_nodes = kernel_results_to_node_ids(&dfrr_static.results)?;
+        let dfrr_static_recall = recall_at_k(&exact_nodes, &dfrr_static_nodes);
+        dfrr_static_acc.push(
+            dfrr_static_latency_ms,
+            dfrr_static_recall,
+            dfrr_static.expansions,
+        );
+
+        let t4 = Instant::now();
+        let dfrr_query_aware = dfrr_search_with_strategy(
+            &graph,
+            vectors_store,
+            query,
+            top_k,
+            rank_index,
+            query_strategy,
+            dfrr_loop_config,
+        )
+        .map_err(|error| format!("dfrr query-aware search [{}]: {error}", sweep.name))?;
+        let dfrr_query_latency_ms = duration_ms(t4.elapsed());
+        let dfrr_query_nodes = kernel_results_to_node_ids(&dfrr_query_aware.results)?;
+        let dfrr_query_recall = recall_at_k(&exact_nodes, &dfrr_query_nodes);
+        dfrr_query_acc.push(
+            dfrr_query_latency_ms,
+            dfrr_query_recall,
+            dfrr_query_aware.expansions,
+        );
+    }
+
+    Ok(ConfigSummary {
+        config: sweep,
+        exact: exact_acc.summarize(),
+        vector_main: vector_acc.summarize(),
+        hnsw_kernel: kernel_hnsw_acc.summarize(),
+        dfrr_static: dfrr_static_acc.summarize(),
+        dfrr_query_aware: dfrr_query_acc.summarize(),
+    })
+}
+
+fn build_vector_main_index(
+    vectors: &[Vec<f32>],
+    dimension_u32: u32,
+    sweep: SweepConfig,
+) -> BenchResult<VectorIndex> {
+    let ef_search = usize::try_from(sweep.ef_search)
+        .map_err(|_| format!("ef_search overflow: {}", sweep.ef_search))?;
+
+    let mut index = VectorIndex::new(
+        dimension_u32,
+        HnswParams {
+            max_nb_connection: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search,
+            max_elements: vectors.len().max(1),
+            min_norm_squared: 1e-30,
+        },
+    )
+    .map_err(|error| format!("vector index new [{}]: {error}", sweep.name))?;
+
+    let records = vectors
+        .iter()
+        .enumerate()
+        .map(|(idx, vector)| VectorRecord {
+            id: idx.to_string().into_boxed_str(),
+            vector: vector.clone(),
+        })
+        .collect::<Vec<_>>();
+
+    index
+        .insert(records)
+        .map_err(|error| format!("vector index insert [{}]: {error}", sweep.name))?;
+    Ok(index)
+}
+
+fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> io::Result<(Vec<String>, CorpusStats)> {
+    let mut chunks = Vec::with_capacity(max_chunks);
+    let mut stack = vec![repo_path.to_path_buf()];
+
+    let mut files_seen = 0usize;
+    let mut files_ignored = 0usize;
+    let mut lines_used = 0usize;
+    let mut words_used = 0usize;
+    let mut chars_used = 0usize;
+
+    while let Some(path) = stack.pop() {
+        if chunks.len() >= max_chunks {
+            break;
+        }
+
+        let metadata = match fs::metadata(&path) {
+            Ok(value) => value,
+            Err(_) => {
+                files_ignored = files_ignored.saturating_add(1);
+                continue;
+            },
+        };
+
+        if metadata.is_dir() {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
+            let entries = match fs::read_dir(&path) {
+                Ok(value) => value,
+                Err(_) => {
+                    files_ignored = files_ignored.saturating_add(1);
+                    continue;
+                },
+            };
+
+            for entry in entries {
+                let entry_path = match entry {
+                    Ok(value) => value.path(),
+                    Err(_) => {
+                        files_ignored = files_ignored.saturating_add(1);
+                        continue;
+                    },
+                };
+                if entry_path.is_dir() {
+                    let dir_name = entry_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    if matches!(dir_name, ".git" | ".github" | "__pycache__" | "target") {
+                        continue;
+                    }
+                    stack.push(entry_path);
+                    continue;
+                }
+                if is_target_file(&entry_path) {
+                    stack.push(entry_path);
+                }
+            }
+            continue;
+        }
+
+        if !is_target_file(&path) {
+            files_ignored = files_ignored.saturating_add(1);
+            continue;
+        }
+
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                files_seen = files_seen.saturating_add(1);
+                for line in content.lines() {
+                    if chunks.len() >= max_chunks {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    chunks.push(trimmed.to_string());
+                    lines_used = lines_used.saturating_add(1);
+                    words_used = words_used.saturating_add(trimmed.split_whitespace().count());
+                    chars_used = chars_used.saturating_add(trimmed.chars().count());
+                }
+            },
+            Err(_) => {
+                files_ignored = files_ignored.saturating_add(1);
+            },
+        }
+    }
+
+    Ok((
+        chunks,
+        CorpusStats {
+            files_seen,
+            files_ignored,
+            chunks_used: lines_used.min(max_chunks),
+            lines_used,
+            words_used,
+            chars_used,
+        },
+    ))
+}
+
+fn is_target_file(path: &Path) -> bool {
+    let file_name = match path.file_name().and_then(|name| name.to_str()) {
+        Some(value) => value,
+        None => return false,
+    };
+    if file_name.starts_with('.') {
+        return false;
+    }
+
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    matches!(
+        extension,
+        "py" | "rs"
+            | "toml"
+            | "md"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "txt"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "go"
+            | "sh"
+            | "ini"
+            | "cfg"
+    )
+}
+
+fn embed_text_to_unit_vector(text: &str, dim: usize) -> Vec<f32> {
+    let mut vector = vec![0.0_f32; dim];
+    for token in text.split_whitespace() {
+        let hash = hash_u64(&token);
+        let idx_a = usize::try_from(hash).unwrap_or(usize::MAX) % dim;
+        let idx_b = usize::try_from(hash.rotate_left(17)).unwrap_or(usize::MAX) % dim;
+        let sign = if hash & 1 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let token_len = u16::try_from(token.len()).unwrap_or(u16::MAX);
+        let weight = 1.0_f32 / (1.0 + f32::from(token_len));
+        vector[idx_a] += sign * weight;
+        vector[idx_b] -= sign * weight * 0.5;
+    }
+    normalize_vector(&mut vector);
+    vector
+}
+
+fn build_queries(
+    vectors: &[Vec<f32>],
+    query_count: usize,
+    noise_scale: f32,
+    seed: u64,
+) -> Vec<Vec<f32>> {
+    if vectors.is_empty() {
+        return Vec::new();
+    }
+    let mut rng = Splitmix64::new(seed);
+    let count = query_count.min(vectors.len()).max(1);
+    let mut queries = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let idx = rng.next_index(vectors.len());
+        let mut query = vectors[idx].clone();
+        if noise_scale > 0.0 {
+            for value in &mut query {
+                *value += rng.next_f32() * noise_scale;
+            }
+        }
+        normalize_vector(&mut query);
+        queries.push(query);
+    }
+
+    queries
+}
+
+fn build_seed_centroids(
+    vectors: &[Vec<f32>],
+    cluster_count: usize,
+    mode: CentroidMode,
+    seed: u64,
+) -> Vec<Vec<f32>> {
+    if vectors.is_empty() {
+        return Vec::new();
+    }
+
+    let count = cluster_count.min(vectors.len()).max(1);
+    let mut centroids = Vec::with_capacity(count);
+    match mode {
+        CentroidMode::Stride => {
+            for i in 0..count {
+                let idx = i.saturating_mul(vectors.len()) / count;
+                centroids.push(vectors[idx].clone());
+            }
+        },
+        CentroidMode::RandomSample => {
+            let mut rng = Splitmix64::new(seed ^ 0xA1F0_0D11_CAFE_1234);
+            let mut used = HashSet::with_capacity(count);
+            while centroids.len() < count {
+                let idx = rng.next_index(vectors.len());
+                if used.insert(idx) {
+                    centroids.push(vectors[idx].clone());
+                }
+            }
+        },
+    }
+    centroids
+}
+
+fn build_rank_index(
+    vectors: &[Vec<f32>],
+    centroids: &[Vec<f32>],
+) -> BenchResult<(RankIndex, ClusterId)> {
+    if centroids.is_empty() {
+        return Err("centroids cannot be empty".to_string());
+    }
+
+    let mut assignments = Vec::with_capacity(vectors.len());
+    for (idx, vector) in vectors.iter().enumerate() {
+        let (cluster_idx, distance) = nearest_centroid(vector, centroids)?;
+        assignments.push(ClusterAssignment {
+            node: to_node_id(idx)?,
+            cluster: to_cluster_id(cluster_idx)?,
+            distance,
+        });
+    }
+
+    let mut rank_index = RankIndex::build(&assignments)
+        .map_err(|error| format!("rank index build failed: {error}"))?;
+
+    let mut query_centroids = Vec::with_capacity(centroids.len());
+    for (cluster_idx, centroid) in centroids.iter().enumerate() {
+        query_centroids.push(QueryCentroid {
+            cluster_id: to_cluster_id(cluster_idx)?,
+            vector: centroid.clone(),
+        });
+    }
+
+    rank_index
+        .set_cluster_centroids(query_centroids)
+        .map_err(|error| format!("rank centroid setup failed: {error}"))?;
+
+    Ok((rank_index, to_cluster_id(0)?))
+}
+
+fn nearest_centroid(vector: &[f32], centroids: &[Vec<f32>]) -> BenchResult<(usize, f32)> {
+    let mut best_idx = 0usize;
+    let mut best_distance = f32::INFINITY;
+
+    for (idx, centroid) in centroids.iter().enumerate() {
+        if centroid.len() != vector.len() {
+            return Err(format!(
+                "centroid dimension mismatch: centroid={} vector={}",
+                centroid.len(),
+                vector.len()
+            ));
+        }
+        let distance = normalized_cosine_distance(vector, centroid);
+        if distance < best_distance {
+            best_idx = idx;
+            best_distance = distance;
+        }
+    }
+
+    Ok((best_idx, best_distance))
+}
+
+fn normalized_cosine_distance(left: &[f32], right: &[f32]) -> f32 {
+    let dot = left
+        .iter()
+        .zip(right.iter())
+        .fold(0.0_f32, |acc, (a, b)| acc + (a * b));
+    (1.0_f32 - dot).clamp(0.0, 2.0)
+}
+
+fn normalize_vector(vector: &mut [f32]) {
+    let norm_sq = vector
+        .iter()
+        .fold(0.0_f32, |acc, value| acc + (value * value));
+    if norm_sq <= 1e-12 {
+        if let Some(first) = vector.first_mut() {
+            *first = 1.0;
+            for v in &mut vector[1..] {
+                *v = 0.0;
+            }
+        }
+        return;
+    }
+    let inv_norm = norm_sq.sqrt().recip();
+    for value in vector {
+        *value *= inv_norm;
+    }
+}
+
+fn exact_top_k_node_ids(
+    vectors: &[Vec<f32>],
+    query: &[f32],
+    top_k: usize,
+) -> BenchResult<Vec<usize>> {
+    if top_k == 0 || vectors.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut scored = Vec::with_capacity(vectors.len());
+    for (idx, vector) in vectors.iter().enumerate() {
+        if vector.len() != query.len() {
+            return Err(format!(
+                "exact baseline dimension mismatch: vector={} query={}",
+                vector.len(),
+                query.len()
+            ));
+        }
+        let score = vector
+            .iter()
+            .zip(query.iter())
+            .fold(0.0_f32, |acc, (a, b)| acc + (a * b));
+        scored.push((idx, score));
+    }
+
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+
+    Ok(scored
+        .into_iter()
+        .take(top_k.min(vectors.len()))
+        .map(|(idx, _)| idx)
+        .collect())
+}
+
+fn vector_matches_to_node_ids(matches: &[VectorMatch]) -> BenchResult<Vec<usize>> {
+    matches
+        .iter()
+        .map(|entry| {
+            entry
+                .id
+                .parse::<usize>()
+                .map_err(|error| format!("invalid vector baseline id '{}': {error}", entry.id))
+        })
+        .collect()
+}
+
+fn kernel_results_to_node_ids(results: &[SearchResult]) -> BenchResult<Vec<usize>> {
+    results
+        .iter()
+        .map(|entry| {
+            let raw = entry.node.as_u32();
+            usize::try_from(raw).map_err(|_| format!("node id conversion failed: {raw}"))
+        })
+        .collect()
+}
+
+fn recall_at_k(baseline: &[usize], candidate: &[usize]) -> f64 {
+    let baseline_set: HashSet<usize> = baseline.iter().copied().collect();
+    let overlap = candidate
+        .iter()
+        .filter(|node| baseline_set.contains(node))
+        .count();
+    let denominator = baseline_set.len().max(1);
+    usize_to_f64(overlap) / usize_to_f64(denominator)
+}
+
+fn to_node_id(index: usize) -> BenchResult<NodeId> {
+    let raw = u32::try_from(index).map_err(|_| format!("node id overflow: {index}"))?;
+    NodeId::new(raw).map_err(|error| format!("invalid node id {raw}: {error}"))
+}
+
+fn to_cluster_id(index: usize) -> BenchResult<ClusterId> {
+    let raw = u32::try_from(index).map_err(|_| format!("cluster id overflow: {index}"))?;
+    ClusterId::new(raw).map_err(|error| format!("invalid cluster id {raw}: {error}"))
+}
+
+fn percentile_ms(samples: &[f64], percentile: usize) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|left, right| left.total_cmp(right));
+    let idx = if sorted.len() == 1 {
+        0
+    } else {
+        let scale = sorted.len().saturating_sub(1);
+        scale.saturating_mul(percentile).saturating_add(50) / 100
+    };
+    sorted[idx.min(sorted.len().saturating_sub(1))]
+}
+
+fn duration_ms(duration: std::time::Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+fn hash_u64(value: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn usize_to_f64(value: usize) -> f64 {
+    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[ConfigSummary]) {
+    println!("dfrr_hnsw compare benchmark (real codebase)");
+    println!("repo: {}", args.repo_path.display());
+    println!(
+        "dataset_chunks: {} (target {})",
+        corpus.chunks_used, DATASET_SIZE
+    );
+    println!(
+        "queries: {} | dim: {} | top_k: {}",
+        args.query_count, args.dimension, args.top_k
+    );
+    println!(
+        "query_noise: {:.4} | cluster_count: {} | centroid_mode: {} | fallback: {} | qa_mode: {} | qa_probe_count: {} | qa_min_cluster_size: {} | seed: {}",
+        args.query_noise,
+        args.cluster_count,
+        centroid_mode_label(args.centroid_mode),
+        fallback_mode_label(args.fallback_mode),
+        qa_mode_label(args.qa_mode),
+        args.qa_probe_count,
+        args.qa_min_cluster_size,
+        args.seed
+    );
+    println!(
+        "files_seen: {} | files_ignored: {}",
+        corpus.files_seen, corpus.files_ignored
+    );
+
+    for summary in summaries {
+        println!();
+        println!(
+            "config={} ef_search={} pivot_count={} pull_size={} max_iterations={}",
+            summary.config.name,
+            summary.config.ef_search,
+            summary.config.pivot_count,
+            summary.config.pull_size,
+            summary.config.max_iterations
+        );
+        print_algo_line("exact", &summary.exact);
+        print_algo_line("vector_main", &summary.vector_main);
+        print_algo_line("hnsw_kernel", &summary.hnsw_kernel);
+        print_algo_line("dfrr_static", &summary.dfrr_static);
+        print_algo_line("dfrr_query_aware", &summary.dfrr_query_aware);
+
+        let lift = summary.dfrr_query_aware.mean_recall - summary.dfrr_static.mean_recall;
+        println!("query_aware_recall_lift_vs_static={:+.4}", lift);
+    }
+
+    let (best_name, best_recall, best_p95) = best_query_aware(summaries);
+    let (lift_min, lift_max) = lift_range(summaries);
+    println!();
+    println!(
+        "best_query_aware_config={} recall={:.4} p95_ms={:.3}",
+        best_name, best_recall, best_p95
+    );
+    println!(
+        "query_aware_lift_range=[{:+.4}, {:+.4}]",
+        lift_min, lift_max
+    );
+}
+
+fn print_algo_line(name: &str, summary: &AlgoSummary) {
+    println!(
+        "{} recall_vs_exact={:.4} p50_ms={:.3} p95_ms={:.3} mean_ms={:.3} mean_expansions={:.1}",
+        name,
+        summary.mean_recall,
+        summary.p50_ms,
+        summary.p95_ms,
+        summary.mean_ms,
+        summary.mean_expansions
+    );
+}
+
+fn centroid_mode_label(mode: CentroidMode) -> &'static str {
+    match mode {
+        CentroidMode::Stride => "stride",
+        CentroidMode::RandomSample => "random",
+    }
+}
+
+fn fallback_mode_label(mode: FallbackMode) -> &'static str {
+    match mode {
+        FallbackMode::Fixed => "fixed",
+        FallbackMode::None => "none",
+    }
+}
+
+fn qa_mode_label(mode: QueryAwareMode) -> &'static str {
+    match mode {
+        QueryAwareMode::Nearest => "nearest",
+        QueryAwareMode::MultiProbe => "multiprobe",
+    }
+}
+
+fn print_json_report(
+    args: &BenchArgs,
+    corpus: &CorpusStats,
+    summaries: &[ConfigSummary],
+) -> BenchResult<()> {
+    let (best_name, _, _) = best_query_aware(summaries);
+    let (lift_min, lift_max) = lift_range(summaries);
+    let report = JsonReport {
+        repo: args.repo_path.display().to_string(),
+        dataset_size_target: DATASET_SIZE,
+        dimension: args.dimension,
+        query_count: args.query_count,
+        top_k: args.top_k,
+        query_noise: args.query_noise,
+        cluster_count: args.cluster_count,
+        centroid_mode: centroid_mode_label(args.centroid_mode).to_string(),
+        fallback_mode: fallback_mode_label(args.fallback_mode).to_string(),
+        qa_mode: qa_mode_label(args.qa_mode).to_string(),
+        qa_probe_count: args.qa_probe_count,
+        qa_min_cluster_size: args.qa_min_cluster_size,
+        seed: args.seed,
+        corpus: corpus.clone(),
+        configs: summaries.to_vec(),
+        best_query_aware_config: best_name.to_string(),
+        lift_min,
+        lift_max,
+    };
+
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|error| format!("json encode failed: {error}"))?;
+    println!("{json}");
+    Ok(())
+}
+
+fn best_query_aware(summaries: &[ConfigSummary]) -> (&str, f64, f64) {
+    let mut best_name = "<none>";
+    let mut best_recall = f64::NEG_INFINITY;
+    let mut best_p95 = f64::INFINITY;
+
+    for summary in summaries {
+        let recall = summary.dfrr_query_aware.mean_recall;
+        let p95 = summary.dfrr_query_aware.p95_ms;
+        if recall > best_recall || ((recall - best_recall).abs() < 1e-9 && p95 < best_p95) {
+            best_name = summary.config.name;
+            best_recall = recall;
+            best_p95 = p95;
+        }
+    }
+
+    if best_recall.is_finite() {
+        (best_name, best_recall, best_p95)
+    } else {
+        ("<none>", 0.0, 0.0)
+    }
+}
+
+fn lift_range(summaries: &[ConfigSummary]) -> (f64, f64) {
+    let mut min_lift = f64::INFINITY;
+    let mut max_lift = f64::NEG_INFINITY;
+
+    for summary in summaries {
+        let lift = summary.dfrr_query_aware.mean_recall - summary.dfrr_static.mean_recall;
+        if lift < min_lift {
+            min_lift = lift;
+        }
+        if lift > max_lift {
+            max_lift = lift;
+        }
+    }
+
+    if min_lift.is_finite() && max_lift.is_finite() {
+        (min_lift, max_lift)
+    } else {
+        (0.0, 0.0)
+    }
+}

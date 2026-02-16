@@ -276,7 +276,7 @@ impl HnswBuilder {
         index: usize,
         node: NodeId,
         node_levels: &[u8],
-        level_entrypoints: &[Option<NodeId>],
+        _level_entrypoints: &[Option<NodeId>],
         visit_marks: &mut [u32],
         visit_token: u32,
     ) -> Result<(), BuildError> {
@@ -291,20 +291,7 @@ impl HnswBuilder {
         })?;
 
         for level in (0..=max_level).rev() {
-            let level_entrypoint = level_entrypoints
-                .get(usize::from(level))
-                .copied()
-                .flatten()
-                .unwrap_or(entrypoint);
-            entrypoint = greedy_descent(
-                graph,
-                rows,
-                level,
-                level_entrypoint,
-                node,
-                index,
-                node_levels,
-            )?;
+            entrypoint = greedy_descent(graph, rows, level, entrypoint, node, index, node_levels)?;
             if level > node_level {
                 continue;
             }
@@ -319,9 +306,13 @@ impl HnswBuilder {
                 visit_marks,
                 visit_token,
             };
-            let mut candidates = search_level(&mut search_context, node, entrypoint)?;
-            keep_best(&mut candidates, max_neighbors_usize);
-            let selected: Vec<NodeId> = candidates.iter().map(|candidate| candidate.node).collect();
+            let candidates = search_level(&mut search_context, node, entrypoint)?;
+            let selected_candidates =
+                select_neighbors_heuristic(&candidates, rows, max_neighbors_usize)?;
+            let selected: Vec<NodeId> = selected_candidates
+                .iter()
+                .map(|candidate| candidate.node)
+                .collect();
 
             graph.level_mut(level)?.set_neighbors(node, &selected)?;
             for &neighbor in &selected {
@@ -335,7 +326,7 @@ impl HnswBuilder {
                 )?;
             }
             if level > 0
-                && let Some(best) = candidates.first()
+                && let Some(best) = selected_candidates.first().or_else(|| candidates.first())
             {
                 entrypoint = best.node;
             }
@@ -415,9 +406,53 @@ fn max_neighbors_to_usize(max_neighbors: u32) -> Result<usize, BuildError> {
     })
 }
 
-fn keep_best(candidates: &mut Vec<Candidate>, max_neighbors: usize) {
-    candidates.sort_by(|left, right| compare_candidate(*left, *right));
-    candidates.truncate(max_neighbors);
+fn select_neighbors_heuristic(
+    candidates: &[Candidate],
+    rows: &[Vec<f32>],
+    max_neighbors: usize,
+) -> Result<Vec<Candidate>, BuildError> {
+    if max_neighbors == 0 || candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ordered = candidates.to_vec();
+    ordered.sort_by(|left, right| compare_candidate(*left, *right));
+    if ordered.len() <= max_neighbors {
+        return Ok(ordered);
+    }
+
+    let mut selected: Vec<Candidate> = Vec::with_capacity(max_neighbors);
+    let mut rejected: Vec<Candidate> = Vec::with_capacity(ordered.len());
+
+    for candidate in ordered {
+        let mut accept = true;
+        for chosen in &selected {
+            let neighbor_distance = distance(rows, candidate.node, chosen.node)?;
+            if neighbor_distance < candidate.distance {
+                accept = false;
+                break;
+            }
+        }
+
+        if accept {
+            selected.push(candidate);
+            if selected.len() == max_neighbors {
+                return Ok(selected);
+            }
+        } else {
+            rejected.push(candidate);
+        }
+    }
+
+    for candidate in rejected {
+        if selected.len() == max_neighbors {
+            break;
+        }
+        selected.push(candidate);
+    }
+
+    selected.sort_by(|left, right| compare_candidate(*left, *right));
+    Ok(selected)
 }
 
 fn keep_bidirectional_neighbors(
@@ -446,8 +481,19 @@ fn keep_bidirectional_neighbors(
             distance: distance(rows, from, neighbor)?,
         });
     }
-    keep_best(&mut weighted, max_neighbors);
-    let trimmed = weighted
+    let mut selected = select_neighbors_heuristic(&weighted, rows, max_neighbors)?;
+    if !selected.iter().any(|candidate| candidate.node == incoming) {
+        let incoming_candidate = Candidate {
+            node: incoming,
+            distance: distance(rows, from, incoming)?,
+        };
+        if selected.len() >= max_neighbors {
+            let _ = selected.pop();
+        }
+        selected.push(incoming_candidate);
+        selected.sort_by(|left, right| compare_candidate(*left, *right));
+    }
+    let trimmed = selected
         .into_iter()
         .map(|candidate| candidate.node)
         .collect::<Vec<_>>();
@@ -539,14 +585,14 @@ fn search_level(
 
     let mut candidates = std::collections::BinaryHeap::with_capacity(ef + 1);
     let mut to_process = std::collections::BinaryHeap::with_capacity(ef + 1);
-    candidates.push(Reverse(entry_candidate));
+    candidates.push(entry_candidate);
     to_process.push(Reverse(entry_candidate));
 
     while let Some(Reverse(current)) = to_process.pop() {
-        let Some(Reverse(worst)) = candidates.peek() else {
+        let Some(worst) = candidates.peek() else {
             break;
         };
-        if compare_candidate(current, *worst) == Ordering::Greater {
+        if candidates.len() >= ef && compare_candidate(current, *worst) == Ordering::Greater {
             break;
         }
 
@@ -572,22 +618,19 @@ fn search_level(
             };
 
             if candidates.len() < ef {
-                candidates.push(Reverse(candidate));
+                candidates.push(candidate);
                 to_process.push(Reverse(candidate));
-            } else if let Some(Reverse(worst)) = candidates.peek()
+            } else if let Some(worst) = candidates.peek()
                 && compare_candidate(candidate, *worst) == Ordering::Less
             {
                 candidates.pop();
-                candidates.push(Reverse(candidate));
+                candidates.push(candidate);
                 to_process.push(Reverse(candidate));
             }
         }
     }
 
-    let mut ordered = candidates
-        .into_iter()
-        .map(|Reverse(candidate)| candidate)
-        .collect::<Vec<_>>();
+    let mut ordered = candidates.into_iter().collect::<Vec<_>>();
     ordered.sort_unstable_by(|left, right| compare_candidate(*left, *right));
     Ok(ordered)
 }

@@ -13,8 +13,8 @@
 
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::BucketedFrontier;
-use crate::dfrr::rank::{ClusterId, RankIndex};
-use crate::errors::PivotError;
+use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
+use crate::errors::{FrontierError, PivotError};
 use crate::graph::FlatGraph;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
@@ -179,6 +179,22 @@ pub fn seed_frontier(
         frontier.push(pivot, distance, cluster_id, rank_index)?;
     }
     Ok(())
+}
+
+/// Seed a frontier from pivots using query-aware rank strategy.
+pub fn seed_frontier_with_strategy(
+    frontier: &mut BucketedFrontier,
+    pivots: &[NodeId],
+    query: &[f32],
+    vectors: &impl VectorStore,
+    rank_index: &RankIndex,
+    rank_strategy: QueryRankStrategy,
+) -> Result<(), PivotError> {
+    let cluster_id = rank_index
+        .resolve_cluster_for_query(query, rank_strategy)
+        .map_err(|error| PivotError::Frontier(FrontierError::RankIndex(error)))?;
+
+    seed_frontier(frontier, pivots, query, vectors, cluster_id, rank_index)
 }
 
 /// Compute cosine distance between a query vector and a stored node vector.

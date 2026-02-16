@@ -587,6 +587,52 @@ pub enum RankIndexError {
         /// Non-finite input distance.
         distance: f32,
     },
+    /// Query vector dimensionality does not match rank-aware centroid routing.
+    #[error("invalid query dimension for centroid routing: expected {expected}, found {found}")]
+    InvalidQueryDimension {
+        /// Expected query dimension from configured centroids.
+        expected: usize,
+        /// Observed query dimension.
+        found: usize,
+    },
+    /// Query centroid has an unexpected dimensionality.
+    #[error(
+        "invalid centroid dimension for cluster {}: expected {expected}, found {found}",
+        cluster_id.as_u32()
+    )]
+    InvalidCentroidDimension {
+        /// Centroid cluster.
+        cluster_id: crate::dfrr::rank::ClusterId,
+        /// Expected centroid dimension.
+        expected: usize,
+        /// Provided centroid dimension.
+        found: usize,
+    },
+    /// No centroid routing data is configured.
+    #[error("missing centroids for query-aware rank routing")]
+    MissingCentroids,
+    /// Centroid contains a non-finite value.
+    #[error(
+        "invalid centroid value {value} for cluster {}",
+        cluster_id.as_u32()
+    )]
+    InvalidCentroidValue {
+        /// Centroid cluster.
+        cluster_id: crate::dfrr::rank::ClusterId,
+        /// Non-finite value observed.
+        value: f32,
+    },
+    /// Centroid distance could not be computed.
+    #[error(
+        "invalid centroid distance {distance} for cluster {}",
+        cluster_id.as_u32()
+    )]
+    InvalidCentroidDistance {
+        /// Centroid cluster.
+        cluster_id: crate::dfrr::rank::ClusterId,
+        /// Invalid distance estimate.
+        distance: f32,
+    },
 }
 
 /// Errors for the bucketed frontier used by DFRR search.
@@ -948,6 +994,19 @@ impl RankIndexError {
             Self::InvalidQueryDistance { .. } => {
                 ErrorCode::new("dfrr", "rank_index_invalid_query_distance")
             },
+            Self::InvalidQueryDimension { .. } => {
+                ErrorCode::new("dfrr", "rank_index_invalid_query_dimension")
+            },
+            Self::InvalidCentroidDimension { .. } => {
+                ErrorCode::new("dfrr", "rank_index_invalid_centroid_dimension")
+            },
+            Self::MissingCentroids => ErrorCode::new("dfrr", "rank_index_missing_centroids"),
+            Self::InvalidCentroidValue { .. } => {
+                ErrorCode::new("dfrr", "rank_index_invalid_centroid_value")
+            },
+            Self::InvalidCentroidDistance { .. } => {
+                ErrorCode::new("dfrr", "rank_index_invalid_centroid_distance")
+            },
         }
     }
 }
@@ -980,10 +1039,35 @@ impl From<RankIndexError> for ErrorEnvelope {
             RankIndexError::InvalidQueryDistance {
                 cluster_id,
                 distance,
+            }
+            | RankIndexError::InvalidCentroidDistance {
+                cluster_id,
+                distance,
             } => {
                 envelope = envelope
                     .with_metadata("cluster_id", cluster_id.as_u32().to_string())
                     .with_metadata("distance", distance.to_string());
+            },
+            RankIndexError::InvalidQueryDimension { expected, found } => {
+                envelope = envelope
+                    .with_metadata("expected_dimension", expected.to_string())
+                    .with_metadata("found_dimension", found.to_string());
+            },
+            RankIndexError::InvalidCentroidDimension {
+                cluster_id,
+                expected,
+                found,
+            } => {
+                envelope = envelope
+                    .with_metadata("cluster_id", cluster_id.as_u32().to_string())
+                    .with_metadata("expected_dimension", expected.to_string())
+                    .with_metadata("found_dimension", found.to_string());
+            },
+            RankIndexError::MissingCentroids => {},
+            RankIndexError::InvalidCentroidValue { cluster_id, value } => {
+                envelope = envelope
+                    .with_metadata("cluster_id", cluster_id.as_u32().to_string())
+                    .with_metadata("centroid_value", value.to_string());
             },
         }
         envelope
