@@ -945,6 +945,9 @@ impl RankIndexError {
             Self::UnknownCluster { .. } => ErrorCode::new("dfrr", "rank_index_unknown_cluster"),
             Self::EmptyCluster { .. } => ErrorCode::new("dfrr", "rank_index_empty_cluster"),
             Self::InvalidDistance { .. } => ErrorCode::new("dfrr", "rank_index_invalid_distance"),
+            Self::InvalidQueryDistance { .. } => {
+                ErrorCode::new("dfrr", "rank_index_invalid_query_distance")
+            },
         }
     }
 }
@@ -972,6 +975,14 @@ impl From<RankIndexError> for ErrorEnvelope {
                 envelope = envelope
                     .with_metadata("node", node.as_u32().to_string())
                     .with_metadata("cluster_id", cluster.as_u32().to_string())
+                    .with_metadata("distance", distance.to_string());
+            },
+            RankIndexError::InvalidQueryDistance {
+                cluster_id,
+                distance,
+            } => {
+                envelope = envelope
+                    .with_metadata("cluster_id", cluster_id.as_u32().to_string())
                     .with_metadata("distance", distance.to_string());
             },
         }
