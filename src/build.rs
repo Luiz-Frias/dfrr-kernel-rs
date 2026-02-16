@@ -20,7 +20,7 @@ impl BuildResult {
     /// Return level assigned to `node` in a given build pass.
     pub fn node_level(&self, node: NodeId) -> Result<u8, BuildError> {
         let index = node.try_to_usize()?;
-        let max_level = max_level_for(&self.node_levels)?;
+        let max_level = max_level_for(&self.node_levels);
         self.node_levels
             .get(index)
             .copied()
@@ -311,7 +311,7 @@ fn entrypoint_for_level(
     if index == 0 {
         return Ok(None);
     }
-    let max_level = max_level_for(node_levels)?;
+    let max_level = max_level_for(node_levels);
     for raw in (0..index).rev() {
         let node = NodeId::try_from_usize(raw).map_err(BuildError::NodeId)?;
         let node_level = node_levels
@@ -332,7 +332,7 @@ fn entrypoint_for_level(
 
 fn node_level(node: NodeId, node_levels: &[u8]) -> Result<u8, BuildError> {
     let index = node.try_to_usize()?;
-    let max_level = max_level_for(node_levels)?;
+    let max_level = max_level_for(node_levels);
     node_levels
         .get(index)
         .copied()
@@ -356,11 +356,8 @@ fn node_is_active_for_level(
     Ok(node_levels.get(position).copied().unwrap_or_default() >= level)
 }
 
-fn max_level_for(node_levels: &[u8]) -> Result<u8, BuildError> {
-    u8::try_from(node_levels.len().saturating_sub(1)).map_err(|_| BuildError::CapacityOverflow {
-        context: "max level index conversion",
-        value: node_levels.len().saturating_sub(1),
-    })
+fn max_level_for(node_levels: &[u8]) -> u8 {
+    node_levels.iter().copied().max().unwrap_or_default()
 }
 
 fn materialize_vectors(vectors: &impl VectorStore) -> Result<Vec<Vec<f32>>, BuildError> {
