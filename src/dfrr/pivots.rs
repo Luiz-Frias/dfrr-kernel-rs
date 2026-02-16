@@ -20,6 +20,7 @@ use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Configuration for pivot selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +78,7 @@ pub fn choose_pivots(
     let layer = graph.level(level)?;
 
     let mut candidates: Vec<ScoredPivot> = Vec::with_capacity(config.pivot_count * 2);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
 
     // Start with the enterpoint.
     let ep_distance = cosine_distance(query, enterpoint, vectors, query_norm_sq, &mut scratch)?;
@@ -141,11 +142,17 @@ pub fn select_descent_pivots(
             .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
     });
 
-    sorted
-        .iter()
-        .take(config.pivot_count)
-        .map(|e| e.node)
-        .collect()
+    let mut pivots = Vec::with_capacity(config.pivot_count);
+    let mut seen = HashSet::with_capacity(config.pivot_count);
+    for entry in sorted {
+        if seen.insert(entry.node) {
+            pivots.push(entry.node);
+            if pivots.len() == config.pivot_count {
+                break;
+            }
+        }
+    }
+    pivots
 }
 
 /// Seed a frontier from pivots by computing distances and pushing via rank index.
@@ -355,6 +362,33 @@ mod tests {
         // Should be sorted by rank: node 0 (rank 0.1), node 1 (rank 0.2)
         assert_eq!(pivots.first().copied().map(NodeId::as_u32), Some(0));
         assert_eq!(pivots.get(1).copied().map(NodeId::as_u32), Some(1));
+    }
+
+    #[test]
+    fn select_descent_pivots_deduplicates_nodes() {
+        let (graph, _, _) = tiny_fixture();
+        let config = PivotConfig { pivot_count: 2 };
+
+        let entries = vec![
+            crate::dfrr::frontier::FrontierEntry {
+                node: make_node(0),
+                rank: 0.1,
+                raw_distance: 0.05,
+            },
+            crate::dfrr::frontier::FrontierEntry {
+                node: make_node(0),
+                rank: 0.2,
+                raw_distance: 0.06,
+            },
+            crate::dfrr::frontier::FrontierEntry {
+                node: make_node(1),
+                rank: 0.3,
+                raw_distance: 0.2,
+            },
+        ];
+
+        let pivots = select_descent_pivots(&entries, &graph, config);
+        assert_eq!(pivots, vec![make_node(0), make_node(1)]);
     }
 
     // P05.M4.04 — descent pivots fallback to enterpoint on empty
