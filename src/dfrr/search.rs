@@ -121,6 +121,21 @@ pub fn dfrr_search(
         return Err(SearchError::MissingEnterpoint);
     }
 
+    let base = graph.level(0)?;
+    let base_node_count = base.node_count();
+    if base_node_count != vectors.len() {
+        return Err(SearchError::GraphVectorCountMismatch {
+            graph_nodes: base.node_count_u32()?,
+            vector_nodes: vectors
+                .len()
+                .try_into()
+                .map_err(|_| SearchError::CapacityOverflow {
+                    context: "vector count conversion",
+                    value: vectors.len(),
+                })?,
+        });
+    }
+
     let top_level =
         u8::try_from(level_count.saturating_sub(1)).map_err(|_| SearchError::CapacityOverflow {
             context: "level count conversion",
@@ -225,15 +240,6 @@ fn search_level(
             raw_distance: candidate.distance,
         });
     }
-
-    descent_entries.sort_by(|a, b| {
-        OrderedFloat(a.rank)
-            .cmp(&OrderedFloat(b.rank))
-            .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
-    });
-
-    let mut seen_nodes = HashSet::with_capacity(descent_entries.len());
-    descent_entries.retain(|entry| seen_nodes.insert(entry.node));
 
     Ok(select_descent_pivots(
         &descent_entries,
@@ -713,6 +719,29 @@ mod tests {
         assert!(
             result.expansions > 0,
             "should have performed distance evaluations"
+        );
+    }
+
+    #[test]
+    fn graph_vector_count_mismatch_returns_error() {
+        let (graph, _, _, rank_index, c0) = tiny_fixture();
+        let vectors = Float32Vectors::from_f32(&[vec![1.0_f32, 0.0]])
+            .unwrap_or_else(|e| panic!("vectors: {e}"));
+
+        let err = dfrr_search(
+            &graph,
+            &vectors,
+            &[1.0, 0.0],
+            2,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, SearchError::GraphVectorCountMismatch { .. }),
+            "expected graph/vector count mismatch, got {err:?}"
         );
     }
 
