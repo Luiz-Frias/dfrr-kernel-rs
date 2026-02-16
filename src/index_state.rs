@@ -24,7 +24,7 @@
 
 use crate::build::build_graph_with_progress;
 use crate::config::DfrrConfig;
-use crate::errors::IndexStateError;
+use crate::errors::{BuildError, GraphError, IndexStateError, SearchError};
 use crate::graph::FlatGraph;
 use crate::search::{DfrrSearchConfig, SearchResult, search};
 use crate::types::NodeId;
@@ -89,22 +89,23 @@ impl FlatCosineIndex {
     ///
     /// Returns the top-k results ordered by score (descending), with
     /// deterministic tie-breaking by `NodeId`.
-    pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, IndexStateError> {
+    pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, SearchError> {
         if k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
 
         let dim = self.vectors.dimension();
         if q.len() != dim {
-            return Err(IndexStateError::BuildError {
-                reason: format!("query dimension mismatch: expected {dim}, got {}", q.len()),
+            return Err(SearchError::DimensionMismatch {
+                expected: dim,
+                found: q.len(),
             });
         }
 
         let query_norm_sq = dot(q, q);
         if query_norm_sq <= 0.0 || !query_norm_sq.is_finite() {
-            return Err(IndexStateError::BuildError {
-                reason: "query vector has zero or non-finite norm".to_string(),
+            return Err(SearchError::InvalidQueryVector {
+                reason: "query vector has zero or non-finite norm",
             });
         }
 
@@ -112,15 +113,13 @@ impl FlatCosineIndex {
         let mut results = Vec::with_capacity(self.len());
 
         for idx in 0..self.len() {
-            let node = NodeId::try_from_usize(idx).map_err(|e| IndexStateError::BuildError {
-                reason: format!("node id conversion: {e}"),
-            })?;
+            let node = NodeId::try_from_usize(idx)
+                .map_err(GraphError::from)
+                .map_err(SearchError::Graph)?;
 
             self.vectors
                 .dequantize_into(node, &mut scratch)
-                .map_err(|e| IndexStateError::BuildError {
-                    reason: format!("vector read: {e}"),
-                })?;
+                .map_err(SearchError::VectorStore)?;
 
             let vec_norm_sq = dot(&scratch, &scratch);
             if vec_norm_sq <= 0.0 {
@@ -205,7 +204,7 @@ pub enum IndexState {
 /// Progress tracking state for background HNSW construction.
 #[derive(Debug)]
 pub struct BuildTaskState {
-    handle: tokio::task::JoinHandle<Result<FlatGraph, String>>,
+    handle: tokio::task::JoinHandle<Result<FlatGraph, BuildError>>,
     indexed_count: Arc<AtomicUsize>,
     total_count: usize,
 }
@@ -252,7 +251,7 @@ impl IndexState {
     pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, IndexStateError> {
         match self {
             Self::Staging { flat_index, .. } | Self::Building { flat_index, .. } => {
-                flat_index.query(q, k)
+                flat_index.query(q, k).map_err(IndexStateError::Search)
             },
             Self::Ready {
                 graph,
@@ -261,9 +260,7 @@ impl IndexState {
                 ..
             } => {
                 let config = DfrrSearchConfig::from_dfrr_config(*dfrr_config);
-                search(graph, vectors, q, k, config).map_err(|e| IndexStateError::BuildError {
-                    reason: format!("HNSW search error: {e}"),
-                })
+                search(graph, vectors, q, k, config).map_err(IndexStateError::Search)
             },
         }
     }
@@ -309,6 +306,8 @@ impl IndexState {
     /// Returns `IndexStateError::QueryDuringTransition` if a promotion is already
     /// in progress.
     /// Returns `IndexStateError::RecallBelowThreshold` if recall is insufficient.
+    /// Returns `IndexStateError::RecallValidationFailed` if sample recall
+    /// comparisons cannot be computed.
     /// Returns `IndexStateError::BuildError` on HNSW construction failure.
     #[expect(
         clippy::too_many_lines,
@@ -342,22 +341,21 @@ impl IndexState {
                 let indexed_count = Arc::new(AtomicUsize::new(0));
                 let indexed_count_for_task = Arc::clone(&indexed_count);
 
-                let handle = tokio::task::spawn_blocking(move || -> Result<FlatGraph, String> {
-                    let mut graph =
-                        FlatGraph::new(dfrr_config.max_levels, dfrr_config.max_neighbors)
-                            .map_err(|e| format!("graph creation: {e}"))?;
-                    let mut on_progress = move |indexed: usize| {
-                        indexed_count_for_task.store(indexed, AtomicOrdering::Release);
-                    };
-                    build_graph_with_progress(
-                        &mut graph,
-                        &vectors_for_build,
-                        dfrr_config,
-                        &mut on_progress,
-                    )
-                    .map_err(|e| format!("HNSW build: {e}"))?;
-                    Ok(graph)
-                });
+                let handle =
+                    tokio::task::spawn_blocking(move || -> Result<FlatGraph, BuildError> {
+                        let mut graph =
+                            FlatGraph::new(dfrr_config.max_levels, dfrr_config.max_neighbors)?;
+                        let mut on_progress = move |indexed: usize| {
+                            indexed_count_for_task.store(indexed, AtomicOrdering::Release);
+                        };
+                        build_graph_with_progress(
+                            &mut graph,
+                            &vectors_for_build,
+                            dfrr_config,
+                            &mut on_progress,
+                        )?;
+                        Ok(graph)
+                    });
 
                 Ok(Self::Building {
                     flat_index,
@@ -394,36 +392,54 @@ impl IndexState {
                 let task_completeness = build_task.completeness();
                 let graph = match build_task.handle.await {
                     Ok(Ok(graph)) => graph,
-                    Ok(Err(reason)) => {
-                        return Err((
-                            Self::Staging {
-                                flat_index,
-                                completeness: task_completeness,
-                            },
-                            IndexStateError::BuildError { reason },
-                        ));
-                    },
-                    Err(error) => {
+                    Ok(Err(source)) => {
                         return Err((
                             Self::Staging {
                                 flat_index,
                                 completeness: task_completeness,
                             },
                             IndexStateError::BuildError {
-                                reason: format!("spawn_blocking join error: {error}"),
+                                reason: "background HNSW build failed".to_string(),
+                                source: Some(source),
+                            },
+                        ));
+                    },
+                    Err(error) => {
+                        let join_error = BuildError::BuildTaskJoinFailure {
+                            message: error.to_string(),
+                        };
+                        return Err((
+                            Self::Staging {
+                                flat_index,
+                                completeness: task_completeness,
+                            },
+                            IndexStateError::BuildError {
+                                reason: "background HNSW build task failed".to_string(),
+                                source: Some(join_error),
                             },
                         ));
                     },
                 };
 
-                let recall = validate_recall(
+                let recall = match validate_recall(
                     &flat_index,
                     &graph,
                     &vectors,
                     dfrr_config,
                     promote_config.recall_k,
                     promote_config.sample_count,
-                );
+                ) {
+                    Ok(recall) => recall,
+                    Err(error) => {
+                        return Err((
+                            Self::Staging {
+                                flat_index,
+                                completeness: task_completeness,
+                            },
+                            error,
+                        ));
+                    },
+                };
 
                 if recall < promote_config.recall_threshold {
                     return Err((
@@ -462,9 +478,9 @@ fn validate_recall(
     dfrr_config: DfrrConfig,
     k: usize,
     sample_count: usize,
-) -> f32 {
+) -> Result<f32, IndexStateError> {
     if flat_index.is_empty() || k == 0 || sample_count == 0 {
-        return 1.0;
+        return Ok(1.0);
     }
 
     let dim = flat_index.vectors().dimension();
@@ -474,30 +490,49 @@ fn validate_recall(
 
     let mut total_recall = 0.0_f32;
     let mut valid_samples = 0u32;
+    let mut failed_samples = 0u32;
+    let mut failure_reason = String::new();
 
     // Use evenly spaced nodes as sample queries.
     let step = flat_index.len().max(1) / num_samples.max(1);
     for sample_idx in 0..num_samples {
         let node_raw = sample_idx * step;
         let Ok(node) = NodeId::try_from_usize(node_raw) else {
+            failed_samples += 1;
+            if failure_reason.is_empty() {
+                failure_reason = "sample index conversion failed".to_string();
+            }
             continue;
         };
-        if flat_index
-            .vectors()
-            .dequantize_into(node, &mut scratch)
-            .is_err()
-        {
+        if let Err(error) = flat_index.vectors().dequantize_into(node, &mut scratch) {
+            failed_samples += 1;
+            if failure_reason.is_empty() {
+                failure_reason = format!("sample dequantize failed: {error}");
+            }
             continue;
         }
 
         // Get ground truth from flat index.
-        let Ok(flat_results) = flat_index.query(&scratch, k) else {
-            continue;
+        let flat_results = match flat_index.query(&scratch, k) {
+            Ok(flat_results) => flat_results,
+            Err(error) => {
+                failed_samples += 1;
+                if failure_reason.is_empty() {
+                    failure_reason = format!("flat comparison query failed: {error}");
+                }
+                continue;
+            },
         };
 
-        // Get HNSW results.
-        let Ok(hnsw_results) = search(graph, vectors, &scratch, k, search_config) else {
-            continue;
+        let hnsw_results = match search(graph, vectors, &scratch, k, search_config) {
+            Ok(results) => results,
+            Err(error) => {
+                failed_samples += 1;
+                if failure_reason.is_empty() {
+                    failure_reason = format!("HNSW comparison query failed: {error}");
+                }
+                continue;
+            },
         };
 
         // Compute overlap.
@@ -515,10 +550,20 @@ fn validate_recall(
     }
 
     if valid_samples == 0 {
-        return 0.0;
+        let reason = if failure_reason.is_empty() {
+            "no sampled query comparisons completed".to_string()
+        } else {
+            failure_reason
+        };
+        return Err(IndexStateError::RecallValidationFailed {
+            requested_samples: num_samples,
+            valid_samples,
+            failed_samples,
+            reason,
+        });
     }
 
-    total_recall / valid_samples as f32
+    Ok(total_recall / valid_samples as f32)
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +573,9 @@ fn validate_recall(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{Duration, sleep};
+    use std::thread;
+    use std::time::Duration;
+    use tokio::time::sleep;
 
     fn tiny_vectors() -> Float32Vectors {
         Float32Vectors::from_f32(&[
@@ -615,6 +662,39 @@ mod tests {
         let (returned_state, err) = result.unwrap_err();
         assert!(returned_state.is_staging());
         assert!(matches!(err, IndexStateError::PromoteFailed { .. }));
+    }
+
+    #[test]
+    fn p05_m3_15_recall_validation_fails_when_no_samples_are_valid() {
+        let vectors = tiny_vectors();
+        let flat_index = FlatCosineIndex::new(vectors.clone());
+        let config = tiny_dfrr_config();
+
+        // Empty graph keeps recall comparison from returning valid HNSW results.
+        let graph = FlatGraph::new(config.max_levels, config.max_neighbors).unwrap();
+
+        let result = validate_recall(&flat_index, &graph, flat_index.vectors(), config, 2, 4);
+        let Err(error) = result else {
+            panic!("expected recall validation failure when HNSW comparisons never succeed");
+        };
+
+        let IndexStateError::RecallValidationFailed {
+            requested_samples,
+            valid_samples,
+            failed_samples,
+            reason,
+        } = error
+        else {
+            panic!("unexpected recall validation error: {error}");
+        };
+
+        assert_eq!(requested_samples, 4);
+        assert_eq!(valid_samples, 0);
+        assert_eq!(failed_samples, 4);
+        assert!(
+            reason.contains("HNSW comparison query failed"),
+            "reason should include HNSW failure detail: {reason}"
+        );
     }
 
     // P05.M3.12 — promote fails when recall below threshold (contrived)
@@ -799,5 +879,57 @@ mod tests {
         assert!(result.is_err());
         let (_, err) = result.unwrap_err();
         assert!(matches!(err, IndexStateError::QueryDuringTransition));
+    }
+
+    #[test]
+    fn p05_m3_15_query_dimension_mismatch_maps_to_search_error_envelope() {
+        let state = IndexState::staging(tiny_vectors());
+        let err = state.query(&[1.0], 2).unwrap_err();
+        let envelope: semantic_code_shared::ErrorEnvelope = err.into();
+        assert_eq!(
+            envelope.code,
+            semantic_code_shared::ErrorCode::new("dfrr", "search_dimension_mismatch")
+        );
+        assert_eq!(
+            envelope.metadata.get("expected").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            envelope.metadata.get("found").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn p05_m3_16_transition_error_uses_retriable_envelope() {
+        let vectors = tiny_vectors();
+        let flat_index = FlatCosineIndex::new(vectors.clone());
+        let config = tiny_dfrr_config();
+        let state = IndexState::Building {
+            flat_index,
+            build_task: BuildTaskState {
+                handle: tokio::task::spawn_blocking(move || -> Result<FlatGraph, BuildError> {
+                    thread::sleep(Duration::from_millis(100));
+                    Ok(FlatGraph::new(config.max_levels, config.max_neighbors)?)
+                }),
+                indexed_count: Arc::new(AtomicUsize::new(0)),
+                total_count: vectors.len(),
+            },
+            vectors,
+            dfrr_config: config,
+            promote_config: PromoteConfig::default(),
+        };
+
+        let err = match state.try_promote(config, PromoteConfig::default()).await {
+            Err((_, error)) => error,
+            Ok(state) => panic!("expected transition state from in-flight build, got {state:?}"),
+        };
+
+        let envelope: semantic_code_shared::ErrorEnvelope = err.into();
+        assert_eq!(
+            envelope.code,
+            semantic_code_shared::ErrorCode::new("dfrr", "index_state_query_during_transition")
+        );
+        assert_eq!(envelope.class, semantic_code_shared::ErrorClass::Retriable);
     }
 }

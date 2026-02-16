@@ -1,6 +1,7 @@
 //! Typed DFRR errors.
 
 use crate::types::{NodeId, NodeIdError};
+use semantic_code_shared::{ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::quantization::QuantizationError;
 use std::io;
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ pub enum DfrrConfigError {
 }
 
 /// Graph-layer errors for DFRR adjacency and node boundaries.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum GraphError {
     /// Node id conversion or range check failed.
     #[error("invalid node id: {0}")]
@@ -148,7 +149,7 @@ pub enum GraphError {
 }
 
 /// HNSW build-time errors.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error, PartialEq)]
 pub enum BuildError {
     /// Failed to map a node to a configured level.
     #[error(
@@ -187,6 +188,12 @@ pub enum BuildError {
         vector_count: u32,
         /// Current graph node count.
         node_count: u32,
+    },
+    /// Background build task failed during asynchronous execution.
+    #[error("background build task failed: {message}")]
+    BuildTaskJoinFailure {
+        /// Join/task scheduler details for the failed background build.
+        message: String,
     },
     /// Arithmetic overflow while computing builder working memory sizes.
     #[error("capacity overflow while {context} with value {value}")]
@@ -354,7 +361,7 @@ pub enum SnapshotError {
 }
 
 /// Search errors for baseline HNSW query path.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error, PartialEq)]
 pub enum SearchError {
     /// Query vector dimension did not match store dimension.
     #[error("query vector dimension mismatch: expected {expected}, found {found}")]
@@ -375,6 +382,12 @@ pub enum SearchError {
     InvalidEfSearch {
         /// Beam width passed by configuration.
         value: u32,
+    },
+    /// Search pivot count cannot be represented in request configuration.
+    #[error("invalid pivot count: {count}")]
+    InvalidPivotCount {
+        /// Requested pivot count from the query configuration.
+        count: usize,
     },
     /// Search index does not have an enterpoint.
     #[error("search index is missing a graph enterpoint")]
@@ -425,6 +438,104 @@ pub enum SearchError {
     /// Search path failed while touching vector internals.
     #[error("search vector error: {0}")]
     VectorStore(#[from] VectorStoreError),
+    /// Search path failed while converting rank frontiers.
+    #[error("frontier/ rank conversion error: {0}")]
+    Frontier(#[from] FrontierError),
+}
+
+/// Errors for pivot selection and seeding.
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum PivotError {
+    /// Query and stored vectors dimensions differ.
+    #[error("query vector has wrong dimension: expected {expected}, found {found}")]
+    InvalidDimension {
+        /// Expected vector dimension.
+        expected: usize,
+        /// Observed query dimension.
+        found: usize,
+    },
+    /// Requested pivot count is invalid.
+    #[error("pivot count must be positive: {count}")]
+    InvalidPivotCount {
+        /// Requested count.
+        count: usize,
+    },
+    /// Graph has no reachable enterpoint.
+    #[error("no pivots available because graph has no enterpoint")]
+    NoPivotsAvailable,
+    /// Graph-level pivot failure.
+    #[error("pivot graph error: {0}")]
+    Graph(#[from] GraphError),
+    /// Search-level pivot failure.
+    #[error("pivot search error: {0}")]
+    Search(#[from] SearchError),
+    /// Vector-store failure while computing pivot distances.
+    #[error("pivot vector store error: {0}")]
+    VectorStore(#[from] VectorStoreError),
+    /// Frontier/rank-index failure when seeding.
+    #[error("pivot frontier error: {0}")]
+    Frontier(#[from] FrontierError),
+}
+
+/// Errors produced by vector store access and conversion.
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum VectorStoreError {
+    /// Node id conversion or range conversion failed.
+    #[error("invalid node id: {0}")]
+    NodeId(#[from] NodeIdError),
+    /// Node index is outside the vector store range.
+    #[error("invalid node index {node}; vector_count {vector_count}")]
+    InvalidNodeIndex {
+        /// Invalid node.
+        node: u32,
+        /// Available vector count.
+        vector_count: u32,
+    },
+    /// Vector count conversion overflow.
+    #[error("vector count conversion overflow for {value}")]
+    VectorCountConversionOverflow {
+        /// Raw count value.
+        value: usize,
+    },
+    /// Vector dimension conversion overflow.
+    #[error("vector dimension conversion overflow for {value}")]
+    DimensionConversionOverflow {
+        /// Raw dimension value.
+        value: usize,
+    },
+    /// Capacity check overflow for vector allocation.
+    #[error("vector capacity overflow for vectors={vectors}, dimension={dimension}")]
+    CapacityOverflow {
+        /// Number of vectors involved.
+        vectors: usize,
+        /// Vector dimension.
+        dimension: usize,
+    },
+    /// Vector length mismatched expected storage shape.
+    #[error("vector length mismatch: expected {expected}, found {found}")]
+    VectorLengthMismatch {
+        /// Expected length.
+        expected: usize,
+        /// Observed length.
+        found: usize,
+    },
+    /// Offset/index arithmetic overflow while reading/writing vectors.
+    #[error("index arithmetic overflow for node={node}, dimension={dimension}")]
+    IndexArithmeticOverflow {
+        /// Node involved.
+        node: u32,
+        /// Vector dimension involved.
+        dimension: usize,
+    },
+    /// Quantization backend error.
+    #[error("vector quantization failed: {0}")]
+    Quantization(#[from] QuantizationError),
+    /// Backend or operation is not supported.
+    #[error("vector store backend does not support operation: {operation}")]
+    UnsupportedBackend {
+        /// Operation that is not supported.
+        operation: &'static str,
+    },
 }
 
 /// Errors for the per-cluster rank index used by DFRR frontiers.
@@ -525,110 +636,639 @@ pub enum IndexStateError {
         /// Required threshold.
         threshold: f32,
     },
+    /// Promotion recall validation could not be completed for sampled queries.
+    #[error(
+        "promotion recall validation failed: {requested_samples} requested, {valid_samples} valid, {failed_samples} failed: {reason}"
+    )]
+    RecallValidationFailed {
+        /// Number of samples requested.
+        requested_samples: usize,
+        /// Number of successful flat/HNSW comparisons.
+        valid_samples: u32,
+        /// Number of failed sampled comparisons.
+        failed_samples: u32,
+        /// Failure summary for user action.
+        reason: String,
+    },
     /// Background build encountered an error.
     #[error("background HNSW build error: {reason}")]
     BuildError {
         /// Error description.
         reason: String,
+        /// Build-phase root cause, if available.
+        #[source]
+        source: Option<BuildError>,
     },
-    /// Promotion is currently unavailable.
-    /// This variant is returned when `try_promote` is called during an in-flight
-    /// build or after promotion has already completed.
+    /// Search execution failed during staging or transition.
+    #[error("search failed: {0}")]
+    Search(#[from] SearchError),
+    /// Promotion request rejected because a real in-flight transition is active
+    /// or promotion has already completed.
     #[error("index promotion is currently in-flight or already completed")]
     QueryDuringTransition,
 }
 
-/// Errors for pivot selection.
-#[derive(Debug, Error)]
-pub enum PivotError {
-    /// Query vector dimensionality does not match index dimensionality.
-    #[error("query dimension mismatch: expected {expected}, found {found}")]
-    InvalidDimension {
-        /// Expected vector dimension.
-        expected: usize,
-        /// Dimension on input query vector.
-        found: usize,
-    },
-    /// Pivot count must be at least 1.
-    #[error("invalid pivot count: {count}, must be >= 1")]
-    InvalidPivotCount {
-        /// Configured pivot count.
-        count: usize,
-    },
-    /// No pivots could be selected from the graph.
-    #[error("no pivots available: graph has no enterpoint or nodes")]
-    NoPivotsAvailable,
-    /// Graph error during pivot selection.
-    #[error("graph error during pivot selection: {0}")]
-    Graph(#[from] GraphError),
-    /// Search error during pivot distance computation.
-    #[error("search error during pivot selection: {0}")]
-    Search(#[from] SearchError),
-    /// Vector store error during pivot selection.
-    #[error("vector store error during pivot selection: {0}")]
-    VectorStore(#[from] VectorStoreError),
-    /// Frontier push error during pivot seeding.
-    #[error("frontier error during pivot seeding: {0}")]
-    Frontier(#[from] FrontierError),
+impl GraphError {
+    fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::NodeId(_) => ErrorCode::new("dfrr", "graph_node_id_invalid"),
+            Self::NoLevelsConfigured => ErrorCode::new("dfrr", "graph_no_levels_configured"),
+            Self::InvalidLevel { .. } => ErrorCode::new("dfrr", "graph_invalid_level"),
+            Self::InvalidNodeIndex { .. } => ErrorCode::new("dfrr", "graph_invalid_node_index"),
+            Self::NodeCountConversionOverflow { .. } => {
+                ErrorCode::new("dfrr", "graph_node_count_overflow")
+            },
+            Self::U32SlotToUsizeOverflow { .. } => ErrorCode::new("dfrr", "graph_slot_overflow"),
+            Self::InvalidSlotIndex { .. } => ErrorCode::new("dfrr", "graph_invalid_slot_index"),
+            Self::NeighborSetOverflow { .. } => {
+                ErrorCode::new("dfrr", "graph_neighbor_set_overflow")
+            },
+            Self::IndexArithmeticOverflow { .. } => {
+                ErrorCode::new("dfrr", "graph_index_arithmetic_overflow")
+            },
+            Self::LayoutArithmeticOverflow { .. } => {
+                ErrorCode::new("dfrr", "graph_layout_overflow")
+            },
+            Self::GraphOffsetOutOfBounds { .. } => {
+                ErrorCode::new("dfrr", "graph_offset_out_of_bounds")
+            },
+            Self::SlotCountMismatch { .. } => ErrorCode::new("dfrr", "graph_slot_count_mismatch"),
+            Self::MaxNodesExceeded { .. } => ErrorCode::new("dfrr", "graph_max_nodes_exceeded"),
+            Self::U32ToUsizeOverflow { .. } => {
+                ErrorCode::new("dfrr", "graph_u32_to_usize_overflow")
+            },
+            Self::InvalidConfig(_) => ErrorCode::new("dfrr", "graph_config_invalid"),
+        }
+    }
 }
 
-/// Vector storage errors for u8 quantized and f32 vector pathways.
-#[derive(Debug, Error)]
-pub enum VectorStoreError {
-    /// Vector id conversion or bounds check failed.
-    #[error("invalid vector id: {0}")]
-    NodeId(#[from] NodeIdError),
-    /// Requested node index is outside stored vector count.
-    #[error("invalid vector index {node}; vector count is {vector_count}")]
-    InvalidNodeIndex {
-        /// Requested vector.
-        node: u32,
-        /// Total available vectors.
-        vector_count: u32,
-    },
-    /// Vector count does not fit in `u32` metadata encoding.
-    #[error("vector count conversion overflow for {value}")]
-    VectorCountConversionOverflow {
-        /// Value that does not fit in `u32`.
-        value: usize,
-    },
-    /// Dimension value does not fit in metadata or pointer-safe conversions.
-    #[error("dimension conversion overflow for {value}")]
-    DimensionConversionOverflow {
-        /// Dimension value that cannot be represented.
-        value: usize,
-    },
-    /// Capacity arithmetic overflow when computing contiguous storage.
-    #[error("capacity overflow while storing {vectors} vectors of dimension {dimension}")]
-    CapacityOverflow {
-        /// Number of vectors.
-        vectors: usize,
-        /// Vector dimension.
-        dimension: usize,
-    },
-    /// Vector length is incompatible with configured dimension.
-    #[error("vector length mismatch: expected {expected}, found {found}")]
-    VectorLengthMismatch {
-        /// Expected dimension.
-        expected: usize,
-        /// Found vector length.
-        found: usize,
-    },
-    /// Flattened vector slice index arithmetic overflow.
-    #[error("failed to compute vector offset for node {node} and dimension {dimension}")]
-    IndexArithmeticOverflow {
-        /// Node requested.
-        node: u32,
-        /// Vector dimension.
-        dimension: usize,
-    },
-    /// Underlying quantization error from the shared quantization pipeline.
-    #[error("quantization error: {0}")]
-    Quantization(#[from] QuantizationError),
-    /// Optional memory-mapped constructor is not yet implemented.
-    #[error("mmap-backed vector constructor is not yet implemented: {operation}")]
-    UnsupportedBackend {
-        /// Operation name.
-        operation: &'static str,
-    },
+impl From<GraphError> for ErrorEnvelope {
+    fn from(error: GraphError) -> Self {
+        let mut envelope = Self::unexpected(
+            error.error_code(),
+            error.to_string(),
+            ErrorClass::NonRetriable,
+        );
+        match error {
+            GraphError::NodeId(error) => {
+                envelope = envelope.with_metadata("node_id_error", error.to_string());
+            },
+            GraphError::InvalidLevel {
+                level, max_level, ..
+            } => {
+                envelope = envelope
+                    .with_metadata("level", level.to_string())
+                    .with_metadata("max_level", max_level.to_string());
+            },
+            GraphError::NoLevelsConfigured => {},
+            GraphError::InvalidNodeIndex { node, node_count } => {
+                envelope = envelope
+                    .with_metadata("node", node.to_string())
+                    .with_metadata("node_count", node_count.to_string());
+            },
+            GraphError::NodeCountConversionOverflow { value } => {
+                envelope = envelope.with_metadata("value", value.to_string());
+            },
+            GraphError::U32SlotToUsizeOverflow { value } => {
+                envelope = envelope.with_metadata("slot", value.to_string());
+            },
+            GraphError::InvalidSlotIndex {
+                slot,
+                max_neighbors,
+            } => {
+                envelope = envelope
+                    .with_metadata("slot", slot.to_string())
+                    .with_metadata("max_neighbors", max_neighbors.to_string());
+            },
+            GraphError::NeighborSetOverflow {
+                requested,
+                max_neighbors,
+            } => {
+                envelope = envelope
+                    .with_metadata("requested", requested.to_string())
+                    .with_metadata("max_neighbors", max_neighbors.to_string());
+            },
+            GraphError::IndexArithmeticOverflow {
+                node,
+                slot,
+                max_neighbors,
+            } => {
+                envelope = envelope
+                    .with_metadata("node", node.to_string())
+                    .with_metadata("slot", slot.to_string())
+                    .with_metadata("max_neighbors", max_neighbors.to_string());
+            },
+            GraphError::LayoutArithmeticOverflow {
+                context,
+                node_count,
+                level_count,
+                max_neighbors,
+            } => {
+                envelope = envelope
+                    .with_metadata("context", context.to_string())
+                    .with_metadata("node_count", node_count.to_string())
+                    .with_metadata("level_count", level_count.to_string())
+                    .with_metadata("max_neighbors", max_neighbors.to_string());
+            },
+            GraphError::GraphOffsetOutOfBounds {
+                offset,
+                requested,
+                total,
+            } => {
+                envelope = envelope
+                    .with_metadata("offset", offset.to_string())
+                    .with_metadata("requested", requested.to_string())
+                    .with_metadata("total", total.to_string());
+            },
+            GraphError::SlotCountMismatch {
+                expected_slots,
+                found_slots,
+            } => {
+                envelope = envelope
+                    .with_metadata("expected_slots", expected_slots.to_string())
+                    .with_metadata("found_slots", found_slots.to_string());
+            },
+            GraphError::MaxNodesExceeded {
+                node_count,
+                max_nodes,
+            } => {
+                envelope = envelope
+                    .with_metadata("node_count", node_count.to_string())
+                    .with_metadata("max_nodes", max_nodes.to_string());
+            },
+            GraphError::U32ToUsizeOverflow { value } => {
+                envelope = envelope.with_metadata("value", value.to_string());
+            },
+            GraphError::InvalidConfig(inner) => {
+                envelope = envelope.with_metadata("dfrr_config_error", inner.to_string());
+            },
+        }
+        envelope
+    }
+}
+
+impl BuildError {
+    fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::NodeLevelOutOfBounds { .. } => {
+                ErrorCode::new("dfrr", "build_node_level_out_of_bounds")
+            },
+            Self::LevelCountMismatch { .. } => ErrorCode::new("dfrr", "build_level_count_mismatch"),
+            Self::GraphLayoutMismatch { .. } => {
+                ErrorCode::new("dfrr", "build_graph_layout_mismatch")
+            },
+            Self::VectorGraphCountMismatch { .. } => {
+                ErrorCode::new("dfrr", "build_vector_graph_count_mismatch")
+            },
+            Self::BuildTaskJoinFailure { .. } => ErrorCode::new("dfrr", "build_task_join_failure"),
+            Self::CapacityOverflow { .. } => ErrorCode::new("dfrr", "build_capacity_overflow"),
+            Self::InvalidConfig(_) => ErrorCode::new("dfrr", "build_config_invalid"),
+            Self::NodeId(_) => ErrorCode::new("dfrr", "build_node_id_invalid"),
+            Self::Graph(_) => ErrorCode::new("dfrr", "build_graph_error"),
+            Self::VectorStore(_) => ErrorCode::new("dfrr", "build_vector_store_error"),
+        }
+    }
+}
+
+impl From<BuildError> for ErrorEnvelope {
+    fn from(error: BuildError) -> Self {
+        let mut envelope = Self::unexpected(
+            error.error_code(),
+            error.to_string(),
+            ErrorClass::NonRetriable,
+        );
+        match error {
+            BuildError::NodeLevelOutOfBounds {
+                node,
+                level,
+                max_level,
+            } => {
+                envelope = envelope
+                    .with_metadata("node", node.to_string())
+                    .with_metadata("level", level.to_string())
+                    .with_metadata("max_level", max_level.to_string());
+            },
+            BuildError::LevelCountMismatch { expected, found } => {
+                envelope = envelope
+                    .with_metadata("expected", expected.to_string())
+                    .with_metadata("found", found.to_string());
+            },
+            BuildError::GraphLayoutMismatch {
+                context,
+                found,
+                expected,
+            } => {
+                envelope = envelope
+                    .with_metadata("context", context.to_string())
+                    .with_metadata("found", found.to_string())
+                    .with_metadata("expected", expected.to_string());
+            },
+            BuildError::VectorGraphCountMismatch {
+                vector_count,
+                node_count,
+            } => {
+                envelope = envelope
+                    .with_metadata("vector_count", vector_count.to_string())
+                    .with_metadata("node_count", node_count.to_string());
+            },
+            BuildError::BuildTaskJoinFailure { message } => {
+                envelope = envelope.with_metadata("message", message);
+            },
+            BuildError::CapacityOverflow { context, value } => {
+                envelope = envelope
+                    .with_metadata("context", context.to_string())
+                    .with_metadata("value", value.to_string());
+            },
+            BuildError::InvalidConfig(inner) => {
+                envelope = envelope.with_metadata("dfrr_config_error", inner.to_string());
+            },
+            BuildError::NodeId(inner) => {
+                envelope = envelope.with_metadata("node_id_error", inner.to_string());
+            },
+            BuildError::Graph(inner) => {
+                envelope = Self::from(inner);
+            },
+            BuildError::VectorStore(inner) => {
+                envelope = Self::from(inner);
+            },
+        }
+        envelope
+    }
+}
+
+impl FrontierError {
+    fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidBucketCount { .. } => {
+                ErrorCode::new("dfrr", "frontier_invalid_bucket_count")
+            },
+            Self::InvalidPullSize { .. } => ErrorCode::new("dfrr", "frontier_invalid_pull_size"),
+            Self::InvalidSplitThreshold { .. } => {
+                ErrorCode::new("dfrr", "frontier_invalid_split_threshold")
+            },
+            Self::RankIndex(_) => ErrorCode::new("dfrr", "frontier_rank_index_error"),
+        }
+    }
+}
+
+impl From<FrontierError> for ErrorEnvelope {
+    fn from(error: FrontierError) -> Self {
+        let mut envelope = Self::unexpected(
+            error.error_code(),
+            error.to_string(),
+            ErrorClass::NonRetriable,
+        );
+        match error {
+            FrontierError::InvalidBucketCount { count } => {
+                envelope = envelope.with_metadata("bucket_count", count.to_string());
+            },
+            FrontierError::InvalidPullSize { size } => {
+                envelope = envelope.with_metadata("pull_size", size.to_string());
+            },
+            FrontierError::InvalidSplitThreshold { threshold } => {
+                envelope = envelope.with_metadata("split_threshold", threshold.to_string());
+            },
+            FrontierError::RankIndex(inner) => {
+                envelope = Self::from(inner);
+            },
+        }
+        envelope
+    }
+}
+
+impl RankIndexError {
+    fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidClusterId { .. } => {
+                ErrorCode::new("dfrr", "rank_index_invalid_cluster_id")
+            },
+            Self::UnknownCluster { .. } => ErrorCode::new("dfrr", "rank_index_unknown_cluster"),
+            Self::EmptyCluster { .. } => ErrorCode::new("dfrr", "rank_index_empty_cluster"),
+            Self::InvalidDistance { .. } => ErrorCode::new("dfrr", "rank_index_invalid_distance"),
+        }
+    }
+}
+
+impl From<RankIndexError> for ErrorEnvelope {
+    fn from(error: RankIndexError) -> Self {
+        let mut envelope = Self::unexpected(
+            error.error_code(),
+            error.to_string(),
+            ErrorClass::NonRetriable,
+        );
+        match error {
+            RankIndexError::InvalidClusterId { raw } => {
+                envelope = envelope.with_metadata("cluster_id", raw.to_string());
+            },
+            RankIndexError::UnknownCluster { cluster_id }
+            | RankIndexError::EmptyCluster { cluster_id } => {
+                envelope = envelope.with_metadata("cluster_id", cluster_id.as_u32().to_string());
+            },
+            RankIndexError::InvalidDistance {
+                node,
+                cluster,
+                distance,
+            } => {
+                envelope = envelope
+                    .with_metadata("node", node.as_u32().to_string())
+                    .with_metadata("cluster_id", cluster.as_u32().to_string())
+                    .with_metadata("distance", distance.to_string());
+            },
+        }
+        envelope
+    }
+}
+
+impl SearchError {}
+
+impl From<SearchError> for ErrorEnvelope {
+    fn from(error: SearchError) -> Self {
+        match error {
+            SearchError::DimensionMismatch { expected, found } => Self::expected(
+                ErrorCode::new("dfrr", "search_dimension_mismatch"),
+                error.to_string(),
+            )
+            .with_metadata("expected", expected.to_string())
+            .with_metadata("found", found.to_string()),
+            SearchError::InvalidEfSearch { value } => Self::expected(
+                ErrorCode::new("dfrr", "search_invalid_ef_search"),
+                error.to_string(),
+            )
+            .with_metadata("value", value.to_string()),
+            SearchError::InvalidPivotCount { count } => Self::expected(
+                ErrorCode::new("dfrr", "search_invalid_pivot_count"),
+                error.to_string(),
+            )
+            .with_metadata("count", count.to_string()),
+            SearchError::InvalidQueryVector { reason } => Self::expected(
+                ErrorCode::new("dfrr", "search_invalid_query_vector"),
+                reason.to_string(),
+            ),
+            SearchError::InvalidDeletedBitmapLength { expected, found } => Self::expected(
+                ErrorCode::new("dfrr", "search_invalid_deleted_bitmap"),
+                error.to_string(),
+            )
+            .with_metadata("expected", expected.to_string())
+            .with_metadata("found", found.to_string()),
+            SearchError::MissingEnterpoint => Self::expected(
+                ErrorCode::new("dfrr", "search_missing_enterpoint"),
+                error.to_string(),
+            ),
+            SearchError::InvalidSearchAttempts { value } => Self::expected(
+                ErrorCode::new("dfrr", "search_invalid_attempts"),
+                error.to_string(),
+            )
+            .with_metadata("attempts", value.to_string()),
+            SearchError::InconsistentGraphLevels {
+                level,
+                expected,
+                found,
+            } => Self::expected(
+                ErrorCode::new("dfrr", "search_inconsistent_graph_levels"),
+                error.to_string(),
+            )
+            .with_metadata("level", level.to_string())
+            .with_metadata("expected", expected.to_string())
+            .with_metadata("found", found.to_string()),
+            SearchError::GraphVectorCountMismatch {
+                graph_nodes,
+                vector_nodes,
+            } => Self::expected(
+                ErrorCode::new("dfrr", "search_graph_vector_count_mismatch"),
+                error.to_string(),
+            )
+            .with_metadata("graph_nodes", graph_nodes.to_string())
+            .with_metadata("vector_nodes", vector_nodes.to_string()),
+            SearchError::CapacityOverflow { context, value } => Self::unexpected(
+                ErrorCode::new("dfrr", "search_capacity_overflow"),
+                error.to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("context", context.to_string())
+            .with_metadata("value", value.to_string()),
+            SearchError::Graph(inner) => Self::from(inner),
+            SearchError::VectorStore(inner) => Self::from(inner),
+            SearchError::Frontier(inner) => Self::from(inner),
+        }
+    }
+}
+
+impl PivotError {}
+
+impl From<PivotError> for ErrorEnvelope {
+    fn from(error: PivotError) -> Self {
+        match error {
+            PivotError::InvalidDimension { expected, found } => Self::expected(
+                ErrorCode::new("dfrr", "pivot_invalid_dimension"),
+                "pivot validation failed",
+            )
+            .with_metadata("expected", expected.to_string())
+            .with_metadata("found", found.to_string()),
+            PivotError::InvalidPivotCount { count } => Self::expected(
+                ErrorCode::new("dfrr", "pivot_invalid_count"),
+                "pivot validation failed",
+            )
+            .with_metadata("count", count.to_string()),
+            PivotError::NoPivotsAvailable => Self::expected(
+                ErrorCode::new("dfrr", "pivot_no_pivots"),
+                "pivot validation failed",
+            ),
+            PivotError::Graph(inner) => Self::from(inner).with_metadata("stage", "pivot"),
+            PivotError::Search(inner) => Self::from(inner).with_metadata("stage", "pivot"),
+            PivotError::VectorStore(inner) => Self::from(inner).with_metadata("stage", "pivot"),
+            PivotError::Frontier(inner) => Self::from(inner).with_metadata("stage", "pivot"),
+        }
+    }
+}
+
+impl VectorStoreError {}
+
+impl From<VectorStoreError> for ErrorEnvelope {
+    fn from(error: VectorStoreError) -> Self {
+        let mut envelope = match &error {
+            VectorStoreError::UnsupportedBackend { operation } => {
+                let mut envelope = Self::expected(
+                    ErrorCode::new("dfrr", "vector_store_unsupported_backend"),
+                    error.to_string(),
+                );
+                envelope = envelope.with_metadata("operation", (*operation).to_string());
+                envelope
+            },
+            VectorStoreError::Quantization(_) => Self::unexpected(
+                ErrorCode::new("dfrr", "vector_store_quantization"),
+                error.to_string(),
+                ErrorClass::NonRetriable,
+            ),
+            _ => Self::expected(
+                ErrorCode::new("dfrr", "vector_store_error"),
+                error.to_string(),
+            ),
+        };
+        match error {
+            VectorStoreError::NodeId(inner) => {
+                envelope = envelope.with_metadata("node_id_error", inner.to_string());
+            },
+            VectorStoreError::InvalidNodeIndex { node, vector_count } => {
+                envelope = envelope
+                    .with_metadata("node", node.to_string())
+                    .with_metadata("vector_count", vector_count.to_string());
+            },
+            VectorStoreError::VectorCountConversionOverflow { value }
+            | VectorStoreError::DimensionConversionOverflow { value } => {
+                envelope = envelope.with_metadata("value", value.to_string());
+            },
+            VectorStoreError::CapacityOverflow { vectors, dimension } => {
+                envelope = envelope
+                    .with_metadata("vectors", vectors.to_string())
+                    .with_metadata("dimension", dimension.to_string());
+            },
+            VectorStoreError::VectorLengthMismatch { expected, found } => {
+                envelope = envelope
+                    .with_metadata("expected", expected.to_string())
+                    .with_metadata("found", found.to_string());
+            },
+            VectorStoreError::IndexArithmeticOverflow { node, dimension } => {
+                envelope = envelope
+                    .with_metadata("node", node.to_string())
+                    .with_metadata("dimension", dimension.to_string());
+            },
+            VectorStoreError::Quantization(inner) => {
+                envelope = envelope.with_metadata("quantization_error", inner.to_string());
+            },
+            VectorStoreError::UnsupportedBackend { operation, .. } => {
+                envelope = envelope.with_metadata("operation", operation.to_string());
+            },
+        }
+        envelope
+    }
+}
+
+impl IndexStateError {}
+
+impl From<IndexStateError> for ErrorEnvelope {
+    fn from(error: IndexStateError) -> Self {
+        match error {
+            IndexStateError::PromoteFailed {
+                completeness,
+                threshold,
+            } => Self::expected(
+                ErrorCode::new("dfrr", "index_state_promote_failed"),
+                "cannot promote index: completeness threshold not met",
+            )
+            .with_metadata("completeness", completeness.to_string())
+            .with_metadata("threshold", threshold.to_string()),
+            IndexStateError::RecallBelowThreshold {
+                k,
+                recall,
+                threshold,
+            } => Self::expected(
+                ErrorCode::new("dfrr", "index_state_recall_below_threshold"),
+                "cannot promote index: recall check failed",
+            )
+            .with_metadata("k", k.to_string())
+            .with_metadata("recall", recall.to_string())
+            .with_metadata("threshold", threshold.to_string()),
+            IndexStateError::RecallValidationFailed {
+                requested_samples,
+                valid_samples,
+                failed_samples,
+                reason,
+            } => Self::expected(
+                ErrorCode::new("dfrr", "index_state_recall_validation_failed"),
+                "cannot promote index: recall validation could not be completed",
+            )
+            .with_metadata("requested_samples", requested_samples.to_string())
+            .with_metadata("valid_samples", valid_samples.to_string())
+            .with_metadata("failed_samples", failed_samples.to_string())
+            .with_metadata("reason", reason),
+            IndexStateError::BuildError { reason, source } => match source {
+                Some(source) => Self::from(source)
+                    .with_metadata("stage", "index_state_build")
+                    .with_metadata("reason", reason),
+                None => Self::unexpected(
+                    ErrorCode::new("dfrr", "index_state_build_error"),
+                    reason,
+                    ErrorClass::NonRetriable,
+                ),
+            },
+            IndexStateError::Search(inner) => {
+                Self::from(inner).with_metadata("stage", "index_state_search")
+            },
+            IndexStateError::QueryDuringTransition => Self::expected_with_class(
+                ErrorCode::new("dfrr", "index_state_query_during_transition"),
+                "index promotion is currently in progress",
+                ErrorClass::Retriable,
+            )
+            .with_metadata("action", "retry_after_transition_completes"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semantic_code_shared::{ErrorClass, ErrorCode, ErrorEnvelope, ErrorKind};
+
+    #[test]
+    fn search_dimension_mismatch_error_envelope_contains_code_and_metadata() {
+        let envelope: ErrorEnvelope = SearchError::DimensionMismatch {
+            expected: 3,
+            found: 2,
+        }
+        .into();
+
+        assert_eq!(
+            envelope.code,
+            ErrorCode::new("dfrr", "search_dimension_mismatch")
+        );
+        assert_eq!(envelope.kind, ErrorKind::Expected);
+        assert_eq!(envelope.class, ErrorClass::NonRetriable);
+        assert_eq!(
+            envelope.metadata.get("expected").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            envelope.metadata.get("found").map(String::as_str),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn index_state_query_during_transition_error_envelope_is_retriable() {
+        let envelope: ErrorEnvelope = IndexStateError::QueryDuringTransition.into();
+
+        assert_eq!(
+            envelope.code,
+            ErrorCode::new("dfrr", "index_state_query_during_transition")
+        );
+        assert_eq!(envelope.class, ErrorClass::Retriable);
+        assert_eq!(
+            envelope.metadata.get("action").map(String::as_str),
+            Some("retry_after_transition_completes")
+        );
+    }
+
+    #[test]
+    fn build_error_join_failure_bubbles_with_stage_metadata() {
+        let envelope: ErrorEnvelope = IndexStateError::BuildError {
+            reason: "build task failed".to_string(),
+            source: Some(BuildError::BuildTaskJoinFailure {
+                message: "panic in build thread".to_string(),
+            }),
+        }
+        .into();
+
+        assert_eq!(
+            envelope.code,
+            ErrorCode::new("dfrr", "build_task_join_failure")
+        );
+        assert_eq!(
+            envelope.metadata.get("stage").map(String::as_str),
+            Some("index_state_build")
+        );
+        assert_eq!(
+            envelope.metadata.get("reason").map(String::as_str),
+            Some("build task failed")
+        );
+    }
 }

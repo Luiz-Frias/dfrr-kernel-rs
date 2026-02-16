@@ -20,15 +20,14 @@ impl BuildResult {
     /// Return level assigned to `node` in a given build pass.
     pub fn node_level(&self, node: NodeId) -> Result<u8, BuildError> {
         let index = node.try_to_usize()?;
+        let max_level = max_level_for(&self.node_levels)?;
         self.node_levels
             .get(index)
             .copied()
             .ok_or_else(|| BuildError::NodeLevelOutOfBounds {
                 node: node.as_u32(),
                 level: u8::MAX,
-                max_level: u8::try_from(self.node_levels.len().saturating_sub(1))
-                    .ok()
-                    .unwrap_or(u8::MAX),
+                max_level,
             })
     }
 
@@ -229,8 +228,8 @@ impl HnswBuilder {
         })?;
 
         for level in (0..=max_level).rev() {
-            let level_entrypoint =
-                entrypoint_for_level(node_levels, index, level).unwrap_or(entrypoint);
+            let level_entrypoint = entrypoint_for_level(node_levels, index, level)?
+                .map_or(entrypoint, |level_entrypoint| level_entrypoint);
             entrypoint = greedy_descent(
                 graph,
                 rows,
@@ -304,27 +303,43 @@ const fn splitmix64(mut state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn entrypoint_for_level(node_levels: &[u8], index: usize, level: u8) -> Option<NodeId> {
+fn entrypoint_for_level(
+    node_levels: &[u8],
+    index: usize,
+    level: u8,
+) -> Result<Option<NodeId>, BuildError> {
     if index == 0 {
-        return None;
+        return Ok(None);
     }
+    let max_level = max_level_for(node_levels)?;
     for raw in (0..index).rev() {
-        if node_levels.get(raw).copied().unwrap_or_default() >= level {
-            return NodeId::try_from_usize(raw).ok();
+        let node = NodeId::try_from_usize(raw).map_err(BuildError::NodeId)?;
+        let node_level = node_levels
+            .get(raw)
+            .copied()
+            .ok_or(BuildError::NodeLevelOutOfBounds {
+                node: node.as_u32(),
+                level,
+                max_level,
+            })?;
+
+        if node_level >= level {
+            return Ok(Some(node));
         }
     }
-    None
+    Ok(None)
 }
 
 fn node_level(node: NodeId, node_levels: &[u8]) -> Result<u8, BuildError> {
     let index = node.try_to_usize()?;
+    let max_level = max_level_for(node_levels)?;
     node_levels
         .get(index)
         .copied()
-        .ok_or_else(|| BuildError::NodeLevelOutOfBounds {
+        .ok_or(BuildError::NodeLevelOutOfBounds {
             node: node.as_u32(),
             level: u8::MAX,
-            max_level: max_level_for(node_levels),
+            max_level,
         })
 }
 
@@ -341,10 +356,11 @@ fn node_is_active_for_level(
     Ok(node_levels.get(position).copied().unwrap_or_default() >= level)
 }
 
-fn max_level_for(node_levels: &[u8]) -> u8 {
-    u8::try_from(node_levels.len().saturating_sub(1))
-        .ok()
-        .unwrap_or(u8::MAX)
+fn max_level_for(node_levels: &[u8]) -> Result<u8, BuildError> {
+    u8::try_from(node_levels.len().saturating_sub(1)).map_err(|_| BuildError::CapacityOverflow {
+        context: "max level index conversion",
+        value: node_levels.len().saturating_sub(1),
+    })
 }
 
 fn materialize_vectors(vectors: &impl VectorStore) -> Result<Vec<Vec<f32>>, BuildError> {

@@ -25,7 +25,7 @@ use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{ClusterId, RankIndex};
-use crate::errors::{GraphError, PivotError, SearchError};
+use crate::errors::{FrontierError, GraphError, PivotError, SearchError};
 use crate::graph::FlatGraph;
 use crate::search::SearchResult;
 use crate::types::NodeId;
@@ -236,7 +236,7 @@ fn search_level(
     for candidate in &state.best_results {
         descent_entries.push(FrontierEntry {
             node: candidate.node,
-            rank: rank_to_percentile(candidate.distance, rank_index, default_cluster),
+            rank: rank_to_percentile(candidate.distance, rank_index, default_cluster)?,
             raw_distance: candidate.distance,
         });
     }
@@ -271,7 +271,7 @@ fn seed_from_pivots(
             &mut state.scratch,
         )?;
         state.total_expansions += 1;
-        let rank = rank_to_percentile(distance, rank_index, default_cluster);
+        let rank = rank_to_percentile(distance, rank_index, default_cluster)?;
         frontier.push_with_rank(pivot, distance, rank);
 
         let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(false);
@@ -333,7 +333,7 @@ fn expand_level(
                 )?;
                 state.total_expansions += 1;
 
-                let rank = rank_to_percentile(distance, rank_index, default_cluster);
+                let rank = rank_to_percentile(distance, rank_index, default_cluster)?;
                 frontier.push_with_rank(neighbor, distance, rank);
                 insert_candidate(
                     &mut state.best_results,
@@ -349,7 +349,7 @@ fn expand_level(
         }
 
         if let Some(best) = state.best_results.first() {
-            let best_rank = rank_to_percentile(best.distance, rank_index, default_cluster);
+            let best_rank = rank_to_percentile(best.distance, rank_index, default_cluster)?;
             frontier.prune_complete(best_rank);
         }
     }
@@ -432,11 +432,15 @@ fn insert_candidate(
     }
 }
 
-/// Convert a raw distance to a percentile rank, falling back to normalized distance.
-fn rank_to_percentile(distance: f32, rank_index: &RankIndex, cluster: ClusterId) -> f32 {
+/// Convert a raw distance to a percentile rank.
+fn rank_to_percentile(
+    distance: f32,
+    rank_index: &RankIndex,
+    cluster: ClusterId,
+) -> Result<f32, SearchError> {
     rank_index
         .percentile_rank(cluster, distance)
-        .unwrap_or_else(|_| distance.clamp(0.0, 1.0))
+        .map_err(|error| SearchError::Frontier(FrontierError::RankIndex(error)))
 }
 
 /// Validate query vector: non-empty, finite values, non-zero norm.
@@ -488,22 +492,19 @@ const fn distance_eval_to_search_error(error: DistanceEvalError) -> SearchError 
 }
 
 /// Convert a `PivotError` to a `SearchError` for the search API boundary.
-fn pivot_to_search_error(e: PivotError) -> SearchError {
+const fn pivot_to_search_error(e: PivotError) -> SearchError {
     match e {
         PivotError::NoPivotsAvailable => SearchError::MissingEnterpoint,
-        PivotError::InvalidPivotCount { count } => SearchError::InvalidEfSearch {
-            value: u32::try_from(count).unwrap_or(u32::MAX),
-        },
+        PivotError::InvalidPivotCount { count } => SearchError::InvalidPivotCount { count },
+        // Keep the same user-facing behavior for oversized pivot configuration values.
+        // Use dedicated errors for other pipeline failures.
         PivotError::InvalidDimension { expected, found } => {
             SearchError::DimensionMismatch { expected, found }
         },
         PivotError::Graph(g) => SearchError::Graph(g),
         PivotError::Search(s) => s,
         PivotError::VectorStore(v) => SearchError::VectorStore(v),
-        PivotError::Frontier(_) => SearchError::CapacityOverflow {
-            context: "frontier push during pivot seeding",
-            value: 0,
-        },
+        PivotError::Frontier(inner) => SearchError::Frontier(inner),
     }
 }
 
@@ -662,6 +663,15 @@ mod tests {
         assert_eq!(config.pivots.pivot_count, 4);
         assert_eq!(config.max_iterations, 256);
         assert_eq!(config.ef_search, 50);
+    }
+
+    #[test]
+    fn p05_m5_17_invalid_pivot_count_maps_to_search_error() {
+        let error = pivot_to_search_error(PivotError::InvalidPivotCount { count: usize::MAX });
+        assert!(matches!(
+            error,
+            SearchError::InvalidPivotCount { count } if count == usize::MAX
+        ));
     }
 
     #[test]

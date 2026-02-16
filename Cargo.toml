@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+semantic-code-shared.workspace = true
 semantic-code-vector.workspace = true
 memmap2.workspace = true
 ordered-float.workspace = true
