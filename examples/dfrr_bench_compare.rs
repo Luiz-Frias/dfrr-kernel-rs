@@ -20,7 +20,8 @@ use semantic_code_adapters::embedding::onnx::{OnnxEmbedding, OnnxEmbeddingConfig
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
     Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
-    RankIndex, SearchResult, build_graph, dfrr_search_with_strategy, search_with_stats,
+    RankIndex, SearchResult, StoredVectorSlice, VectorStore, build_graph,
+    dfrr_search_with_strategy, search_with_stats,
 };
 use semantic_code_ports::embedding::{EmbedBatchRequest, EmbeddingPort};
 use semantic_code_shared::RequestContext;
@@ -45,6 +46,40 @@ const DEFAULT_SEED: u64 = 0xD5A9_24F1_72B3_6C8D;
 const DEFAULT_REPO_PATH: &str = "tmp/dspy/dspy";
 const DEFAULT_ONNX_MODEL_DIR: &str = ".context/models/onnx/Xenova-all-MiniLM-L6-v2";
 const DEFAULT_EMBED_BATCH_SIZE: usize = 64;
+const DEFAULT_GOLDEN_QUERIES_PATH: &str = "benchmarks/golden_queries.json";
+
+/// A source chunk with provenance for golden-query evaluation.
+#[derive(Debug, Clone)]
+struct Chunk {
+    text: String,
+    /// Relative file path within the repo, e.g. "predict/predict.py".
+    file_path: String,
+}
+
+/// A golden query loaded from `benchmarks/golden_queries.json`.
+#[derive(Debug, Clone)]
+struct GoldenQuery {
+    query: String,
+    expected_file: String,
+    #[expect(dead_code, reason = "used in diagnostic eprintln during load")]
+    repo: String,
+}
+
+/// Per-algo golden query evaluation results.
+#[derive(Debug, Clone, Serialize)]
+struct GoldenResults {
+    /// Number of golden queries evaluated.
+    total: usize,
+    /// Fraction of golden queries where any chunk from expected_file is in top-K.
+    golden_hit_at_1: f64,
+    golden_hit_at_3: f64,
+    golden_hit_at_5: f64,
+    golden_hit_at_10: f64,
+    /// Mean reciprocal rank of first chunk from expected_file in results.
+    golden_mrr: f64,
+    /// recall@K vs brute-force ground-truth for golden queries (algo fidelity).
+    recall_at_k: f64,
+}
 
 /// Additional K values for multi-K recall tracking (recall@1, @3, @5).
 /// These are computed alongside the primary `top_k` recall, capped at `top_k`.
@@ -75,6 +110,7 @@ struct BenchArgs {
     onnx_model_dir: Option<PathBuf>,
     embed_mode: EmbedMode,
     embed_batch_size: usize,
+    golden_queries_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +203,9 @@ struct AlgoAccumulator {
     recall_at_1_sum: f64,
     recall_at_3_sum: f64,
     recall_at_5_sum: f64,
+    /// Per-query reciprocal rank: 1/position of first relevant result.
+    rr_samples: Vec<f64>,
+    rr_sum: f64,
 }
 
 impl AlgoAccumulator {
@@ -186,6 +225,11 @@ impl AlgoAccumulator {
         self.recall_at_1_sum += recall_at_1;
         self.recall_at_3_sum += recall_at_3;
         self.recall_at_5_sum += recall_at_5;
+    }
+
+    fn push_rr(&mut self, rr: f64) {
+        self.rr_samples.push(rr);
+        self.rr_sum += rr;
     }
 
     fn summarize(&self) -> AlgoSummary {
@@ -210,11 +254,13 @@ impl AlgoAccumulator {
             mean_recall_at_1: self.recall_at_1_sum / sample_count_f,
             mean_recall_at_3: self.recall_at_3_sum / sample_count_f,
             mean_recall_at_5: self.recall_at_5_sum / sample_count_f,
+            mrr: self.rr_sum / sample_count_f,
             mean_expansions: usize_to_f64(self.expansion_sum) / sample_count_f,
             recall_samples: self.recall_samples.clone(),
             recall_at_1_samples: self.recall_at_1_samples.clone(),
             recall_at_3_samples: self.recall_at_3_samples.clone(),
             recall_at_5_samples: self.recall_at_5_samples.clone(),
+            rr_samples: self.rr_samples.clone(),
             expansion_samples: self.expansion_samples.clone(),
             latency_samples_ms: self.latency_ms.clone(),
         }
@@ -230,11 +276,15 @@ struct AlgoSummary {
     mean_recall_at_1: f64,
     mean_recall_at_3: f64,
     mean_recall_at_5: f64,
+    /// Mean Reciprocal Rank: 1/position of first brute-force top-K result in
+    /// the algo's ranked output.  MRR=1.0 means rank-1 is always correct.
+    mrr: f64,
     mean_expansions: f64,
     recall_samples: Vec<f64>,
     recall_at_1_samples: Vec<f64>,
     recall_at_3_samples: Vec<f64>,
     recall_at_5_samples: Vec<f64>,
+    rr_samples: Vec<f64>,
     expansion_samples: Vec<usize>,
     latency_samples_ms: Vec<f64>,
 }
@@ -248,6 +298,18 @@ struct ConfigSummary {
     hnsw_kernel: AlgoSummary,
     dfrr_static: AlgoSummary,
     dfrr_query_aware: AlgoSummary,
+    /// Golden query results per algo (None if no golden queries loaded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    golden: Option<GoldenConfigResults>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GoldenConfigResults {
+    exact: GoldenResults,
+    vector_main: GoldenResults,
+    hnsw_kernel: GoldenResults,
+    dfrr_static: GoldenResults,
+    dfrr_query_aware: GoldenResults,
 }
 
 #[derive(Debug, Serialize)]
@@ -336,8 +398,9 @@ fn run() -> BenchResult<()> {
             .map_or("<none>".to_string(), |p| p.display().to_string()),
     );
 
-    // Read chunks from all repos, sorted by path for determinism.
-    let mut all_chunks = Vec::new();
+    // Phase 1: Read ALL lines from every repo (no per-repo cap).
+    let mut repo_pools: Vec<(String, Vec<Chunk>, CorpusStats)> = Vec::new();
+    let mut grand_total_lines = 0usize;
     let mut total_files_seen = 0usize;
     let mut total_files_ignored = 0usize;
     let mut total_lines = 0usize;
@@ -345,16 +408,19 @@ fn run() -> BenchResult<()> {
     let mut total_chars = 0usize;
 
     for repo_path in &args.repo_paths {
-        let (chunks, stats) = read_repo_chunks(repo_path, args.max_chunks);
+        let (chunks, stats) = read_repo_chunks(repo_path);
+        let repo_name = repo_path.display().to_string();
         total_files_seen = total_files_seen.saturating_add(stats.files_seen);
         total_files_ignored = total_files_ignored.saturating_add(stats.files_ignored);
         total_lines = total_lines.saturating_add(stats.lines_used);
         total_words = total_words.saturating_add(stats.words_used);
         total_chars = total_chars.saturating_add(stats.chars_used);
-        all_chunks.extend(chunks);
+        grand_total_lines = grand_total_lines.saturating_add(chunks.len());
+        eprintln!("  repo {}: {} lines", repo_name, chunks.len(),);
+        repo_pools.push((repo_name, chunks, stats));
     }
 
-    if all_chunks.is_empty() {
+    if grand_total_lines == 0 {
         let paths: Vec<_> = args
             .repo_paths
             .iter()
@@ -366,19 +432,56 @@ fn run() -> BenchResult<()> {
         ));
     }
 
-    // Deterministic shuffle: sort first (stable ordering), then Fisher-Yates with seed.
-    all_chunks.sort();
+    eprintln!(
+        "Total corpus: {} lines across {} repos → sampling {} proportionally",
+        grand_total_lines,
+        repo_pools.len(),
+        args.max_chunks,
+    );
+
+    // Phase 2: Proportional sampling — each repo contributes in proportion
+    // to its share of the total corpus, ensuring consistent composition
+    // across different N values.
     let mut rng = Splitmix64::new(args.seed ^ 0x4265_6E63_685F_5368);
+    let mut all_chunks: Vec<Chunk> = Vec::with_capacity(args.max_chunks);
+
+    for (repo_name, mut chunks, _stats) in repo_pools {
+        let proportion = chunks.len() as f64 / grand_total_lines as f64;
+        let repo_quota = (proportion * args.max_chunks as f64).round() as usize;
+        let take = repo_quota.min(chunks.len());
+
+        // Deterministic sort by text, then shuffle within repo, then take quota.
+        chunks.sort_by(|a, b| a.text.cmp(&b.text));
+        fisher_yates_shuffle(&mut chunks, &mut rng);
+        chunks.truncate(take);
+        eprintln!(
+            "  sampling {}: {}/{} ({:.1}%)",
+            repo_name,
+            take,
+            chunks.len() + (repo_quota.saturating_sub(take)),
+            proportion * 100.0
+        );
+        all_chunks.extend(chunks);
+    }
+
+    // Final shuffle of the combined pool.
+    all_chunks.sort_by(|a, b| a.text.cmp(&b.text));
     fisher_yates_shuffle(&mut all_chunks, &mut rng);
 
-    // Cap real chunks to max_chunks.
+    // Trim to exact max_chunks (rounding may overshoot by 1).
     let real_count = all_chunks.len().min(args.max_chunks);
     all_chunks.truncate(real_count);
 
+    // Split chunks into texts + provenance (parallel arrays, same index = same chunk).
+    let (texts, provenance): (Vec<String>, Vec<String>) = all_chunks
+        .into_iter()
+        .map(|chunk| (chunk.text, chunk.file_path))
+        .unzip();
+
     // Embed real chunks using the selected strategy.
     let mut vectors = match args.embed_mode {
-        EmbedMode::Onnx => embed_chunks_onnx(&all_chunks, &args)?,
-        EmbedMode::Hash => all_chunks
+        EmbedMode::Onnx => embed_chunks_onnx(&texts, &args)?,
+        EmbedMode::Hash => texts
             .iter()
             .map(|chunk| embed_text_to_unit_vector(chunk, args.dimension))
             .collect(),
@@ -389,18 +492,25 @@ fn run() -> BenchResult<()> {
     }
 
     // Pad with synthetic vectors if max_chunks > real_count.
+    // Synthetic chunks have no provenance (won't match any golden query).
+    let mut provenance = provenance;
     if args.max_chunks > real_count {
         let needed = args.max_chunks - real_count;
         let synthetic = match args.embed_mode {
             EmbedMode::Onnx => {
                 // Embed synthetic text through ONNX to keep distribution consistent.
-                let synthetic_texts = generate_synthetic_texts(&all_chunks, needed, args.seed);
+                let synthetic_texts = generate_synthetic_texts(&texts, needed, args.seed);
                 embed_chunks_onnx(&synthetic_texts, &args)?
             },
             EmbedMode::Hash => pad_with_synthetic(needed, args.dimension, args.seed),
         };
         vectors.extend(synthetic);
+        // Pad provenance with empty strings for synthetic chunks.
+        provenance.resize(vectors.len(), String::new());
     }
+
+    // Drop text corpus — only vectors and provenance are needed from here.
+    drop(texts);
 
     let corpus_stats = CorpusStats {
         files_seen: total_files_seen,
@@ -410,6 +520,9 @@ fn run() -> BenchResult<()> {
         words_used: total_words,
         chars_used: total_chars,
     };
+
+    // Load and embed golden queries if path is provided.
+    let golden_data = load_and_embed_golden_queries(&args, &provenance)?;
 
     let queries = build_queries(&vectors, args.query_count, args.query_noise, args.seed);
 
@@ -422,6 +535,11 @@ fn run() -> BenchResult<()> {
     let centroids =
         build_seed_centroids(&vectors, args.cluster_count, args.centroid_mode, args.seed);
     let (rank_index, default_cluster) = build_rank_index(&vectors, &centroids)?;
+
+    // Drop the original Vec<Vec<f32>> to reclaim ~1.5GB at N=1M/384-dim.
+    // Only `vectors_store` (contiguous layout) is needed from here on.
+    drop(vectors);
+
     let fallback_cluster = match args.fallback_mode {
         FallbackMode::Fixed => Some(default_cluster),
         FallbackMode::None => None,
@@ -441,7 +559,6 @@ fn run() -> BenchResult<()> {
     let mut summaries = Vec::with_capacity(SWEEP_CONFIGS.len());
     for sweep in SWEEP_CONFIGS {
         let summary = run_sweep_config(
-            &vectors,
             &vectors_store,
             &queries,
             &rank_index,
@@ -450,6 +567,8 @@ fn run() -> BenchResult<()> {
             args.top_k,
             dimension_u32,
             sweep,
+            golden_data.as_ref(),
+            &provenance,
         )?;
         summaries.push(summary);
     }
@@ -501,6 +620,7 @@ fn parse_args() -> BenchResult<BenchArgs> {
     let mut onnx_model_dir: Option<PathBuf> = None;
     let mut embed_mode_explicit: Option<EmbedMode> = None;
     let mut embed_batch_size = DEFAULT_EMBED_BATCH_SIZE;
+    let mut golden_queries_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -577,6 +697,12 @@ fn parse_args() -> BenchResult<BenchArgs> {
             "--embed-batch-size" => {
                 embed_batch_size = parse_usize_arg(&mut args, "--embed-batch-size", 1)?;
             },
+            "--golden-queries" => {
+                golden_queries_path = Some(PathBuf::from(next_arg_value(
+                    &mut args,
+                    "--golden-queries",
+                )?));
+            },
             "--json" => json = true,
             "--help" | "-h" => {
                 print_usage();
@@ -614,6 +740,14 @@ fn parse_args() -> BenchResult<BenchArgs> {
         }
     });
 
+    // Resolve golden queries path: CLI flag > default path if it exists.
+    if golden_queries_path.is_none() {
+        let default = PathBuf::from(DEFAULT_GOLDEN_QUERIES_PATH);
+        if default.is_file() {
+            golden_queries_path = Some(default);
+        }
+    }
+
     Ok(BenchArgs {
         repo_paths,
         max_chunks,
@@ -632,6 +766,7 @@ fn parse_args() -> BenchResult<BenchArgs> {
         onnx_model_dir,
         embed_mode,
         embed_batch_size,
+        golden_queries_path,
     })
 }
 
@@ -655,12 +790,12 @@ fn print_usage() {
         --onnx-model-dir <path> ONNX model directory (default: env SCA_EMBEDDING_ONNX_MODEL_DIR,\n\
                              then .context/models/onnx/Xenova-all-MiniLM-L6-v2)\n\
         --embed-mode <onnx|hash> embedding strategy (default: onnx if model dir exists, else hash)\n\
-        --embed-batch-size <n> batch size for ONNX embedding (default: 64)"
+        --embed-batch-size <n> batch size for ONNX embedding (default: 64)\n\
+        --golden-queries <path> golden queries JSON file (default: benchmarks/golden_queries.json if exists)"
     );
 }
 
 fn run_sweep_config(
-    vectors: &[Vec<f32>],
     vectors_store: &Float32Vectors,
     queries: &[Vec<f32>],
     rank_index: &RankIndex,
@@ -669,8 +804,10 @@ fn run_sweep_config(
     top_k: usize,
     dimension_u32: u32,
     sweep: SweepConfig,
+    golden_data: Option<&GoldenData>,
+    provenance: &[String],
 ) -> BenchResult<ConfigSummary> {
-    let vector_index = build_vector_main_index(vectors, dimension_u32, sweep)?;
+    let vector_index = build_vector_main_index(vectors_store, dimension_u32, sweep)?;
 
     let mut graph = FlatGraph::new(16, 16).map_err(|error| format!("graph init: {error}"))?;
     let dfrr_config = DfrrConfig {
@@ -705,10 +842,11 @@ fn run_sweep_config(
 
     for query in queries {
         let t0 = Instant::now();
-        let exact_nodes = exact_top_k_node_ids(vectors, query, top_k)?;
+        let exact_nodes = exact_top_k_node_ids(vectors_store, query, top_k)?;
         let exact_latency_ms = duration_ms(t0.elapsed());
         exact_acc.push(exact_latency_ms, 1.0, 0);
         exact_acc.push_multi_k_recall(1.0, 1.0, 1.0);
+        exact_acc.push_rr(1.0); // Exact search trivially has RR=1.0
 
         let t1 = Instant::now();
         let baseline = vector_index
@@ -718,8 +856,10 @@ fn run_sweep_config(
         let baseline_nodes = vector_matches_to_node_ids(&baseline)?;
         let baseline_recall = recall_at_k(&exact_nodes, &baseline_nodes);
         let baseline_multi = recall_multi_k(&exact_nodes, &baseline_nodes, top_k);
+        let baseline_rr = reciprocal_rank(&exact_nodes, &baseline_nodes);
         vector_acc.push(baseline_latency_ms, baseline_recall, 0);
         vector_acc.push_multi_k_recall(baseline_multi[0], baseline_multi[1], baseline_multi[2]);
+        vector_acc.push_rr(baseline_rr);
 
         let t2 = Instant::now();
         let kernel_hnsw = search_with_stats(&graph, vectors_store, query, top_k, hnsw_config)
@@ -728,12 +868,14 @@ fn run_sweep_config(
         let kernel_nodes = kernel_results_to_node_ids(&kernel_hnsw.results)?;
         let kernel_recall = recall_at_k(&exact_nodes, &kernel_nodes);
         let kernel_multi = recall_multi_k(&exact_nodes, &kernel_nodes, top_k);
+        let kernel_rr = reciprocal_rank(&exact_nodes, &kernel_nodes);
         kernel_hnsw_acc.push(
             kernel_hnsw_latency_ms,
             kernel_recall,
             kernel_hnsw.expansions,
         );
         kernel_hnsw_acc.push_multi_k_recall(kernel_multi[0], kernel_multi[1], kernel_multi[2]);
+        kernel_hnsw_acc.push_rr(kernel_rr);
 
         let t3 = Instant::now();
         let dfrr_static = dfrr_search_with_strategy(
@@ -752,6 +894,7 @@ fn run_sweep_config(
         let dfrr_static_nodes = kernel_results_to_node_ids(&dfrr_static.results)?;
         let dfrr_static_recall = recall_at_k(&exact_nodes, &dfrr_static_nodes);
         let dfrr_static_multi = recall_multi_k(&exact_nodes, &dfrr_static_nodes, top_k);
+        let dfrr_static_rr = reciprocal_rank(&exact_nodes, &dfrr_static_nodes);
         dfrr_static_acc.push(
             dfrr_static_latency_ms,
             dfrr_static_recall,
@@ -762,6 +905,7 @@ fn run_sweep_config(
             dfrr_static_multi[1],
             dfrr_static_multi[2],
         );
+        dfrr_static_acc.push_rr(dfrr_static_rr);
 
         let t4 = Instant::now();
         let dfrr_query_aware = dfrr_search_with_strategy(
@@ -778,6 +922,7 @@ fn run_sweep_config(
         let dfrr_query_nodes = kernel_results_to_node_ids(&dfrr_query_aware.results)?;
         let dfrr_query_recall = recall_at_k(&exact_nodes, &dfrr_query_nodes);
         let dfrr_query_multi = recall_multi_k(&exact_nodes, &dfrr_query_nodes, top_k);
+        let dfrr_query_rr = reciprocal_rank(&exact_nodes, &dfrr_query_nodes);
         dfrr_query_acc.push(
             dfrr_query_latency_ms,
             dfrr_query_recall,
@@ -788,7 +933,75 @@ fn run_sweep_config(
             dfrr_query_multi[1],
             dfrr_query_multi[2],
         );
+        dfrr_query_acc.push_rr(dfrr_query_rr);
     }
+
+    // Golden query evaluation (if golden queries are loaded).
+    let golden = if let Some(gd) = golden_data {
+        eprintln!(
+            "  [{}] evaluating {} golden queries...",
+            sweep.name,
+            gd.query_vectors.len()
+        );
+
+        let golden_exact = evaluate_golden_queries(gd, vectors_store, provenance, top_k, |q| {
+            exact_top_k_node_ids(vectors_store, q, top_k)
+        })?;
+
+        let golden_vector = evaluate_golden_queries(gd, vectors_store, provenance, top_k, |q| {
+            let matches = vector_index
+                .search(q, top_k)
+                .map_err(|error| format!("golden vector search: {error}"))?;
+            vector_matches_to_node_ids(&matches)
+        })?;
+
+        let golden_hnsw = evaluate_golden_queries(gd, vectors_store, provenance, top_k, |q| {
+            let result = search_with_stats(&graph, vectors_store, q, top_k, hnsw_config)
+                .map_err(|error| format!("golden hnsw search: {error}"))?;
+            kernel_results_to_node_ids(&result.results)
+        })?;
+
+        let golden_dfrr_static =
+            evaluate_golden_queries(gd, vectors_store, provenance, top_k, |q| {
+                let result = dfrr_search_with_strategy(
+                    &graph,
+                    vectors_store,
+                    q,
+                    top_k,
+                    rank_index,
+                    QueryRankStrategy::StaticCluster {
+                        cluster_id: default_cluster,
+                    },
+                    dfrr_loop_config,
+                )
+                .map_err(|error| format!("golden dfrr static search: {error}"))?;
+                kernel_results_to_node_ids(&result.results)
+            })?;
+
+        let golden_dfrr_qa = evaluate_golden_queries(gd, vectors_store, provenance, top_k, |q| {
+            let result = dfrr_search_with_strategy(
+                &graph,
+                vectors_store,
+                q,
+                top_k,
+                rank_index,
+                query_strategy,
+                dfrr_loop_config,
+            )
+            .map_err(|error| format!("golden dfrr qa search: {error}"))?;
+            kernel_results_to_node_ids(&result.results)
+        })?;
+
+        Some(GoldenConfigResults {
+            exact: golden_exact,
+            vector_main: golden_vector,
+            hnsw_kernel: golden_hnsw,
+            dfrr_static: golden_dfrr_static,
+            dfrr_query_aware: golden_dfrr_qa,
+        })
+    } else {
+        None
+    };
 
     Ok(ConfigSummary {
         config: sweep,
@@ -798,17 +1011,19 @@ fn run_sweep_config(
         hnsw_kernel: kernel_hnsw_acc.summarize(),
         dfrr_static: dfrr_static_acc.summarize(),
         dfrr_query_aware: dfrr_query_acc.summarize(),
+        golden,
     })
 }
 
 fn build_vector_main_index(
-    vectors: &[Vec<f32>],
+    store: &Float32Vectors,
     dimension_u32: u32,
     sweep: SweepConfig,
 ) -> BenchResult<VectorIndex> {
     let ef_search = usize::try_from(sweep.ef_search)
         .map_err(|_| format!("ef_search overflow: {}", sweep.ef_search))?;
 
+    let count = store.len();
     let mut index = VectorIndex::new(
         dimension_u32,
         HnswParams {
@@ -816,20 +1031,30 @@ fn build_vector_main_index(
             max_layer: 16,
             ef_construction: 200,
             ef_search,
-            max_elements: vectors.len().max(1),
+            max_elements: count.max(1),
             min_norm_squared: 1e-30,
         },
     )
     .map_err(|error| format!("vector index new [{}]: {error}", sweep.name))?;
 
-    let records = vectors
-        .iter()
-        .enumerate()
-        .map(|(idx, vector)| VectorRecord {
+    let mut records = Vec::with_capacity(count);
+    for idx in 0..count {
+        let node = NodeId::try_from_usize(idx)
+            .map_err(|error| format!("node id [{}]: {error}", sweep.name))?;
+        let slice = match store
+            .vector_slice(node)
+            .map_err(|error| format!("vector slice [{}]: {error}", sweep.name))?
+        {
+            StoredVectorSlice::F32(s) => s,
+            StoredVectorSlice::U8(_) => {
+                return Err(format!("unexpected quantized store in [{}]", sweep.name));
+            },
+        };
+        records.push(VectorRecord {
             id: idx.to_string().into_boxed_str(),
-            vector: vector.clone(),
-        })
-        .collect::<Vec<_>>();
+            vector: slice.to_vec(),
+        });
+    }
 
     index
         .insert(records)
@@ -837,8 +1062,11 @@ fn build_vector_main_index(
     Ok(index)
 }
 
-fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> (Vec<String>, CorpusStats) {
-    let mut chunks = Vec::with_capacity(max_chunks);
+/// Read **all** non-empty source lines from a repository (no per-repo cap).
+///
+/// The caller is responsible for proportional down-sampling to `max_chunks`.
+fn read_repo_chunks(repo_path: &Path) -> (Vec<Chunk>, CorpusStats) {
+    let mut chunks = Vec::new();
     let mut stack = vec![repo_path.to_path_buf()];
 
     let mut files_seen = 0usize;
@@ -848,10 +1076,6 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> (Vec<String>, Corpus
     let mut chars_used = 0usize;
 
     while let Some(path) = stack.pop() {
-        if chunks.len() >= max_chunks {
-            break;
-        }
-
         let Ok(metadata) = fs::metadata(&path) else {
             files_ignored = files_ignored.saturating_add(1);
             continue;
@@ -899,18 +1123,25 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> (Vec<String>, Corpus
             continue;
         }
 
+        // Compute the relative file path within the repo.
+        let relative_path = path
+            .strip_prefix(repo_path)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+
         match fs::read_to_string(&path) {
             Ok(content) => {
                 files_seen = files_seen.saturating_add(1);
                 for line in content.lines() {
-                    if chunks.len() >= max_chunks {
-                        break;
-                    }
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
-                    chunks.push(trimmed.to_string());
+                    chunks.push(Chunk {
+                        text: trimmed.to_string(),
+                        file_path: relative_path.clone(),
+                    });
                     lines_used = lines_used.saturating_add(1);
                     words_used = words_used.saturating_add(trimmed.split_whitespace().count());
                     chars_used = chars_used.saturating_add(trimmed.chars().count());
@@ -927,7 +1158,7 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> (Vec<String>, Corpus
         CorpusStats {
             files_seen,
             files_ignored,
-            chunks_used: lines_used.min(max_chunks),
+            chunks_used: lines_used,
             lines_used,
             words_used,
             chars_used,
@@ -1095,6 +1326,205 @@ fn pad_with_synthetic(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>
     }
     result
 }
+
+// ─── Golden query loading and evaluation ────────────────────────────
+
+/// Holds embedded golden queries ready for evaluation.
+struct GoldenData {
+    /// Embedded query vectors (one per golden query).
+    query_vectors: Vec<Vec<f32>>,
+    /// Expected file path suffix for each golden query (matched against provenance).
+    expected_files: Vec<String>,
+}
+
+/// Load golden queries from JSON, filter to repos present in the corpus,
+/// and embed them using the same embedding strategy.
+fn load_and_embed_golden_queries(
+    args: &BenchArgs,
+    provenance: &[String],
+) -> BenchResult<Option<GoldenData>> {
+    let Some(path) = &args.golden_queries_path else {
+        return Ok(None);
+    };
+    let json_str =
+        fs::read_to_string(path).map_err(|error| format!("golden queries read failed: {error}"))?;
+
+    // Minimal JSON parsing — extract "query" and "expected_file" from each repo's queries.
+    let parsed: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|error| format!("golden queries JSON parse failed: {error}"))?;
+
+    let repos = parsed
+        .get("repos")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "golden queries JSON missing 'repos' object".to_string())?;
+
+    // Build set of file paths present in the corpus for filtering.
+    let corpus_files: HashSet<&str> = provenance.iter().map(|s| s.as_str()).collect();
+
+    let mut golden_queries: Vec<GoldenQuery> = Vec::new();
+    for (repo_name, repo_val) in repos {
+        let Some(queries_arr) = repo_val.get("queries").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for query_val in queries_arr {
+            let Some(query_text) = query_val.get("query").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(expected_file) = query_val.get("expected_file").and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+
+            // Only include golden queries whose expected file has chunks in the corpus.
+            let file_in_corpus = corpus_files
+                .iter()
+                .any(|path| path.ends_with(expected_file));
+            if !file_in_corpus {
+                eprintln!(
+                    "  golden query skipped (no corpus chunks): repo={repo_name} file={expected_file}"
+                );
+                continue;
+            }
+
+            golden_queries.push(GoldenQuery {
+                query: query_text.to_string(),
+                expected_file: expected_file.to_string(),
+                repo: repo_name.clone(),
+            });
+        }
+    }
+
+    if golden_queries.is_empty() {
+        eprintln!("No golden queries matched corpus files — skipping golden evaluation.");
+        return Ok(None);
+    }
+
+    eprintln!(
+        "Loaded {} golden queries from {} (filtered to corpus)",
+        golden_queries.len(),
+        path.display()
+    );
+
+    // Embed golden query texts using the same strategy as the corpus.
+    let query_strings: Vec<String> = golden_queries.iter().map(|gq| gq.query.clone()).collect();
+    let query_vectors = match args.embed_mode {
+        EmbedMode::Onnx => embed_chunks_onnx(&query_strings, args)?,
+        EmbedMode::Hash => query_strings
+            .iter()
+            .map(|text| embed_text_to_unit_vector(text, args.dimension))
+            .collect(),
+    };
+
+    let expected_files = golden_queries
+        .iter()
+        .map(|gq| gq.expected_file.clone())
+        .collect();
+
+    Ok(Some(GoldenData {
+        query_vectors,
+        expected_files,
+    }))
+}
+
+/// Evaluate golden queries against a search function.
+///
+/// Returns `GoldenResults` with hit@{1,3,5,K}, golden MRR, and recall@K.
+fn evaluate_golden_queries<F>(
+    golden: &GoldenData,
+    store: &Float32Vectors,
+    provenance: &[String],
+    top_k: usize,
+    mut search_fn: F,
+) -> BenchResult<GoldenResults>
+where
+    F: FnMut(&[f32]) -> BenchResult<Vec<usize>>,
+{
+    let total = golden.query_vectors.len();
+    if total == 0 {
+        return Ok(GoldenResults {
+            total: 0,
+            golden_hit_at_1: 0.0,
+            golden_hit_at_3: 0.0,
+            golden_hit_at_5: 0.0,
+            golden_hit_at_10: 0.0,
+            golden_mrr: 0.0,
+            recall_at_k: 0.0,
+        });
+    }
+
+    let mut hit_at_1_sum = 0.0_f64;
+    let mut hit_at_3_sum = 0.0_f64;
+    let mut hit_at_5_sum = 0.0_f64;
+    let mut hit_at_10_sum = 0.0_f64;
+    let mut mrr_sum = 0.0_f64;
+    let mut recall_sum = 0.0_f64;
+
+    for (idx, query_vec) in golden.query_vectors.iter().enumerate() {
+        let expected_file = golden
+            .expected_files
+            .get(idx)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+
+        // Brute-force ground truth for this golden query.
+        let exact_nodes = exact_top_k_node_ids(store, query_vec, top_k)?;
+
+        // Search via the algorithm under test.
+        let algo_nodes = search_fn(query_vec)?;
+
+        // recall@K: fraction of exact top-K that appear in algo's top-K.
+        let gt_set: HashSet<usize> = exact_nodes.iter().copied().collect();
+        let algo_set: HashSet<usize> = algo_nodes.iter().take(top_k).copied().collect();
+        let overlap = gt_set.intersection(&algo_set).count();
+        let k = gt_set.len().max(1);
+        recall_sum += usize_to_f64(overlap) / usize_to_f64(k);
+
+        // Golden hit@K: does any chunk from expected_file appear in algo's top-K?
+        // Check at each K threshold.
+        let has_hit_at = |k_val: usize| -> bool {
+            algo_nodes.iter().take(k_val).any(|&node| {
+                provenance
+                    .get(node)
+                    .is_some_and(|path| path.ends_with(expected_file))
+            })
+        };
+        if has_hit_at(1) {
+            hit_at_1_sum += 1.0;
+        }
+        if has_hit_at(3) {
+            hit_at_3_sum += 1.0;
+        }
+        if has_hit_at(5) {
+            hit_at_5_sum += 1.0;
+        }
+        if has_hit_at(top_k.max(10)) {
+            hit_at_10_sum += 1.0;
+        }
+
+        // Golden MRR: reciprocal rank of first chunk from expected_file.
+        let first_relevant_rank = algo_nodes.iter().position(|&node| {
+            provenance
+                .get(node)
+                .is_some_and(|path| path.ends_with(expected_file))
+        });
+        if let Some(pos) = first_relevant_rank {
+            mrr_sum += 1.0 / usize_to_f64(pos + 1);
+        }
+    }
+
+    let total_f = usize_to_f64(total);
+    Ok(GoldenResults {
+        total,
+        golden_hit_at_1: hit_at_1_sum / total_f,
+        golden_hit_at_3: hit_at_3_sum / total_f,
+        golden_hit_at_5: hit_at_5_sum / total_f,
+        golden_hit_at_10: hit_at_10_sum / total_f,
+        golden_mrr: mrr_sum / total_f,
+        recall_at_k: recall_sum / total_f,
+    })
+}
+
+// ─── End golden query functions ─────────────────────────────────────
 
 fn embed_text_to_unit_vector(text: &str, dim: usize) -> Vec<f32> {
     let mut vector = vec![0.0_f32; dim];
@@ -1270,24 +1700,32 @@ fn normalize_vector(vector: &mut [f32]) {
 }
 
 fn exact_top_k_node_ids(
-    vectors: &[Vec<f32>],
+    store: &Float32Vectors,
     query: &[f32],
     top_k: usize,
 ) -> BenchResult<Vec<usize>> {
-    if top_k == 0 || vectors.is_empty() {
+    let count = store.len();
+    if top_k == 0 || count == 0 {
         return Ok(Vec::new());
     }
 
-    let mut scored = Vec::with_capacity(vectors.len());
-    for (idx, vector) in vectors.iter().enumerate() {
-        if vector.len() != query.len() {
+    let dim = store.dimension();
+    let mut buf = vec![0.0_f32; dim];
+    let mut scored = Vec::with_capacity(count);
+    for idx in 0..count {
+        let node =
+            NodeId::try_from_usize(idx).map_err(|error| format!("exact node id: {error}"))?;
+        store
+            .dequantize_into(node, &mut buf)
+            .map_err(|error| format!("exact dequantize: {error}"))?;
+        if buf.len() != query.len() {
             return Err(format!(
                 "exact baseline dimension mismatch: vector={} query={}",
-                vector.len(),
+                buf.len(),
                 query.len()
             ));
         }
-        let score = vector
+        let score = buf
             .iter()
             .zip(query.iter())
             .fold(0.0_f32, |acc, (a, b)| acc + (a * b));
@@ -1303,7 +1741,7 @@ fn exact_top_k_node_ids(
 
     Ok(scored
         .into_iter()
-        .take(top_k.min(vectors.len()))
+        .take(top_k.min(count))
         .map(|(idx, _)| idx)
         .collect())
 }
@@ -1338,6 +1776,18 @@ fn recall_at_k(baseline: &[usize], candidate: &[usize]) -> f64 {
         .count();
     let denominator = baseline_set.len().max(1);
     usize_to_f64(overlap) / usize_to_f64(denominator)
+}
+
+/// Reciprocal rank: 1/(1-based position of first brute-force top-K result in candidate).
+/// Returns 0.0 if no ground-truth result appears in candidate.
+fn reciprocal_rank(ground_truth: &[usize], candidate: &[usize]) -> f64 {
+    let gt_set: HashSet<usize> = ground_truth.iter().copied().collect();
+    for (pos, node) in candidate.iter().enumerate() {
+        if gt_set.contains(node) {
+            return 1.0 / usize_to_f64(pos + 1);
+        }
+    }
+    0.0
 }
 
 /// Compute recall at K=1, 3, 5 by slicing both ground-truth and candidate to
@@ -1462,9 +1912,10 @@ fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[Config
 
 fn print_algo_line(name: &str, summary: &AlgoSummary) {
     println!(
-        "{} recall_vs_exact={:.4} p50_ms={:.3} p95_ms={:.3} mean_ms={:.3} mean_expansions={:.1}",
+        "{} recall_vs_exact={:.4} mrr={:.4} p50_ms={:.3} p95_ms={:.3} mean_ms={:.3} mean_expansions={:.1}",
         name,
         summary.mean_recall,
+        summary.mrr,
         summary.p50_ms,
         summary.p95_ms,
         summary.mean_ms,
