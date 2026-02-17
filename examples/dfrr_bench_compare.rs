@@ -46,6 +46,10 @@ const DEFAULT_REPO_PATH: &str = "tmp/dspy/dspy";
 const DEFAULT_ONNX_MODEL_DIR: &str = ".context/models/onnx/Xenova-all-MiniLM-L6-v2";
 const DEFAULT_EMBED_BATCH_SIZE: usize = 64;
 
+/// Additional K values for multi-K recall tracking (recall@1, @3, @5).
+/// These are computed alongside the primary `top_k` recall, capped at `top_k`.
+const MULTI_K: [usize; 3] = [1, 3, 5];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmbedMode {
     Onnx,
@@ -156,6 +160,13 @@ struct AlgoAccumulator {
     recall_sum: f64,
     expansion_sum: usize,
     samples: usize,
+    /// Per-query recall at K=1, 3, 5 (parallel arrays, same length as recall_samples).
+    recall_at_1_samples: Vec<f64>,
+    recall_at_3_samples: Vec<f64>,
+    recall_at_5_samples: Vec<f64>,
+    recall_at_1_sum: f64,
+    recall_at_3_sum: f64,
+    recall_at_5_sum: f64,
 }
 
 impl AlgoAccumulator {
@@ -166,6 +177,15 @@ impl AlgoAccumulator {
         self.recall_sum += recall;
         self.expansion_sum = self.expansion_sum.saturating_add(expansions);
         self.samples = self.samples.saturating_add(1);
+    }
+
+    fn push_multi_k_recall(&mut self, recall_at_1: f64, recall_at_3: f64, recall_at_5: f64) {
+        self.recall_at_1_samples.push(recall_at_1);
+        self.recall_at_3_samples.push(recall_at_3);
+        self.recall_at_5_samples.push(recall_at_5);
+        self.recall_at_1_sum += recall_at_1;
+        self.recall_at_3_sum += recall_at_3;
+        self.recall_at_5_sum += recall_at_5;
     }
 
     fn summarize(&self) -> AlgoSummary {
@@ -187,8 +207,14 @@ impl AlgoAccumulator {
             p95_ms,
             mean_ms,
             mean_recall: self.recall_sum / sample_count_f,
+            mean_recall_at_1: self.recall_at_1_sum / sample_count_f,
+            mean_recall_at_3: self.recall_at_3_sum / sample_count_f,
+            mean_recall_at_5: self.recall_at_5_sum / sample_count_f,
             mean_expansions: usize_to_f64(self.expansion_sum) / sample_count_f,
             recall_samples: self.recall_samples.clone(),
+            recall_at_1_samples: self.recall_at_1_samples.clone(),
+            recall_at_3_samples: self.recall_at_3_samples.clone(),
+            recall_at_5_samples: self.recall_at_5_samples.clone(),
             expansion_samples: self.expansion_samples.clone(),
             latency_samples_ms: self.latency_ms.clone(),
         }
@@ -201,8 +227,14 @@ struct AlgoSummary {
     p95_ms: f64,
     mean_ms: f64,
     mean_recall: f64,
+    mean_recall_at_1: f64,
+    mean_recall_at_3: f64,
+    mean_recall_at_5: f64,
     mean_expansions: f64,
     recall_samples: Vec<f64>,
+    recall_at_1_samples: Vec<f64>,
+    recall_at_3_samples: Vec<f64>,
+    recall_at_5_samples: Vec<f64>,
     expansion_samples: Vec<usize>,
     latency_samples_ms: Vec<f64>,
 }
@@ -676,6 +708,7 @@ fn run_sweep_config(
         let exact_nodes = exact_top_k_node_ids(vectors, query, top_k)?;
         let exact_latency_ms = duration_ms(t0.elapsed());
         exact_acc.push(exact_latency_ms, 1.0, 0);
+        exact_acc.push_multi_k_recall(1.0, 1.0, 1.0);
 
         let t1 = Instant::now();
         let baseline = vector_index
@@ -684,7 +717,9 @@ fn run_sweep_config(
         let baseline_latency_ms = duration_ms(t1.elapsed());
         let baseline_nodes = vector_matches_to_node_ids(&baseline)?;
         let baseline_recall = recall_at_k(&exact_nodes, &baseline_nodes);
+        let baseline_multi = recall_multi_k(&exact_nodes, &baseline_nodes, top_k);
         vector_acc.push(baseline_latency_ms, baseline_recall, 0);
+        vector_acc.push_multi_k_recall(baseline_multi[0], baseline_multi[1], baseline_multi[2]);
 
         let t2 = Instant::now();
         let kernel_hnsw = search_with_stats(&graph, vectors_store, query, top_k, hnsw_config)
@@ -692,11 +727,13 @@ fn run_sweep_config(
         let kernel_hnsw_latency_ms = duration_ms(t2.elapsed());
         let kernel_nodes = kernel_results_to_node_ids(&kernel_hnsw.results)?;
         let kernel_recall = recall_at_k(&exact_nodes, &kernel_nodes);
+        let kernel_multi = recall_multi_k(&exact_nodes, &kernel_nodes, top_k);
         kernel_hnsw_acc.push(
             kernel_hnsw_latency_ms,
             kernel_recall,
             kernel_hnsw.expansions,
         );
+        kernel_hnsw_acc.push_multi_k_recall(kernel_multi[0], kernel_multi[1], kernel_multi[2]);
 
         let t3 = Instant::now();
         let dfrr_static = dfrr_search_with_strategy(
@@ -714,10 +751,16 @@ fn run_sweep_config(
         let dfrr_static_latency_ms = duration_ms(t3.elapsed());
         let dfrr_static_nodes = kernel_results_to_node_ids(&dfrr_static.results)?;
         let dfrr_static_recall = recall_at_k(&exact_nodes, &dfrr_static_nodes);
+        let dfrr_static_multi = recall_multi_k(&exact_nodes, &dfrr_static_nodes, top_k);
         dfrr_static_acc.push(
             dfrr_static_latency_ms,
             dfrr_static_recall,
             dfrr_static.expansions,
+        );
+        dfrr_static_acc.push_multi_k_recall(
+            dfrr_static_multi[0],
+            dfrr_static_multi[1],
+            dfrr_static_multi[2],
         );
 
         let t4 = Instant::now();
@@ -734,10 +777,16 @@ fn run_sweep_config(
         let dfrr_query_latency_ms = duration_ms(t4.elapsed());
         let dfrr_query_nodes = kernel_results_to_node_ids(&dfrr_query_aware.results)?;
         let dfrr_query_recall = recall_at_k(&exact_nodes, &dfrr_query_nodes);
+        let dfrr_query_multi = recall_multi_k(&exact_nodes, &dfrr_query_nodes, top_k);
         dfrr_query_acc.push(
             dfrr_query_latency_ms,
             dfrr_query_recall,
             dfrr_query_aware.expansions,
+        );
+        dfrr_query_acc.push_multi_k_recall(
+            dfrr_query_multi[0],
+            dfrr_query_multi[1],
+            dfrr_query_multi[2],
         );
     }
 
@@ -1289,6 +1338,22 @@ fn recall_at_k(baseline: &[usize], candidate: &[usize]) -> f64 {
         .count();
     let denominator = baseline_set.len().max(1);
     usize_to_f64(overlap) / usize_to_f64(denominator)
+}
+
+/// Compute recall at K=1, 3, 5 by slicing both ground-truth and candidate to
+/// the first `k` entries. Returns `[recall@1, recall@3, recall@5]`.
+/// If `top_k < k`, that slot uses `top_k` instead (can't ask for more than we have).
+fn recall_multi_k(exact_nodes: &[usize], candidate_nodes: &[usize], top_k: usize) -> [f64; 3] {
+    let mut result = [0.0_f64; 3];
+    for (i, &k) in MULTI_K.iter().enumerate() {
+        let effective_k = k.min(top_k);
+        let exact_slice = &exact_nodes[..effective_k.min(exact_nodes.len())];
+        let candidate_slice = &candidate_nodes[..effective_k.min(candidate_nodes.len())];
+        if let Some(r) = result.get_mut(i) {
+            *r = recall_at_k(exact_slice, candidate_slice);
+        }
+    }
+    result
 }
 
 fn to_node_id(index: usize) -> BenchResult<NodeId> {
