@@ -45,10 +45,11 @@ pub use graph::{FlatGraph, LevelGraph};
 pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};
 pub use mmap::{MmapBytes, MmapGraph};
 pub use search::{
-    DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult, SearchSignalCode,
-    SearchSignalSeverity, SearchState, SearchTraceMetrics, SearchTraceSignal, search,
-    search_with_deleted, search_with_deleted_and_signal, search_with_deleted_and_state,
-    search_with_deleted_and_state_and_signal, search_with_signal,
+    DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult,
+    SearchResultWithStats, SearchSignalCode, SearchSignalSeverity, SearchState, SearchTraceMetrics,
+    SearchTraceSignal, search, search_with_deleted, search_with_deleted_and_signal,
+    search_with_deleted_and_state, search_with_deleted_and_state_and_signal, search_with_signal,
+    search_with_stats,
 };
 pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,

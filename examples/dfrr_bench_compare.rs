@@ -11,7 +11,7 @@
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
     Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
-    RankIndex, SearchResult, build_graph, dfrr_search_with_strategy, search,
+    RankIndex, SearchResult, build_graph, dfrr_search_with_strategy, search_with_stats,
 };
 use semantic_code_vector::{HnswParams, VectorIndex, VectorMatch, VectorRecord};
 use serde::Serialize;
@@ -20,11 +20,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use std::{env, fs, io};
+use std::{env, fs};
 
 type BenchResult<T> = Result<T, String>;
 
-const DATASET_SIZE: usize = 1_000;
+const DEFAULT_MAX_CHUNKS: usize = 1_000;
 const CLUSTER_COUNT: usize = 8;
 const DEFAULT_DIMENSION: usize = 192;
 const DEFAULT_QUERY_COUNT: usize = 200;
@@ -35,7 +35,8 @@ const DEFAULT_REPO_PATH: &str = "tmp/dspy/dspy";
 
 #[derive(Debug, Clone)]
 struct BenchArgs {
-    repo_path: PathBuf,
+    repo_paths: Vec<PathBuf>,
+    max_chunks: usize,
     dimension: usize,
     query_count: usize,
     top_k: usize,
@@ -128,6 +129,8 @@ struct CorpusStats {
 #[derive(Debug, Default, Clone)]
 struct AlgoAccumulator {
     latency_ms: Vec<f64>,
+    recall_samples: Vec<f64>,
+    expansion_samples: Vec<usize>,
     recall_sum: f64,
     expansion_sum: usize,
     samples: usize,
@@ -136,6 +139,8 @@ struct AlgoAccumulator {
 impl AlgoAccumulator {
     fn push(&mut self, latency_ms: f64, recall: f64, expansions: usize) {
         self.latency_ms.push(latency_ms);
+        self.recall_samples.push(recall);
+        self.expansion_samples.push(expansions);
         self.recall_sum += recall;
         self.expansion_sum = self.expansion_sum.saturating_add(expansions);
         self.samples = self.samples.saturating_add(1);
@@ -161,6 +166,9 @@ impl AlgoAccumulator {
             mean_ms,
             mean_recall: self.recall_sum / sample_count_f,
             mean_expansions: usize_to_f64(self.expansion_sum) / sample_count_f,
+            recall_samples: self.recall_samples.clone(),
+            expansion_samples: self.expansion_samples.clone(),
+            latency_samples_ms: self.latency_ms.clone(),
         }
     }
 }
@@ -172,11 +180,15 @@ struct AlgoSummary {
     mean_ms: f64,
     mean_recall: f64,
     mean_expansions: f64,
+    recall_samples: Vec<f64>,
+    expansion_samples: Vec<usize>,
+    latency_samples_ms: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct ConfigSummary {
     config: SweepConfig,
+    build_ms: f64,
     exact: AlgoSummary,
     vector_main: AlgoSummary,
     hnsw_kernel: AlgoSummary,
@@ -186,8 +198,8 @@ struct ConfigSummary {
 
 #[derive(Debug, Serialize)]
 struct JsonReport {
-    repo: String,
-    dataset_size_target: usize,
+    repos: Vec<String>,
+    max_chunks: usize,
     dimension: usize,
     query_count: usize,
     top_k: usize,
@@ -200,6 +212,7 @@ struct JsonReport {
     qa_min_cluster_size: usize,
     seed: u64,
     corpus: CorpusStats,
+    build_ms: f64,
     configs: Vec<ConfigSummary>,
     best_query_aware_config: String,
     lift_min: f64,
@@ -212,11 +225,11 @@ struct Splitmix64 {
 }
 
 impl Splitmix64 {
-    fn new(seed: u64) -> Self {
+    const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -228,7 +241,13 @@ impl Splitmix64 {
         let bytes = self.next_u64().to_le_bytes();
         let numerator = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let ratio = f64::from(numerator) / f64::from(u32::MAX);
-        (ratio * 2.0 - 1.0) as f32
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "f64→f32 intentional for RNG output"
+        )]
+        {
+            ratio.mul_add(2.0, -1.0) as f32
+        }
     }
 
     fn next_index(&mut self, bound: usize) -> usize {
@@ -253,20 +272,67 @@ fn main() {
 
 fn run() -> BenchResult<()> {
     let args = parse_args()?;
-    let (chunks, corpus_stats) = read_repo_chunks(&args.repo_path, DATASET_SIZE)
-        .map_err(|error| format!("failed to read repo corpus: {error}"))?;
 
-    if chunks.is_empty() {
+    // Read chunks from all repos, sorted by path for determinism.
+    let mut all_chunks = Vec::new();
+    let mut total_files_seen = 0usize;
+    let mut total_files_ignored = 0usize;
+    let mut total_lines = 0usize;
+    let mut total_words = 0usize;
+    let mut total_chars = 0usize;
+
+    for repo_path in &args.repo_paths {
+        let (chunks, stats) = read_repo_chunks(repo_path, args.max_chunks);
+        total_files_seen = total_files_seen.saturating_add(stats.files_seen);
+        total_files_ignored = total_files_ignored.saturating_add(stats.files_ignored);
+        total_lines = total_lines.saturating_add(stats.lines_used);
+        total_words = total_words.saturating_add(stats.words_used);
+        total_chars = total_chars.saturating_add(stats.chars_used);
+        all_chunks.extend(chunks);
+    }
+
+    if all_chunks.is_empty() {
+        let paths: Vec<_> = args
+            .repo_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         return Err(format!(
-            "no usable source chunks found under {}",
-            args.repo_path.display()
+            "no usable source chunks found under any of: {}",
+            paths.join(", ")
         ));
     }
 
-    let vectors = chunks
+    // Deterministic shuffle: sort first (stable ordering), then Fisher-Yates with seed.
+    all_chunks.sort();
+    let mut rng = Splitmix64::new(args.seed ^ 0x4265_6E63_685F_5368);
+    fisher_yates_shuffle(&mut all_chunks, &mut rng);
+
+    // Cap real chunks to max_chunks.
+    let real_count = all_chunks.len().min(args.max_chunks);
+    all_chunks.truncate(real_count);
+
+    // Embed real chunks.
+    let mut vectors: Vec<Vec<f32>> = all_chunks
         .iter()
         .map(|chunk| embed_text_to_unit_vector(chunk, args.dimension))
-        .collect::<Vec<_>>();
+        .collect();
+
+    // Pad with synthetic random unit vectors if max_chunks > real_count.
+    if args.max_chunks > real_count {
+        let synthetic = pad_with_synthetic(args.max_chunks - real_count, args.dimension, args.seed);
+        vectors.extend(synthetic);
+    }
+
+    let corpus_stats = CorpusStats {
+        files_seen: total_files_seen,
+        files_ignored: total_files_ignored,
+        chunks_used: vectors.len(),
+        lines_used: total_lines,
+        words_used: total_words,
+        chars_used: total_chars,
+    };
+
     let queries = build_queries(&vectors, args.query_count, args.query_noise, args.seed);
 
     if queries.is_empty() {
@@ -319,9 +385,29 @@ fn run() -> BenchResult<()> {
     Ok(())
 }
 
+fn next_arg_value(args: &mut impl Iterator<Item = String>, flag: &str) -> BenchResult<String> {
+    args.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_usize_arg(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+    min: usize,
+) -> BenchResult<usize> {
+    let value: usize = next_arg_value(args, flag)?
+        .parse()
+        .map_err(|_| format!("invalid {flag} value"))?;
+    if value < min {
+        return Err(format!("{flag} must be >= {min}"));
+    }
+    Ok(value)
+}
+
 fn parse_args() -> BenchResult<BenchArgs> {
     let mut args = env::args().skip(1);
-    let mut repo_path = PathBuf::from(DEFAULT_REPO_PATH);
+    let mut repo_paths: Vec<PathBuf> = Vec::new();
+    let mut max_chunks = DEFAULT_MAX_CHUNKS;
     let mut dimension = DEFAULT_DIMENSION;
     let mut query_count = DEFAULT_QUERY_COUNT;
     let mut top_k = DEFAULT_TOP_K;
@@ -338,45 +424,20 @@ fn parse_args() -> BenchResult<BenchArgs> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--repo" => {
-                repo_path = PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| "--repo requires a path".to_string())?,
-                );
-            },
-            "--dim" => {
-                dimension = args
-                    .next()
-                    .ok_or_else(|| "--dim requires integer".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --dim value".to_string())?;
-                if dimension == 0 {
-                    return Err("--dim must be >= 1".to_string());
+                let path_str = next_arg_value(&mut args, "--repo")?;
+                for part in path_str.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        repo_paths.push(PathBuf::from(trimmed));
+                    }
                 }
             },
-            "--queries" => {
-                query_count = args
-                    .next()
-                    .ok_or_else(|| "--queries requires integer".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --queries value".to_string())?;
-                if query_count == 0 {
-                    return Err("--queries must be >= 1".to_string());
-                }
-            },
-            "--top-k" => {
-                top_k = args
-                    .next()
-                    .ok_or_else(|| "--top-k requires integer".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --top-k value".to_string())?;
-                if top_k == 0 {
-                    return Err("--top-k must be >= 1".to_string());
-                }
-            },
+            "--max-chunks" => max_chunks = parse_usize_arg(&mut args, "--max-chunks", 1)?,
+            "--dim" => dimension = parse_usize_arg(&mut args, "--dim", 1)?,
+            "--queries" => query_count = parse_usize_arg(&mut args, "--queries", 1)?,
+            "--top-k" => top_k = parse_usize_arg(&mut args, "--top-k", 1)?,
             "--query-noise" => {
-                query_noise = args
-                    .next()
-                    .ok_or_else(|| "--query-noise requires float".to_string())?
+                query_noise = next_arg_value(&mut args, "--query-noise")?
                     .parse()
                     .map_err(|_| "invalid --query-noise value".to_string())?;
                 if !(0.0..=1.0).contains(&query_noise) {
@@ -384,66 +445,37 @@ fn parse_args() -> BenchResult<BenchArgs> {
                 }
             },
             "--cluster-count" => {
-                cluster_count = args
-                    .next()
-                    .ok_or_else(|| "--cluster-count requires integer".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --cluster-count value".to_string())?;
-                if cluster_count == 0 {
-                    return Err("--cluster-count must be >= 1".to_string());
-                }
+                cluster_count = parse_usize_arg(&mut args, "--cluster-count", 1)?;
             },
             "--centroid-mode" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--centroid-mode requires value".to_string())?;
-                centroid_mode = match value.as_str() {
+                centroid_mode = match next_arg_value(&mut args, "--centroid-mode")?.as_str() {
                     "stride" => CentroidMode::Stride,
                     "random" => CentroidMode::RandomSample,
                     _ => return Err("--centroid-mode must be one of: stride, random".to_string()),
                 };
             },
             "--fallback" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--fallback requires value".to_string())?;
-                fallback_mode = match value.as_str() {
+                fallback_mode = match next_arg_value(&mut args, "--fallback")?.as_str() {
                     "fixed" => FallbackMode::Fixed,
                     "none" => FallbackMode::None,
                     _ => return Err("--fallback must be one of: fixed, none".to_string()),
                 };
             },
             "--qa-mode" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--qa-mode requires value".to_string())?;
-                qa_mode = match value.as_str() {
+                qa_mode = match next_arg_value(&mut args, "--qa-mode")?.as_str() {
                     "nearest" => QueryAwareMode::Nearest,
                     "multiprobe" => QueryAwareMode::MultiProbe,
                     _ => return Err("--qa-mode must be one of: nearest, multiprobe".to_string()),
                 };
             },
             "--qa-probe-count" => {
-                qa_probe_count = args
-                    .next()
-                    .ok_or_else(|| "--qa-probe-count requires integer".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --qa-probe-count value".to_string())?;
-                if qa_probe_count == 0 {
-                    return Err("--qa-probe-count must be >= 1".to_string());
-                }
+                qa_probe_count = parse_usize_arg(&mut args, "--qa-probe-count", 1)?;
             },
             "--qa-min-cluster-size" => {
-                qa_min_cluster_size = args
-                    .next()
-                    .ok_or_else(|| "--qa-min-cluster-size requires integer".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --qa-min-cluster-size value".to_string())?;
+                qa_min_cluster_size = parse_usize_arg(&mut args, "--qa-min-cluster-size", 0)?;
             },
             "--seed" => {
-                seed = args
-                    .next()
-                    .ok_or_else(|| "--seed requires integer".to_string())?
+                seed = next_arg_value(&mut args, "--seed")?
                     .parse()
                     .map_err(|_| "invalid --seed value".to_string())?;
             },
@@ -456,8 +488,13 @@ fn parse_args() -> BenchResult<BenchArgs> {
         }
     }
 
+    if repo_paths.is_empty() {
+        repo_paths.push(PathBuf::from(DEFAULT_REPO_PATH));
+    }
+
     Ok(BenchArgs {
-        repo_path,
+        repo_paths,
+        max_chunks,
         dimension,
         query_count,
         top_k,
@@ -476,7 +513,8 @@ fn parse_args() -> BenchResult<BenchArgs> {
 fn print_usage() {
     println!(
         "dfrr_bench_compare.rs -- real-corpus benchmark matrix\n\
-        --repo <path>      codebase root (default: tmp/dspy/dspy)\n\
+        --repo <path>      codebase root (repeatable, comma-separated; default: tmp/dspy/dspy)\n\
+        --max-chunks <n>   target corpus size; pads with synthetic if real < n (default: 1000)\n\
         --dim <n>          vector dimension (default: 192)\n\
         --queries <n>      query count (default: 200)\n\
         --top-k <n>        top-k for recall and latency (default: 10)\n\
@@ -512,8 +550,10 @@ fn run_sweep_config(
         ef_search: sweep.ef_search,
         max_levels: 16,
     };
+    let build_start = Instant::now();
     build_graph(&mut graph, vectors_store, dfrr_config)
         .map_err(|error| format!("graph build [{}]: {error}", sweep.name))?;
+    let build_ms = duration_ms(build_start.elapsed());
 
     let hnsw_config = DfrrSearchConfig::new(sweep.ef_search);
     let dfrr_loop_config = DfrrLoopConfig {
@@ -550,12 +590,16 @@ fn run_sweep_config(
         vector_acc.push(baseline_latency_ms, baseline_recall, 0);
 
         let t2 = Instant::now();
-        let kernel_hnsw = search(&graph, vectors_store, query, top_k, hnsw_config)
+        let kernel_hnsw = search_with_stats(&graph, vectors_store, query, top_k, hnsw_config)
             .map_err(|error| format!("kernel hnsw search [{}]: {error}", sweep.name))?;
         let kernel_hnsw_latency_ms = duration_ms(t2.elapsed());
-        let kernel_nodes = kernel_results_to_node_ids(&kernel_hnsw)?;
+        let kernel_nodes = kernel_results_to_node_ids(&kernel_hnsw.results)?;
         let kernel_recall = recall_at_k(&exact_nodes, &kernel_nodes);
-        kernel_hnsw_acc.push(kernel_hnsw_latency_ms, kernel_recall, 0);
+        kernel_hnsw_acc.push(
+            kernel_hnsw_latency_ms,
+            kernel_recall,
+            kernel_hnsw.expansions,
+        );
 
         let t3 = Instant::now();
         let dfrr_static = dfrr_search_with_strategy(
@@ -602,6 +646,7 @@ fn run_sweep_config(
 
     Ok(ConfigSummary {
         config: sweep,
+        build_ms,
         exact: exact_acc.summarize(),
         vector_main: vector_acc.summarize(),
         hnsw_kernel: kernel_hnsw_acc.summarize(),
@@ -646,7 +691,7 @@ fn build_vector_main_index(
     Ok(index)
 }
 
-fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> io::Result<(Vec<String>, CorpusStats)> {
+fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> (Vec<String>, CorpusStats) {
     let mut chunks = Vec::with_capacity(max_chunks);
     let mut stack = vec![repo_path.to_path_buf()];
 
@@ -661,12 +706,9 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> io::Result<(Vec<Stri
             break;
         }
 
-        let metadata = match fs::metadata(&path) {
-            Ok(value) => value,
-            Err(_) => {
-                files_ignored = files_ignored.saturating_add(1);
-                continue;
-            },
+        let Ok(metadata) = fs::metadata(&path) else {
+            files_ignored = files_ignored.saturating_add(1);
+            continue;
         };
 
         if metadata.is_dir() {
@@ -677,22 +719,17 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> io::Result<(Vec<Stri
             {
                 continue;
             }
-            let entries = match fs::read_dir(&path) {
-                Ok(value) => value,
-                Err(_) => {
-                    files_ignored = files_ignored.saturating_add(1);
-                    continue;
-                },
+            let Ok(entries) = fs::read_dir(&path) else {
+                files_ignored = files_ignored.saturating_add(1);
+                continue;
             };
 
             for entry in entries {
-                let entry_path = match entry {
-                    Ok(value) => value.path(),
-                    Err(_) => {
-                        files_ignored = files_ignored.saturating_add(1);
-                        continue;
-                    },
+                let Ok(dir_entry) = entry else {
+                    files_ignored = files_ignored.saturating_add(1);
+                    continue;
                 };
+                let entry_path = dir_entry.path();
                 if entry_path.is_dir() {
                     let dir_name = entry_path
                         .file_name()
@@ -739,7 +776,7 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> io::Result<(Vec<Stri
         }
     }
 
-    Ok((
+    (
         chunks,
         CorpusStats {
             files_seen,
@@ -749,13 +786,12 @@ fn read_repo_chunks(repo_path: &Path, max_chunks: usize) -> io::Result<(Vec<Stri
             words_used,
             chars_used,
         },
-    ))
+    )
 }
 
 fn is_target_file(path: &Path) -> bool {
-    let file_name = match path.file_name().and_then(|name| name.to_str()) {
-        Some(value) => value,
-        None => return false,
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
     };
     if file_name.starts_with('.') {
         return false;
@@ -790,17 +826,50 @@ fn is_target_file(path: &Path) -> bool {
     )
 }
 
+fn fisher_yates_shuffle<T>(data: &mut [T], rng: &mut Splitmix64) {
+    for i in (1..data.len()).rev() {
+        let j = rng.next_index(i + 1);
+        data.swap(i, j);
+    }
+}
+
+fn pad_with_synthetic(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
+    let mut rng = Splitmix64::new(seed ^ 0x5379_6E74_6845_7469);
+    let mut result = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut vector = Vec::with_capacity(dimension);
+        let mut norm_sq = 0.0_f32;
+        for _ in 0..dimension {
+            let value = rng.next_f32();
+            norm_sq += value * value;
+            vector.push(value);
+        }
+        if norm_sq > 0.0 {
+            let scale = norm_sq.sqrt().recip();
+            for value in &mut vector {
+                *value *= scale;
+            }
+        }
+        result.push(vector);
+    }
+    result
+}
+
 fn embed_text_to_unit_vector(text: &str, dim: usize) -> Vec<f32> {
     let mut vector = vec![0.0_f32; dim];
     for token in text.split_whitespace() {
-        let hash = hash_u64(&token);
+        let hash = hash_u64(token);
         let idx_a = usize::try_from(hash).unwrap_or(usize::MAX) % dim;
         let idx_b = usize::try_from(hash.rotate_left(17)).unwrap_or(usize::MAX) % dim;
         let sign = if hash & 1 == 0 { 1.0_f32 } else { -1.0_f32 };
         let token_len = u16::try_from(token.len()).unwrap_or(u16::MAX);
         let weight = 1.0_f32 / (1.0 + f32::from(token_len));
-        vector[idx_a] += sign * weight;
-        vector[idx_b] -= sign * weight * 0.5;
+        if let Some(va) = vector.get_mut(idx_a) {
+            *va += sign * weight;
+        }
+        if let Some(vb) = vector.get_mut(idx_b) {
+            *vb -= sign * weight * 0.5;
+        }
     }
     normalize_vector(&mut vector);
     vector
@@ -821,7 +890,10 @@ fn build_queries(
 
     for _ in 0..count {
         let idx = rng.next_index(vectors.len());
-        let mut query = vectors[idx].clone();
+        let Some(base) = vectors.get(idx) else {
+            continue;
+        };
+        let mut query = base.clone();
         if noise_scale > 0.0 {
             for value in &mut query {
                 *value += rng.next_f32() * noise_scale;
@@ -850,7 +922,9 @@ fn build_seed_centroids(
         CentroidMode::Stride => {
             for i in 0..count {
                 let idx = i.saturating_mul(vectors.len()) / count;
-                centroids.push(vectors[idx].clone());
+                if let Some(v) = vectors.get(idx) {
+                    centroids.push(v.clone());
+                }
             }
         },
         CentroidMode::RandomSample => {
@@ -858,8 +932,10 @@ fn build_seed_centroids(
             let mut used = HashSet::with_capacity(count);
             while centroids.len() < count {
                 let idx = rng.next_index(vectors.len());
-                if used.insert(idx) {
-                    centroids.push(vectors[idx].clone());
+                if used.insert(idx)
+                    && let Some(v) = vectors.get(idx)
+                {
+                    centroids.push(v.clone());
                 }
             }
         },
@@ -938,9 +1014,9 @@ fn normalize_vector(vector: &mut [f32]) {
         .iter()
         .fold(0.0_f32, |acc, value| acc + (value * value));
     if norm_sq <= 1e-12 {
-        if let Some(first) = vector.first_mut() {
+        if let Some((first, rest)) = vector.split_first_mut() {
             *first = 1.0;
-            for v in &mut vector[1..] {
+            for v in rest {
                 *v = 0.0;
             }
         }
@@ -1038,14 +1114,17 @@ fn percentile_ms(samples: &[f64], percentile: usize) -> f64 {
         return 0.0;
     }
     let mut sorted = samples.to_vec();
-    sorted.sort_by(|left, right| left.total_cmp(right));
+    sorted.sort_by(f64::total_cmp);
     let idx = if sorted.len() == 1 {
         0
     } else {
         let scale = sorted.len().saturating_sub(1);
         scale.saturating_mul(percentile).saturating_add(50) / 100
     };
-    sorted[idx.min(sorted.len().saturating_sub(1))]
+    sorted
+        .get(idx.min(sorted.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0.0)
 }
 
 fn duration_ms(duration: std::time::Duration) -> f64 {
@@ -1064,10 +1143,15 @@ fn usize_to_f64(value: usize) -> f64 {
 
 fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[ConfigSummary]) {
     println!("dfrr_hnsw compare benchmark (real codebase)");
-    println!("repo: {}", args.repo_path.display());
+    let repo_labels: Vec<_> = args
+        .repo_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    println!("repos: {}", repo_labels.join(", "));
     println!(
         "dataset_chunks: {} (target {})",
-        corpus.chunks_used, DATASET_SIZE
+        corpus.chunks_used, args.max_chunks
     );
     println!(
         "queries: {} | dim: {} | top_k: {}",
@@ -1106,20 +1190,14 @@ fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[Config
         print_algo_line("dfrr_query_aware", &summary.dfrr_query_aware);
 
         let lift = summary.dfrr_query_aware.mean_recall - summary.dfrr_static.mean_recall;
-        println!("query_aware_recall_lift_vs_static={:+.4}", lift);
+        println!("query_aware_recall_lift_vs_static={lift:+.4}");
     }
 
     let (best_name, best_recall, best_p95) = best_query_aware(summaries);
     let (lift_min, lift_max) = lift_range(summaries);
     println!();
-    println!(
-        "best_query_aware_config={} recall={:.4} p95_ms={:.3}",
-        best_name, best_recall, best_p95
-    );
-    println!(
-        "query_aware_lift_range=[{:+.4}, {:+.4}]",
-        lift_min, lift_max
-    );
+    println!("best_query_aware_config={best_name} recall={best_recall:.4} p95_ms={best_p95:.3}");
+    println!("query_aware_lift_range=[{lift_min:+.4}, {lift_max:+.4}]");
 }
 
 fn print_algo_line(name: &str, summary: &AlgoSummary) {
@@ -1134,21 +1212,21 @@ fn print_algo_line(name: &str, summary: &AlgoSummary) {
     );
 }
 
-fn centroid_mode_label(mode: CentroidMode) -> &'static str {
+const fn centroid_mode_label(mode: CentroidMode) -> &'static str {
     match mode {
         CentroidMode::Stride => "stride",
         CentroidMode::RandomSample => "random",
     }
 }
 
-fn fallback_mode_label(mode: FallbackMode) -> &'static str {
+const fn fallback_mode_label(mode: FallbackMode) -> &'static str {
     match mode {
         FallbackMode::Fixed => "fixed",
         FallbackMode::None => "none",
     }
 }
 
-fn qa_mode_label(mode: QueryAwareMode) -> &'static str {
+const fn qa_mode_label(mode: QueryAwareMode) -> &'static str {
     match mode {
         QueryAwareMode::Nearest => "nearest",
         QueryAwareMode::MultiProbe => "multiprobe",
@@ -1162,9 +1240,14 @@ fn print_json_report(
 ) -> BenchResult<()> {
     let (best_name, _, _) = best_query_aware(summaries);
     let (lift_min, lift_max) = lift_range(summaries);
+    let total_build_ms = summaries.first().map_or(0.0, |s| s.build_ms);
     let report = JsonReport {
-        repo: args.repo_path.display().to_string(),
-        dataset_size_target: DATASET_SIZE,
+        repos: args
+            .repo_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        max_chunks: args.max_chunks,
         dimension: args.dimension,
         query_count: args.query_count,
         top_k: args.top_k,
@@ -1177,6 +1260,7 @@ fn print_json_report(
         qa_min_cluster_size: args.qa_min_cluster_size,
         seed: args.seed,
         corpus: corpus.clone(),
+        build_ms: total_build_ms,
         configs: summaries.to_vec(),
         best_query_aware_config: best_name.to_string(),
         lift_min,

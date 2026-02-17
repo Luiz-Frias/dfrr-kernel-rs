@@ -551,6 +551,19 @@ pub struct SearchResult {
     pub score: f64,
 }
 
+/// Search result bundled with expansion statistics.
+///
+/// Mirrors `DfrrSearchResult` from the DFRR kernel, enabling fair
+/// hardware-independent comparisons between search algorithms using
+/// distance evaluations as the cost metric.
+#[derive(Debug, Clone)]
+pub struct SearchResultWithStats {
+    /// Top-k search results.
+    pub results: Vec<SearchResult>,
+    /// Total distance evaluations (greedy descent + base-level beam + rerank).
+    pub expansions: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     node: NodeId,
@@ -562,6 +575,7 @@ struct SearchContext<'a> {
     query_norm_squared: f64,
     deleted_bitmap: Option<&'a [u8]>,
     scratch: &'a mut [f32],
+    expansions: usize,
 }
 
 fn signature_key(
@@ -639,6 +653,28 @@ pub fn search(
     search_with_deleted_and_state(graph, vectors, query, top_k, config, None, &mut state)
 }
 
+/// Search from an entered graph, returning results bundled with expansion statistics.
+///
+/// This is the stats-instrumented variant of [`search()`]. It counts every
+/// `cosine_distance` evaluation across greedy descent, base-level beam, and
+/// optional exact rerank — enabling hardware-independent cost comparisons
+/// between search algorithms.
+pub fn search_with_stats(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+) -> Result<SearchResultWithStats, SearchError> {
+    let mut state = SearchState::new();
+    let (results, expansions) =
+        search_core(graph, vectors, query, top_k, config, None, &mut state)?;
+    Ok(SearchResultWithStats {
+        results,
+        expansions,
+    })
+}
+
 /// Search with an optional deleted-node bitmap.
 pub fn search_with_deleted(
     graph: &FlatGraph,
@@ -710,7 +746,7 @@ pub fn search_with_deleted_and_state_and_signal(
     expected: Option<&[NodeId]>,
     state: &mut SearchState,
 ) -> Result<(Vec<SearchResult>, SearchTraceSignal), SearchError> {
-    let results = search_core(graph, vectors, query, top_k, config, deleted, state)?;
+    let (results, _expansions) = search_core(graph, vectors, query, top_k, config, deleted, state)?;
     let attempts = f64::from(state.attempts_used());
     let cache_hit_rate = if state.attempts_used() == 0 { 1.0 } else { 0.0 };
     let avg_overlap = expected
@@ -727,20 +763,15 @@ pub fn search_with_deleted_and_state_and_signal(
     Ok((results, signal))
 }
 
-fn search_core(
+/// Precondition checks shared by all search paths: config, graph/vector
+/// counts, level consistency, deleted bitmap, dimension, and query norm.
+fn validate_search_preconditions<'a>(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
     query: &[f32],
-    top_k: usize,
     config: DfrrSearchConfig,
-    deleted: Option<&[u8]>,
-    state: &mut SearchState,
-) -> Result<Vec<SearchResult>, SearchError> {
-    if top_k == 0 {
-        state.reset_attempts();
-        return Ok(Vec::new());
-    }
-
+    deleted: Option<&'a [u8]>,
+) -> Result<(usize, Option<&'a [u8]>, f64), SearchError> {
     config.validate()?;
     let base = graph.level(0)?;
     let node_count = base.node_count();
@@ -757,11 +788,6 @@ fn search_core(
         });
     }
 
-    if node_count == 0 {
-        state.reset_attempts();
-        return Ok(Vec::new());
-    }
-
     validate_level_count(graph)?;
     validate_layout_nodes(graph, node_count)?;
     let deleted_bitmap = validate_deleted_bitmap(deleted, node_count)?;
@@ -773,27 +799,49 @@ fn search_core(
             found: query.len(),
         });
     }
-    if query.is_empty() {
+
+    let query_norm_squared = validate_query_vector(query)?;
+    Ok((node_count, deleted_bitmap, query_norm_squared))
+}
+
+fn search_core(
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    top_k: usize,
+    config: DfrrSearchConfig,
+    deleted: Option<&[u8]>,
+    state: &mut SearchState,
+) -> Result<(Vec<SearchResult>, usize), SearchError> {
+    if top_k == 0 || query.is_empty() {
         state.reset_attempts();
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
+    }
+
+    let (node_count, deleted_bitmap, query_norm_squared) =
+        validate_search_preconditions(graph, vectors, query, config, deleted)?;
+
+    if node_count == 0 {
+        state.reset_attempts();
+        return Ok((Vec::new(), 0));
     }
 
     state.reset_attempts();
     let query_signature_key = signature_key(graph, vectors, query, top_k, deleted, config)?;
     if let Some(cached) = state.signature_cache.get(query_signature_key, top_k) {
         state.set_attempts(0);
-        return Ok(cached);
+        return Ok((cached, 0));
     }
 
-    let query_norm_squared = validate_query_vector(query)?;
+    let expected_dimension = vectors.dimension();
     let mut scratch = vec![0.0_f32; expected_dimension];
     let mut search_context = SearchContext {
         query,
         query_norm_squared,
         deleted_bitmap,
         scratch: scratch.as_mut_slice(),
+        expansions: 0,
     };
-    let node_count = base.node_count();
     let mut current_ef = config.ef_search;
     let mut attempt: u8 = 0;
     let mut results = Vec::new();
@@ -846,7 +894,8 @@ fn search_core(
             .insert(query_signature_key, &results, top_k);
     }
     state.set_attempts(attempt);
-    Ok(results)
+    let expansions = search_context.expansions;
+    Ok((results, expansions))
 }
 
 fn search_level_greedy_and_base(
@@ -935,6 +984,7 @@ fn exact_rerank(
             search_context.query_norm_squared,
             search_context.scratch,
         )?;
+        search_context.expansions += 1;
         reranked.push(SearchResult {
             node,
             score: (1.0 - distance).max(0.0),
@@ -1082,6 +1132,7 @@ fn greedy_search_level(
             search_context.query_norm_squared,
             search_context.scratch,
         )?;
+        search_context.expansions += 1;
 
         for neighbor in layer.active_neighbors(current)? {
             if is_deleted(search_context.deleted_bitmap, neighbor)? {
@@ -1095,6 +1146,7 @@ fn greedy_search_level(
                 search_context.query_norm_squared,
                 search_context.scratch,
             )?;
+            search_context.expansions += 1;
             if compare_candidates(
                 Candidate {
                     node: neighbor,
@@ -1153,6 +1205,7 @@ fn search_base_level(
         search_context.query_norm_squared,
         search_context.scratch,
     )?;
+    search_context.expansions += 1;
     insert_ordered(
         &mut candidates,
         Candidate {
@@ -1208,6 +1261,7 @@ fn search_base_level(
                 search_context.query_norm_squared,
                 search_context.scratch,
             )?;
+            search_context.expansions += 1;
             let candidate = Candidate {
                 node: neighbor,
                 distance: candidate_distance,
@@ -1269,7 +1323,7 @@ fn compare_results(left: &SearchResult, right: &SearchResult) -> Ordering {
 mod tests {
     use super::{
         DfrrSearchConfig, SearchError, SearchPolicy, SearchPolicyPreset, SearchSignalCode,
-        SearchSignalSeverity, SearchTraceMetrics, search,
+        SearchSignalSeverity, SearchTraceMetrics, search, search_with_stats,
     };
     use crate::{DfrrConfig, Float32Vectors, build_graph};
 
@@ -1408,6 +1462,49 @@ mod tests {
 
         let ok = DfrrSearchConfig::new(1).validate();
         assert!(ok.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn p06_m1_01_search_with_stats_tracks_expansions() -> Result<(), Box<dyn std::error::Error>> {
+        let (graph, vectors) = tiny_fixture()?;
+        let query = [0.95_f32, 0.05_f32];
+
+        let stats_result =
+            search_with_stats(&graph, &vectors, &query, 2, DfrrSearchConfig::new(16))?;
+
+        assert!(!stats_result.results.is_empty(), "should find results");
+        assert!(
+            stats_result.expansions > 0,
+            "should have performed distance evaluations"
+        );
+
+        // Results should match the non-stats variant.
+        let plain_results = search(&graph, &vectors, &query, 2, DfrrSearchConfig::new(16))?;
+        assert_eq!(stats_result.results.len(), plain_results.len());
+        for (stats_item, plain_item) in stats_result.results.iter().zip(plain_results.iter()) {
+            assert_eq!(stats_item.node, plain_item.node);
+            assert!(
+                (stats_item.score - plain_item.score).abs() < 1e-9,
+                "scores should be identical"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn p06_m1_02_search_with_stats_empty_returns_zero_expansions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let graph = crate::FlatGraph::new(1, 4)?;
+        let vectors = Float32Vectors::from_f32(&Vec::<Vec<f32>>::new())?;
+        let query = [];
+
+        let stats_result =
+            search_with_stats(&graph, &vectors, &query, 3, DfrrSearchConfig::new(4))?;
+        assert!(stats_result.results.is_empty());
+        assert_eq!(stats_result.expansions, 0);
+
         Ok(())
     }
 }
