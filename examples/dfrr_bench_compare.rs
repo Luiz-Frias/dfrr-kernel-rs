@@ -7,12 +7,23 @@
 //!
 //! It reads source code from `tmp/dspy/dspy` by default, embeds up to 1,000
 //! chunks deterministically, and sweeps a small DFRR tuning grid.
+//!
+//! Embedding modes:
+//! - `onnx`: Uses the production ONNX model (all-MiniLM-L6-v2, 384-dim) for
+//!   neural embeddings that produce smooth manifolds. This is the default when
+//!   the model directory exists.
+//! - `hash`: Uses a deterministic hash-based bag-of-words projector (192-dim).
+//!   Fast but produces scattered point clouds that systematically disadvantage
+//!   HNSW's greedy descent.
 
+use semantic_code_adapters::embedding::onnx::{OnnxEmbedding, OnnxEmbeddingConfig};
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
     Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
     RankIndex, SearchResult, build_graph, dfrr_search_with_strategy, search_with_stats,
 };
+use semantic_code_ports::embedding::{EmbedBatchRequest, EmbeddingPort};
+use semantic_code_shared::RequestContext;
 use semantic_code_vector::{HnswParams, VectorIndex, VectorMatch, VectorRecord};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -32,6 +43,14 @@ const DEFAULT_TOP_K: usize = 10;
 const DEFAULT_QUERY_NOISE: f32 = 0.0;
 const DEFAULT_SEED: u64 = 0xD5A9_24F1_72B3_6C8D;
 const DEFAULT_REPO_PATH: &str = "tmp/dspy/dspy";
+const DEFAULT_ONNX_MODEL_DIR: &str = ".context/models/onnx/Xenova-all-MiniLM-L6-v2";
+const DEFAULT_EMBED_BATCH_SIZE: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbedMode {
+    Onnx,
+    Hash,
+}
 
 #[derive(Debug, Clone)]
 struct BenchArgs {
@@ -49,6 +68,9 @@ struct BenchArgs {
     qa_min_cluster_size: usize,
     seed: u64,
     json: bool,
+    onnx_model_dir: Option<PathBuf>,
+    embed_mode: EmbedMode,
+    embed_batch_size: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +223,7 @@ struct JsonReport {
     repos: Vec<String>,
     max_chunks: usize,
     dimension: usize,
+    embed_mode: String,
     query_count: usize,
     top_k: usize,
     query_noise: f32,
@@ -271,7 +294,15 @@ fn main() {
 }
 
 fn run() -> BenchResult<()> {
-    let args = parse_args()?;
+    let mut args = parse_args()?;
+
+    eprintln!(
+        "embed_mode: {} | model_dir: {}",
+        embed_mode_label(args.embed_mode),
+        args.onnx_model_dir
+            .as_deref()
+            .map_or("<none>".to_string(), |p| p.display().to_string()),
+    );
 
     // Read chunks from all repos, sorted by path for determinism.
     let mut all_chunks = Vec::new();
@@ -312,15 +343,30 @@ fn run() -> BenchResult<()> {
     let real_count = all_chunks.len().min(args.max_chunks);
     all_chunks.truncate(real_count);
 
-    // Embed real chunks.
-    let mut vectors: Vec<Vec<f32>> = all_chunks
-        .iter()
-        .map(|chunk| embed_text_to_unit_vector(chunk, args.dimension))
-        .collect();
+    // Embed real chunks using the selected strategy.
+    let mut vectors = match args.embed_mode {
+        EmbedMode::Onnx => embed_chunks_onnx(&all_chunks, &args)?,
+        EmbedMode::Hash => all_chunks
+            .iter()
+            .map(|chunk| embed_text_to_unit_vector(chunk, args.dimension))
+            .collect(),
+    };
+    // Update dimension from actual vectors (ONNX auto-detects from model).
+    if let Some(first) = vectors.first() {
+        args.dimension = first.len();
+    }
 
-    // Pad with synthetic random unit vectors if max_chunks > real_count.
+    // Pad with synthetic vectors if max_chunks > real_count.
     if args.max_chunks > real_count {
-        let synthetic = pad_with_synthetic(args.max_chunks - real_count, args.dimension, args.seed);
+        let needed = args.max_chunks - real_count;
+        let synthetic = match args.embed_mode {
+            EmbedMode::Onnx => {
+                // Embed synthetic text through ONNX to keep distribution consistent.
+                let synthetic_texts = generate_synthetic_texts(&all_chunks, needed, args.seed);
+                embed_chunks_onnx(&synthetic_texts, &args)?
+            },
+            EmbedMode::Hash => pad_with_synthetic(needed, args.dimension, args.seed),
+        };
         vectors.extend(synthetic);
     }
 
@@ -420,6 +466,9 @@ fn parse_args() -> BenchResult<BenchArgs> {
     let mut qa_min_cluster_size = 64usize;
     let mut seed = DEFAULT_SEED;
     let mut json = false;
+    let mut onnx_model_dir: Option<PathBuf> = None;
+    let mut embed_mode_explicit: Option<EmbedMode> = None;
+    let mut embed_batch_size = DEFAULT_EMBED_BATCH_SIZE;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -479,6 +528,23 @@ fn parse_args() -> BenchResult<BenchArgs> {
                     .parse()
                     .map_err(|_| "invalid --seed value".to_string())?;
             },
+            "--onnx-model-dir" => {
+                onnx_model_dir = Some(PathBuf::from(next_arg_value(
+                    &mut args,
+                    "--onnx-model-dir",
+                )?));
+            },
+            "--embed-mode" => {
+                embed_mode_explicit =
+                    Some(match next_arg_value(&mut args, "--embed-mode")?.as_str() {
+                        "onnx" => EmbedMode::Onnx,
+                        "hash" => EmbedMode::Hash,
+                        _ => return Err("--embed-mode must be one of: onnx, hash".to_string()),
+                    });
+            },
+            "--embed-batch-size" => {
+                embed_batch_size = parse_usize_arg(&mut args, "--embed-batch-size", 1)?;
+            },
             "--json" => json = true,
             "--help" | "-h" => {
                 print_usage();
@@ -491,6 +557,30 @@ fn parse_args() -> BenchResult<BenchArgs> {
     if repo_paths.is_empty() {
         repo_paths.push(PathBuf::from(DEFAULT_REPO_PATH));
     }
+
+    // Resolve ONNX model directory: CLI flag > env var > default path.
+    if onnx_model_dir.is_none() {
+        if let Ok(env_dir) = env::var("SCA_EMBEDDING_ONNX_MODEL_DIR") {
+            if !env_dir.is_empty() {
+                onnx_model_dir = Some(PathBuf::from(env_dir));
+            }
+        }
+    }
+    if onnx_model_dir.is_none() {
+        let default = PathBuf::from(DEFAULT_ONNX_MODEL_DIR);
+        if default.is_dir() {
+            onnx_model_dir = Some(default);
+        }
+    }
+
+    // Resolve embed mode: explicit flag > auto-detect from model dir availability.
+    let embed_mode = embed_mode_explicit.unwrap_or_else(|| {
+        if onnx_model_dir.as_ref().is_some_and(|dir| dir.is_dir()) {
+            EmbedMode::Onnx
+        } else {
+            EmbedMode::Hash
+        }
+    });
 
     Ok(BenchArgs {
         repo_paths,
@@ -507,26 +597,33 @@ fn parse_args() -> BenchResult<BenchArgs> {
         qa_min_cluster_size,
         seed,
         json,
+        onnx_model_dir,
+        embed_mode,
+        embed_batch_size,
     })
 }
 
 fn print_usage() {
     println!(
         "dfrr_bench_compare.rs -- real-corpus benchmark matrix\n\
-        --repo <path>      codebase root (repeatable, comma-separated; default: tmp/dspy/dspy)\n\
-        --max-chunks <n>   target corpus size; pads with synthetic if real < n (default: 1000)\n\
-        --dim <n>          vector dimension (default: 192)\n\
-        --queries <n>      query count (default: 200)\n\
-        --top-k <n>        top-k for recall and latency (default: 10)\n\
-        --query-noise <f>  query perturbation in [0,1] (default: 0.0)\n\
-        --cluster-count <n> centroid/rank clusters (default: 8)\n\
+        --repo <path>        codebase root (repeatable, comma-separated; default: tmp/dspy/dspy)\n\
+        --max-chunks <n>     target corpus size; pads with synthetic if real < n (default: 1000)\n\
+        --dim <n>            vector dimension (default: 192 for hash, auto-detected for onnx)\n\
+        --queries <n>        query count (default: 200)\n\
+        --top-k <n>          top-k for recall and latency (default: 10)\n\
+        --query-noise <f>    query perturbation in [0,1] (default: 0.0)\n\
+        --cluster-count <n>  centroid/rank clusters (default: 8)\n\
         --centroid-mode <stride|random> centroid initialization (default: stride)\n\
         --fallback <fixed|none> query-aware routing fallback (default: fixed)\n\
         --qa-mode <nearest|multiprobe> query-aware routing strategy (default: nearest)\n\
         --qa-probe-count <n> probed centroids for multiprobe (default: 3)\n\
         --qa-min-cluster-size <n> minimum accepted cluster size in multiprobe (default: 64)\n\
-        --seed <u64>       deterministic seed (default: 15401181094845556365)\n\
-        --json             emit machine-readable JSON report"
+        --seed <u64>         deterministic seed (default: 15401181094845556365)\n\
+        --json               emit machine-readable JSON report\n\
+        --onnx-model-dir <path> ONNX model directory (default: env SCA_EMBEDDING_ONNX_MODEL_DIR,\n\
+                             then .context/models/onnx/Xenova-all-MiniLM-L6-v2)\n\
+        --embed-mode <onnx|hash> embedding strategy (default: onnx if model dir exists, else hash)\n\
+        --embed-batch-size <n> batch size for ONNX embedding (default: 64)"
     );
 }
 
@@ -831,6 +928,101 @@ fn fisher_yates_shuffle<T>(data: &mut [T], rng: &mut Splitmix64) {
         let j = rng.next_index(i + 1);
         data.swap(i, j);
     }
+}
+
+const fn embed_mode_label(mode: EmbedMode) -> &'static str {
+    match mode {
+        EmbedMode::Onnx => "onnx",
+        EmbedMode::Hash => "hash",
+    }
+}
+
+fn embed_chunks_onnx(chunks: &[String], args: &BenchArgs) -> BenchResult<Vec<Vec<f32>>> {
+    let model_dir = args
+        .onnx_model_dir
+        .as_ref()
+        .ok_or_else(|| "ONNX model directory not set (use --onnx-model-dir or set SCA_EMBEDDING_ONNX_MODEL_DIR)".to_string())?;
+
+    eprintln!("Initializing ONNX model from {}...", model_dir.display());
+
+    let config = OnnxEmbeddingConfig::new(model_dir.clone());
+    let embedder =
+        OnnxEmbedding::new(&config).map_err(|error| format!("ONNX model init failed: {error}"))?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("tokio runtime init failed: {error}"))?;
+
+    let ctx = RequestContext::new_request();
+    let batch_size = args.embed_batch_size.max(1);
+    let total_batches = chunks.len().div_ceil(batch_size);
+    let mut all_vectors: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
+
+    for (batch_idx, batch_chunks) in chunks.chunks(batch_size).enumerate() {
+        eprint!(
+            "\rEmbedding batch {}/{}...",
+            batch_idx.saturating_add(1),
+            total_batches
+        );
+
+        let texts: Vec<Box<str>> = batch_chunks
+            .iter()
+            .map(|chunk| chunk.clone().into_boxed_str())
+            .collect();
+
+        let request = EmbedBatchRequest { texts };
+        let embeddings = runtime
+            .block_on(embedder.embed_batch(&ctx, request))
+            .map_err(|error| format!("ONNX embed_batch failed: {error}"))?;
+
+        for embedding in embeddings {
+            all_vectors.push(embedding.as_slice().to_vec());
+        }
+    }
+
+    eprintln!(
+        "\rEmbedded {} chunks via ONNX ({} dims)    ",
+        all_vectors.len(),
+        all_vectors.first().map_or(0, Vec::len),
+    );
+
+    Ok(all_vectors)
+}
+
+fn generate_synthetic_texts(real_chunks: &[String], count: usize, seed: u64) -> Vec<String> {
+    // Collect all tokens from real chunks into a pool.
+    let mut token_pool: Vec<&str> = Vec::new();
+    for chunk in real_chunks {
+        for token in chunk.split_whitespace() {
+            token_pool.push(token);
+        }
+    }
+    if token_pool.is_empty() {
+        // Fallback: generate trivially distinct texts.
+        return (0..count).map(|i| format!("synthetic token {i}")).collect();
+    }
+
+    let mut rng = Splitmix64::new(seed ^ 0x5379_6E74_5478_7473);
+    let mut synthetic = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        // Each synthetic text is 8..24 tokens randomly sampled from the pool.
+        let token_count = 8 + rng.next_index(17); // 8..24
+        let mut line = String::with_capacity(token_count * 8);
+        for j in 0..token_count {
+            if j > 0 {
+                line.push(' ');
+            }
+            let idx = rng.next_index(token_pool.len());
+            if let Some(token) = token_pool.get(idx) {
+                line.push_str(token);
+            }
+        }
+        synthetic.push(line);
+    }
+
+    synthetic
 }
 
 fn pad_with_synthetic(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>> {
@@ -1154,8 +1346,11 @@ fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[Config
         corpus.chunks_used, args.max_chunks
     );
     println!(
-        "queries: {} | dim: {} | top_k: {}",
-        args.query_count, args.dimension, args.top_k
+        "queries: {} | dim: {} | top_k: {} | embed_mode: {}",
+        args.query_count,
+        args.dimension,
+        args.top_k,
+        embed_mode_label(args.embed_mode)
     );
     println!(
         "query_noise: {:.4} | cluster_count: {} | centroid_mode: {} | fallback: {} | qa_mode: {} | qa_probe_count: {} | qa_min_cluster_size: {} | seed: {}",
@@ -1249,6 +1444,7 @@ fn print_json_report(
             .collect(),
         max_chunks: args.max_chunks,
         dimension: args.dimension,
+        embed_mode: embed_mode_label(args.embed_mode).to_string(),
         query_count: args.query_count,
         top_k: args.top_k,
         query_noise: args.query_noise,
