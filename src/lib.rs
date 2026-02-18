@@ -36,7 +36,10 @@ pub use dfrr::pivots::{PivotConfig, choose_pivots, seed_frontier, select_descent
 pub use dfrr::rank::{
     ClusterAssignment, ClusterId, QueryCentroid, QueryRankStrategy, RankIndex, resolve_cluster,
 };
-pub use dfrr::search::{DfrrLoopConfig, DfrrSearchResult, dfrr_search, dfrr_search_with_strategy};
+pub use dfrr::search::{
+    C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT, DfrrLoopConfig, DfrrSearchResult,
+    c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
+};
 pub use errors::{
     BuildError, DfrrConfigError, FrontierError, GraphError, IndexStateError, PivotError,
     RankIndexError, SearchError, SnapshotError, VectorStoreError,

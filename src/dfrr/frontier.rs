@@ -24,6 +24,8 @@ use crate::errors::FrontierError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 /// Configuration for the bucketed frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,13 +81,98 @@ pub struct FrontierEntry {
     pub raw_distance: f32,
 }
 
+/// Heap-backed storage for one frontier bucket.
+#[derive(Debug, Default)]
+struct FrontierBucket {
+    heap: BinaryHeap<Reverse<FrontierHeapEntry>>,
+}
+
+impl FrontierBucket {
+    fn push(&mut self, entry: FrontierEntry) {
+        self.heap.push(Reverse(FrontierHeapEntry::new(entry)));
+    }
+
+    fn pop_smallest(&mut self) -> Option<FrontierEntry> {
+        self.heap.pop().map(|entry| entry.0.into_frontier_entry())
+    }
+
+    fn peek_smallest(&self) -> Option<FrontierEntry> {
+        self.heap.peek().map(|entry| entry.0.into_frontier_entry())
+    }
+
+    fn len(&self) -> usize {
+        self.heap.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    fn drain_sorted(&mut self) -> Vec<FrontierEntry> {
+        let mut drained = Vec::with_capacity(self.heap.len());
+        while let Some(entry) = self.pop_smallest() {
+            drained.push(entry);
+        }
+        drained
+    }
+
+    fn rebuild_from_sorted(&mut self, entries: Vec<FrontierEntry>) {
+        self.heap.clear();
+        self.heap.reserve(entries.len());
+        for entry in entries {
+            self.push(entry);
+        }
+    }
+}
+
+/// Heap entry for deterministic per-bucket ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrontierHeapEntry {
+    rank: OrderedFloat<f32>,
+    node: NodeId,
+    raw_distance: OrderedFloat<f32>,
+}
+
+impl FrontierHeapEntry {
+    const fn new(entry: FrontierEntry) -> Self {
+        Self {
+            rank: OrderedFloat(entry.rank),
+            node: entry.node,
+            raw_distance: OrderedFloat(entry.raw_distance),
+        }
+    }
+
+    fn into_frontier_entry(self) -> FrontierEntry {
+        FrontierEntry {
+            node: self.node,
+            rank: self.rank.into_inner(),
+            raw_distance: self.raw_distance.into_inner(),
+        }
+    }
+}
+
+impl Ord for FrontierHeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank
+            .cmp(&other.rank)
+            .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| self.raw_distance.cmp(&other.raw_distance))
+    }
+}
+
+impl PartialOrd for FrontierHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Bucketed frontier for DFRR search with rank-percentile bands.
 #[derive(Debug)]
 pub struct BucketedFrontier {
     /// Configuration.
     config: FrontierConfig,
-    /// Buckets: each holds entries sorted by rank, then by node id.
-    buckets: Vec<Vec<FrontierEntry>>,
+    /// Buckets: each is a min-heap ordered by rank, then node id.
+    buckets: Vec<FrontierBucket>,
     /// Whether each bucket is marked complete.
     complete: Vec<bool>,
     /// Total entry count across all buckets.
@@ -103,7 +190,9 @@ impl BucketedFrontier {
         let bucket_count = config.bucket_count;
         Ok(Self {
             config,
-            buckets: (0..bucket_count).map(|_| Vec::new()).collect(),
+            buckets: (0..bucket_count)
+                .map(|_| FrontierBucket::default())
+                .collect(),
             complete: vec![false; bucket_count],
             total_count: 0,
         })
@@ -139,11 +228,8 @@ impl BucketedFrontier {
             raw_distance,
         };
 
-        // Insert in sorted order: by rank ascending, then by node id ascending.
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-            let pos =
-                bucket.partition_point(|e| compare_entries(e, &entry) == std::cmp::Ordering::Less);
-            bucket.insert(pos, entry);
+            bucket.push(entry);
             self.total_count += 1;
         }
     }
@@ -158,15 +244,19 @@ impl BucketedFrontier {
 
         for idx in 0..self.buckets.len() {
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
-            let is_empty = self.buckets.get(idx).is_some_and(Vec::is_empty);
+            let is_empty = self.buckets.get(idx).is_none_or(FrontierBucket::is_empty);
             if is_complete || is_empty {
                 continue;
             }
 
             if let Some(bucket) = self.buckets.get_mut(idx) {
                 let drain_count = pull_count.min(bucket.len());
-                pulled.extend(bucket.drain(..drain_count));
-                self.total_count = self.total_count.saturating_sub(pulled.len());
+                for _ in 0..drain_count {
+                    if let Some(entry) = bucket.pop_smallest() {
+                        pulled.push(entry);
+                    }
+                }
+                self.total_count = self.total_count.saturating_sub(drain_count);
             }
             break;
         }
@@ -197,15 +287,17 @@ impl BucketedFrontier {
             let too_large = self
                 .buckets
                 .get(idx)
-                .is_some_and(|b| b.len() > self.config.split_threshold);
+                .is_some_and(|bucket| bucket.len() > self.config.split_threshold);
 
             if is_complete || !too_large {
                 continue;
             }
 
             if let Some(bucket) = self.buckets.get_mut(idx) {
-                let mid = bucket.len() / 2;
-                let overflow = bucket.split_off(mid);
+                let mut sorted = bucket.drain_sorted();
+                let mid = sorted.len() / 2;
+                let overflow = sorted.split_off(mid);
+                bucket.rebuild_from_sorted(sorted);
                 overflows.push((idx, overflow));
             }
         }
@@ -220,14 +312,15 @@ impl BucketedFrontier {
             if target_idx < self.buckets.len() {
                 if let Some(target) = self.buckets.get_mut(target_idx) {
                     for entry in overflow {
-                        let pos = target.partition_point(|e| {
-                            compare_entries(e, &entry) == std::cmp::Ordering::Less
-                        });
-                        target.insert(pos, entry);
+                        target.push(entry);
                     }
                 }
             } else {
-                self.buckets.push(overflow);
+                let mut bucket = FrontierBucket::default();
+                for entry in overflow {
+                    bucket.push(entry);
+                }
+                self.buckets.push(bucket);
                 self.complete.push(false);
             }
         }
@@ -268,7 +361,7 @@ impl BucketedFrontier {
             let should_complete = self
                 .buckets
                 .get(idx)
-                .and_then(|bucket| bucket.first())
+                .and_then(FrontierBucket::peek_smallest)
                 .is_some_and(|first| first.rank > best_rank);
 
             if should_complete {
@@ -305,7 +398,7 @@ impl BucketedFrontier {
     /// Return the number of entries in each bucket.
     #[must_use]
     pub fn bucket_sizes(&self) -> Vec<usize> {
-        self.buckets.iter().map(Vec::len).collect()
+        self.buckets.iter().map(FrontierBucket::len).collect()
     }
 
     /// Number of buckets (may grow after `median_split`).
@@ -336,13 +429,6 @@ impl BucketedFrontier {
         let idx = (clamped * current_count as f32) as usize;
         idx.min(current_count.saturating_sub(1))
     }
-}
-
-/// Deterministic entry comparison: rank ascending, then node id ascending.
-fn compare_entries(left: &FrontierEntry, right: &FrontierEntry) -> std::cmp::Ordering {
-    OrderedFloat(left.rank)
-        .cmp(&OrderedFloat(right.rank))
-        .then_with(|| left.node.as_u32().cmp(&right.node.as_u32()))
 }
 
 // ---------------------------------------------------------------------------

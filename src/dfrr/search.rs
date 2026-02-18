@@ -32,7 +32,8 @@ use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, btree_set};
+use std::marker::PhantomData;
 
 /// Configuration for the DFRR search loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,23 +68,361 @@ pub struct DfrrSearchResult {
     pub expansions: usize,
 }
 
+/// C1 trigger threshold: materialization share inside DFRR search (% of samples).
+pub const C1_MATERIALIZATION_TRIGGER_PCT: f64 = 3.0;
+/// C1 trigger threshold: allocation share inside DFRR search (% of samples).
+pub const C1_ALLOCATION_TRIGGER_PCT: f64 = 1.0;
+
+/// Return whether the borrowing refactor gate should run for C1.
+///
+/// The trigger is considered passed when either materialization overhead or
+/// allocation overhead exceeds its configured threshold.
+#[must_use]
+pub fn c1_borrowing_trigger_passed(materialization_pct: f64, allocation_pct: f64) -> bool {
+    materialization_pct >= C1_MATERIALIZATION_TRIGGER_PCT
+        || allocation_pct >= C1_ALLOCATION_TRIGGER_PCT
+}
+
 /// Mutable search state shared across levels.
 struct SearchState {
     visited: Vec<bool>,
-    best_results: Vec<ScoredCandidate>,
+    best_results: BestCandidates,
     total_expansions: usize,
     scratch: Vec<f32>,
     query_norm_sq: f32,
-    /// Beam width: `max(ef_search, top_k)`. Controls how many candidates
-    /// are tracked during search for recall tuning.
-    beam_width: usize,
 }
 
-/// Internal scored candidate for result tracking.
-#[derive(Debug, Clone, Copy)]
-struct ScoredCandidate {
+/// Deterministic candidate key (distance, then node id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidateKey {
+    distance: OrderedFloat<f32>,
     node: NodeId,
-    distance: f32,
+}
+
+impl CandidateKey {
+    const fn new(node: NodeId, distance: f32) -> Self {
+        Self {
+            distance: OrderedFloat(distance),
+            node,
+        }
+    }
+}
+
+/// Lending view over a candidate entry.
+#[derive(Debug, Clone, Copy)]
+struct CandidateView<'a> {
+    key: &'a CandidateKey,
+}
+
+impl CandidateView<'_> {
+    const fn node(self) -> NodeId {
+        self.key.node
+    }
+
+    fn distance(self) -> f32 {
+        self.key.distance.into_inner()
+    }
+}
+
+/// GAT-based lending iterator surface for candidate containers.
+trait CandidateViewLending {
+    type Iter<'a>: Iterator<Item = CandidateView<'a>> + 'a
+    where
+        Self: 'a;
+
+    fn candidate_views(&self) -> Self::Iter<'_>;
+}
+
+/// Iterator backing for `BestCandidates` lending views.
+struct BestCandidateIter<'a> {
+    inner: btree_set::Iter<'a, CandidateKey>,
+}
+
+impl<'a> Iterator for BestCandidateIter<'a> {
+    type Item = CandidateView<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|key| CandidateView { key })
+    }
+}
+
+/// Bounded, deduplicated candidate store with deterministic ordering.
+#[derive(Debug, Clone)]
+struct BestCandidates {
+    max_size: usize,
+    ordered: BTreeSet<CandidateKey>,
+    by_node: HashMap<NodeId, OrderedFloat<f32>>,
+}
+
+impl BestCandidates {
+    fn new(max_size: usize) -> Self {
+        Self {
+            max_size,
+            ordered: BTreeSet::new(),
+            by_node: HashMap::with_capacity(max_size),
+        }
+    }
+
+    fn insert(&mut self, node: NodeId, distance: f32) {
+        let candidate = CandidateKey::new(node, distance);
+        if let Some(existing) = self.by_node.get(&node) {
+            if *existing <= candidate.distance {
+                return;
+            }
+            let stale = CandidateKey {
+                node,
+                distance: *existing,
+            };
+            self.ordered.remove(&stale);
+        }
+
+        self.by_node.insert(node, candidate.distance);
+        self.ordered.insert(candidate);
+
+        while self.ordered.len() > self.max_size {
+            if let Some(worst) = self.ordered.pop_last() {
+                self.by_node.remove(&worst.node);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn best_distance(&self) -> Option<f32> {
+        self.ordered
+            .first()
+            .map(|candidate| candidate.distance.into_inner())
+    }
+}
+
+impl CandidateViewLending for BestCandidates {
+    type Iter<'a>
+        = BestCandidateIter<'a>
+    where
+        Self: 'a;
+
+    fn candidate_views(&self) -> Self::Iter<'_> {
+        BestCandidateIter {
+            inner: self.ordered.iter(),
+        }
+    }
+}
+
+struct QueryClusterUnset;
+struct QueryClusterSet(ClusterId);
+struct BeamWidthUnset;
+struct BeamWidthSet(usize);
+struct ReadyToSearch;
+struct ReadyToRerank;
+
+struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
+    graph: &'a FlatGraph,
+    vectors: &'a V,
+    query: &'a [f32],
+    top_k: usize,
+    rank_index: &'a RankIndex,
+    rank_strategy: QueryRankStrategy,
+    config: DfrrLoopConfig,
+    query_norm_sq: f32,
+    cluster_state: ClusterState,
+    beam_state: BeamState,
+}
+
+struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
+    graph: &'a FlatGraph,
+    vectors: &'a V,
+    query: &'a [f32],
+    top_k: usize,
+    rank_index: &'a RankIndex,
+    config: DfrrLoopConfig,
+    query_cluster: ClusterId,
+    pivots: Vec<NodeId>,
+    state: SearchState,
+    _phase: PhantomData<Phase>,
+}
+
+impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUnset> {
+    fn new(
+        graph: &'a FlatGraph,
+        vectors: &'a V,
+        query: &'a [f32],
+        top_k: usize,
+        rank_index: &'a RankIndex,
+        rank_strategy: QueryRankStrategy,
+        config: DfrrLoopConfig,
+    ) -> Result<Self, SearchError> {
+        let dim = vectors.dimension();
+        if query.len() != dim {
+            return Err(SearchError::DimensionMismatch {
+                expected: dim,
+                found: query.len(),
+            });
+        }
+
+        let query_norm_sq = validate_query(query)?;
+        let level_count = graph.level_count();
+        if level_count == 0 {
+            return Err(SearchError::MissingEnterpoint);
+        }
+
+        let base = graph.level(0)?;
+        if base.node_count() != vectors.len() {
+            return Err(SearchError::GraphVectorCountMismatch {
+                graph_nodes: base.node_count_u32()?,
+                vector_nodes: vectors.len().try_into().map_err(|_| {
+                    SearchError::CapacityOverflow {
+                        context: "vector count conversion",
+                        value: vectors.len(),
+                    }
+                })?,
+            });
+        }
+
+        Ok(Self {
+            graph,
+            vectors,
+            query,
+            top_k,
+            rank_index,
+            rank_strategy,
+            config,
+            query_norm_sq,
+            cluster_state: QueryClusterUnset,
+            beam_state: BeamWidthUnset,
+        })
+    }
+}
+
+impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamState> {
+    fn resolve_query_cluster(
+        self,
+    ) -> Result<SearchPlanBuilder<'a, V, QueryClusterSet, BeamState>, SearchError> {
+        let query_cluster = self
+            .rank_index
+            .resolve_cluster_for_query(self.query, self.rank_strategy)
+            .map_err(rank_index_to_search_error)?;
+        Ok(SearchPlanBuilder {
+            graph: self.graph,
+            vectors: self.vectors,
+            query: self.query,
+            top_k: self.top_k,
+            rank_index: self.rank_index,
+            rank_strategy: self.rank_strategy,
+            config: self.config,
+            query_norm_sq: self.query_norm_sq,
+            cluster_state: QueryClusterSet(query_cluster),
+            beam_state: self.beam_state,
+        })
+    }
+}
+
+impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, BeamWidthUnset> {
+    fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
+        let beam_width = (self.config.ef_search as usize).max(self.top_k);
+        SearchPlanBuilder {
+            graph: self.graph,
+            vectors: self.vectors,
+            query: self.query,
+            top_k: self.top_k,
+            rank_index: self.rank_index,
+            rank_strategy: self.rank_strategy,
+            config: self.config,
+            query_norm_sq: self.query_norm_sq,
+            cluster_state: self.cluster_state,
+            beam_state: BeamWidthSet(beam_width),
+        }
+    }
+}
+
+impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
+    fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
+        let level_count = self.graph.level_count();
+        let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
+            SearchError::CapacityOverflow {
+                context: "level count conversion",
+                value: level_count,
+            }
+        })?;
+
+        let pivots = choose_pivots(
+            self.query,
+            self.graph,
+            self.vectors,
+            top_level,
+            self.config.pivots,
+        )
+        .map_err(pivot_to_search_error)?;
+
+        let state = SearchState {
+            visited: vec![false; self.vectors.len()],
+            best_results: BestCandidates::new(self.beam_state.0),
+            total_expansions: 0,
+            scratch: vec![0.0_f32; self.vectors.dimension()],
+            query_norm_sq: self.query_norm_sq,
+        };
+
+        Ok(DfrrSearchPlan {
+            graph: self.graph,
+            vectors: self.vectors,
+            query: self.query,
+            top_k: self.top_k,
+            rank_index: self.rank_index,
+            config: self.config,
+            query_cluster: self.cluster_state.0,
+            pivots,
+            state,
+            _phase: PhantomData,
+        })
+    }
+}
+
+impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
+    fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
+        let level_count = self.graph.level_count();
+        let mut pivots = self.pivots;
+
+        for level_idx in (0..level_count).rev() {
+            let level = u8::try_from(level_idx).map_err(|_| SearchError::CapacityOverflow {
+                context: "level index conversion",
+                value: level_idx,
+            })?;
+            pivots = search_level(
+                self.graph,
+                self.vectors,
+                self.query,
+                &pivots,
+                level,
+                self.rank_index,
+                self.query_cluster,
+                &self.config,
+                &mut self.state,
+            )?;
+        }
+
+        self.pivots = pivots;
+        Ok(DfrrSearchPlan {
+            graph: self.graph,
+            vectors: self.vectors,
+            query: self.query,
+            top_k: self.top_k,
+            rank_index: self.rank_index,
+            config: self.config,
+            query_cluster: self.query_cluster,
+            pivots: self.pivots,
+            state: self.state,
+            _phase: PhantomData,
+        })
+    }
+}
+
+impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
+    fn finalize(self) -> DfrrSearchResult {
+        finalize_results(
+            &self.state.best_results,
+            self.top_k,
+            self.state.total_expansions,
+        )
+    }
 }
 
 /// Run the DFRR search loop on a built HNSW graph.
@@ -130,85 +469,21 @@ pub fn dfrr_search_with_strategy(
         });
     }
 
-    let dim = vectors.dimension();
-    if query.len() != dim {
-        return Err(SearchError::DimensionMismatch {
-            expected: dim,
-            found: query.len(),
-        });
-    }
-
-    let query_norm_sq = validate_query(query)?;
-    let query_cluster = rank_index
-        .resolve_cluster_for_query(query, rank_strategy)
-        .map_err(rank_index_to_search_error)?;
-    let level_count = graph.level_count();
-    if level_count == 0 {
-        return Err(SearchError::MissingEnterpoint);
-    }
-
-    let base = graph.level(0)?;
-    let base_node_count = base.node_count();
-    if base_node_count != vectors.len() {
-        return Err(SearchError::GraphVectorCountMismatch {
-            graph_nodes: base.node_count_u32()?,
-            vector_nodes: vectors
-                .len()
-                .try_into()
-                .map_err(|_| SearchError::CapacityOverflow {
-                    context: "vector count conversion",
-                    value: vectors.len(),
-                })?,
-        });
-    }
-
-    let top_level =
-        u8::try_from(level_count.saturating_sub(1)).map_err(|_| SearchError::CapacityOverflow {
-            context: "level count conversion",
-            value: level_count,
-        })?;
-
-    let mut pivots = choose_pivots(query, graph, vectors, top_level, config.pivots)
-        .map_err(pivot_to_search_error)?;
-
-    // Beam width: ef_search controls how many candidates we track during
-    // search, while top_k is how many we return. The beam must be at least
-    // top_k but should respect ef_search for tunable recall.
-    // Note: u32-to-usize never truncates on 32-bit+ targets.
-    let beam_width = (config.ef_search as usize).max(top_k);
-
-    let mut state = SearchState {
-        visited: vec![false; vectors.len()],
-        best_results: Vec::with_capacity(beam_width),
-        total_expansions: 0,
-        scratch: vec![0.0_f32; dim],
-        query_norm_sq,
-        beam_width,
-    };
-
-    for level_idx in (0..level_count).rev() {
-        let level = u8::try_from(level_idx).map_err(|_| SearchError::CapacityOverflow {
-            context: "level index conversion",
-            value: level_idx,
-        })?;
-        pivots = search_level(
-            graph,
-            vectors,
-            query,
-            &pivots,
-            level,
-            rank_index,
-            query_cluster,
-            &config,
-            &mut state,
-        )?;
-    }
-
-    Ok(finalize_results(
-        &state.best_results,
+    let plan = SearchPlanBuilder::new(
+        graph,
+        vectors,
+        query,
         top_k,
-        state.total_expansions,
-    ))
+        rank_index,
+        rank_strategy,
+        config,
+    )?
+    .resolve_query_cluster()?
+    .with_beam_width()
+    .build()?
+    .run_search()?;
+
+    Ok(plan.finalize())
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
@@ -255,11 +530,11 @@ fn search_level(
     // Select descent pivots for next level.
     let remaining = frontier.pull_small(config.pivots.pivot_count * 2);
     let mut descent_entries = remaining;
-    for candidate in &state.best_results {
+    for candidate in state.best_results.candidate_views() {
         descent_entries.push(FrontierEntry {
-            node: candidate.node,
-            rank: rank_to_percentile(candidate.distance, rank_index, query_cluster)?,
-            raw_distance: candidate.distance,
+            node: candidate.node(),
+            rank: rank_to_percentile(candidate.distance(), rank_index, query_cluster)?,
+            raw_distance: candidate.distance(),
         });
     }
 
@@ -301,7 +576,7 @@ fn seed_from_pivots(
             if let Some(v) = state.visited.get_mut(pivot_idx) {
                 *v = true;
             }
-            insert_candidate(&mut state.best_results, pivot, distance, state.beam_width);
+            state.best_results.insert(pivot, distance);
         }
     }
     Ok(())
@@ -353,12 +628,7 @@ fn expand_level(
 
                 let rank = rank_to_percentile(distance, rank_index, query_cluster)?;
                 frontier.push_with_rank(neighbor, distance, rank);
-                insert_candidate(
-                    &mut state.best_results,
-                    neighbor,
-                    distance,
-                    state.beam_width,
-                );
+                state.best_results.insert(neighbor, distance);
             }
         }
 
@@ -366,8 +636,8 @@ fn expand_level(
             frontier.median_split();
         }
 
-        if let Some(best) = state.best_results.first() {
-            let best_rank = rank_to_percentile(best.distance, rank_index, query_cluster)?;
+        if let Some(best_distance) = state.best_results.best_distance() {
+            let best_rank = rank_to_percentile(best_distance, rank_index, query_cluster)?;
             frontier.prune_complete(best_rank);
         }
     }
@@ -377,76 +647,22 @@ fn expand_level(
 
 /// Convert best candidates to final `DfrrSearchResult`.
 fn finalize_results(
-    best_results: &[ScoredCandidate],
+    best_results: &BestCandidates,
     top_k: usize,
     expansions: usize,
 ) -> DfrrSearchResult {
-    let mut sorted: Vec<_> = best_results.to_vec();
-    sorted.sort_by(|a, b| {
-        OrderedFloat(a.distance)
-            .cmp(&OrderedFloat(b.distance))
-            .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
-    });
-
-    let mut seen_nodes = HashSet::with_capacity(top_k.min(sorted.len()));
-    let results: Vec<SearchResult> = sorted
-        .iter()
-        .filter_map(|c| {
-            if seen_nodes.insert(c.node) {
-                Some(SearchResult {
-                    node: c.node,
-                    score: (1.0 - f64::from(c.distance)).max(0.0),
-                })
-            } else {
-                None
-            }
-        })
+    let results: Vec<SearchResult> = best_results
+        .candidate_views()
         .take(top_k)
+        .map(|candidate| SearchResult {
+            node: candidate.node(),
+            score: (1.0 - f64::from(candidate.distance())).max(0.0),
+        })
         .collect();
 
     DfrrSearchResult {
         results,
         expansions,
-    }
-}
-
-/// Insert a candidate into the best-results list, keeping it sorted, bounded,
-/// and **deduplicated by `NodeId`**.
-///
-/// If `node` already exists in `results`:
-/// - Update its distance only if the new distance is strictly better (lower).
-/// - Otherwise, skip the insertion entirely.
-///
-/// This prevents the same node from appearing multiple times (e.g., when a
-/// pivot is re-seeded across levels), which would crowd out distinct neighbors
-/// and degrade top-k recall.
-fn insert_candidate(
-    results: &mut Vec<ScoredCandidate>,
-    node: NodeId,
-    distance: f32,
-    max_size: usize,
-) {
-    // Check for existing entry with the same node.
-    if let Some(existing_pos) = results.iter().position(|c| c.node == node) {
-        let existing = results.get(existing_pos).map(|c| c.distance);
-        if existing.is_some_and(|d| d <= distance) {
-            // Already have this node with equal or better distance — skip.
-            return;
-        }
-        // Remove the stale entry; we'll re-insert at the correct sorted position.
-        results.remove(existing_pos);
-    }
-
-    let candidate = ScoredCandidate { node, distance };
-    let pos = results.partition_point(|existing| {
-        OrderedFloat(existing.distance)
-            .cmp(&OrderedFloat(distance))
-            .then_with(|| existing.node.as_u32().cmp(&node.as_u32()))
-            != std::cmp::Ordering::Greater
-    });
-    results.insert(pos, candidate);
-    if results.len() > max_size {
-        results.pop();
     }
 }
 
@@ -697,6 +913,14 @@ mod tests {
     }
 
     #[test]
+    fn c1_trigger_thresholds_are_enforced() {
+        assert!(c1_borrowing_trigger_passed(44.2, 4.5));
+        assert!(c1_borrowing_trigger_passed(3.0, 0.1));
+        assert!(c1_borrowing_trigger_passed(0.5, 1.0));
+        assert!(!c1_borrowing_trigger_passed(2.9, 0.9));
+    }
+
+    #[test]
     fn empty_graph_returns_empty() {
         let graph = FlatGraph::new(1, 4).unwrap();
         let vectors = Float32Vectors::from_f32(&Vec::<Vec<f32>>::new()).unwrap();
@@ -778,32 +1002,27 @@ mod tests {
     }
 
     #[test]
-    fn insert_candidate_deduplicates_node() {
-        let mut best_results = Vec::new();
+    fn best_candidates_deduplicates_node() {
+        let mut best_results = BestCandidates::new(8);
         let node = make_node(0);
-        insert_candidate(&mut best_results, node, 0.1, 8);
-        insert_candidate(&mut best_results, node, 0.1, 8);
-        assert_eq!(best_results.len(), 1, "duplicate node should be ignored");
+        best_results.insert(node, 0.1);
+        best_results.insert(node, 0.1);
+
+        let nodes = best_results
+            .candidate_views()
+            .map(|candidate| candidate.node().as_u32())
+            .collect::<Vec<_>>();
+        assert_eq!(nodes, vec![0], "duplicate node should be ignored");
     }
 
     #[test]
-    fn finalize_results_deduplicates_nodes() {
+    fn finalize_results_returns_sorted_unique_nodes() {
         let node0 = make_node(0);
         let node2 = make_node(2);
-        let best_results = vec![
-            ScoredCandidate {
-                node: node0,
-                distance: 0.01,
-            },
-            ScoredCandidate {
-                node: node0,
-                distance: 0.01,
-            },
-            ScoredCandidate {
-                node: node2,
-                distance: 0.05,
-            },
-        ];
+        let mut best_results = BestCandidates::new(8);
+        best_results.insert(node2, 0.05);
+        best_results.insert(node0, 0.01);
+        best_results.insert(node0, 0.01);
 
         let finalized = finalize_results(&best_results, 2, 3);
         let nodes: Vec<u32> = finalized.results.iter().map(|r| r.node.as_u32()).collect();
@@ -811,6 +1030,49 @@ mod tests {
             nodes,
             vec![0, 2],
             "final results should contain unique nodes"
+        );
+    }
+
+    #[test]
+    fn best_candidates_enforces_capacity_and_ordering() {
+        let mut best_results = BestCandidates::new(2);
+        best_results.insert(make_node(3), 0.3);
+        best_results.insert(make_node(1), 0.1);
+        best_results.insert(make_node(2), 0.2);
+
+        let nodes = best_results
+            .candidate_views()
+            .map(|candidate| candidate.node().as_u32())
+            .collect::<Vec<_>>();
+        assert_eq!(nodes, vec![1, 2], "worst candidate should be evicted");
+    }
+
+    #[test]
+    fn typestate_builder_executes_search_then_finalize() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let strategy = QueryRankStrategy::StaticCluster { cluster_id: c0 };
+        let config = DfrrLoopConfig::default();
+
+        let builder =
+            SearchPlanBuilder::new(&graph, &vectors, &query, 2, &rank_index, strategy, config)
+                .unwrap_or_else(|error| panic!("builder creation failed: {error:?}"));
+
+        let builder = builder
+            .resolve_query_cluster()
+            .unwrap_or_else(|error| panic!("cluster routing failed: {error:?}"));
+        let builder = builder.with_beam_width();
+        let plan = builder
+            .build()
+            .unwrap_or_else(|error| panic!("plan build failed: {error:?}"));
+        let plan = plan
+            .run_search()
+            .unwrap_or_else(|error| panic!("search execution failed: {error:?}"));
+        let result = plan.finalize();
+
+        assert!(
+            !result.results.is_empty(),
+            "typestate pipeline should return results"
         );
     }
 }
