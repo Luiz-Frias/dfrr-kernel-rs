@@ -27,8 +27,8 @@ use semantic_code_ports::embedding::{EmbedBatchRequest, EmbeddingPort};
 use semantic_code_shared::RequestContext;
 use semantic_code_vector::{HnswParams, VectorIndex, VectorMatch, VectorRecord};
 use serde::Serialize;
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -439,29 +439,86 @@ fn run() -> BenchResult<()> {
         args.max_chunks,
     );
 
+    // Phase 1.5: Golden seeding — pin chunks from golden target files so
+    // they're always present regardless of proportional sampling budget.
+    // This guarantees golden query evaluation has target chunks at every N.
+    let golden_target_files = load_golden_target_files(&args);
+    let mut pinned_chunks: Vec<Chunk> = Vec::new();
+    const MAX_PINNED_PER_FILE: usize = 10;
+
+    if !golden_target_files.is_empty() {
+        let mut file_pin_counts: HashMap<String, usize> = HashMap::new();
+
+        for (_, chunks, _) in &mut repo_pools {
+            // Sort for deterministic pinning selection.
+            chunks.sort_by(|a, b| a.text.cmp(&b.text));
+
+            let old = chunks.drain(..).collect::<Vec<_>>();
+            let mut rest = Vec::with_capacity(old.len());
+
+            for chunk in old {
+                let is_target = golden_target_files
+                    .iter()
+                    .any(|target| chunk.file_path.ends_with(target.as_str()));
+                if is_target {
+                    let count = file_pin_counts.entry(chunk.file_path.clone()).or_insert(0);
+                    if *count < MAX_PINNED_PER_FILE {
+                        *count += 1;
+                        pinned_chunks.push(chunk);
+                        continue;
+                    }
+                }
+                rest.push(chunk);
+            }
+
+            *chunks = rest;
+        }
+
+        // Cap total pinned at budget.
+        if pinned_chunks.len() > args.max_chunks {
+            pinned_chunks.truncate(args.max_chunks);
+        }
+
+        let unique_files = file_pin_counts.len();
+        eprintln!(
+            "Golden seeding: pinned {} chunks from {} target files (budget remaining: {})",
+            pinned_chunks.len(),
+            unique_files,
+            args.max_chunks.saturating_sub(pinned_chunks.len()),
+        );
+    }
+
+    let pinned_count = pinned_chunks.len();
+    let proportional_budget = args.max_chunks.saturating_sub(pinned_count);
+
     // Phase 2: Proportional sampling — each repo contributes in proportion
-    // to its share of the total corpus, ensuring consistent composition
-    // across different N values.
+    // to its share of the remaining pool, after golden seeding extraction.
+    let remaining_pool_total: usize = repo_pools.iter().map(|(_, c, _)| c.len()).sum();
     let mut rng = Splitmix64::new(args.seed ^ 0x4265_6E63_685F_5368);
     let mut all_chunks: Vec<Chunk> = Vec::with_capacity(args.max_chunks);
 
-    for (repo_name, mut chunks, _stats) in repo_pools {
-        let proportion = chunks.len() as f64 / grand_total_lines as f64;
-        let repo_quota = (proportion * args.max_chunks as f64).round() as usize;
-        let take = repo_quota.min(chunks.len());
+    // Start with guaranteed golden chunks.
+    all_chunks.extend(pinned_chunks);
 
-        // Deterministic sort by text, then shuffle within repo, then take quota.
-        chunks.sort_by(|a, b| a.text.cmp(&b.text));
-        fisher_yates_shuffle(&mut chunks, &mut rng);
-        chunks.truncate(take);
-        eprintln!(
-            "  sampling {}: {}/{} ({:.1}%)",
-            repo_name,
-            take,
-            chunks.len() + (repo_quota.saturating_sub(take)),
-            proportion * 100.0
-        );
-        all_chunks.extend(chunks);
+    if proportional_budget > 0 && remaining_pool_total > 0 {
+        for (repo_name, mut chunks, _stats) in repo_pools {
+            let proportion = chunks.len() as f64 / remaining_pool_total as f64;
+            let repo_quota = (proportion * proportional_budget as f64).round() as usize;
+            let take = repo_quota.min(chunks.len());
+
+            // Deterministic sort by text, then shuffle within repo, then take quota.
+            chunks.sort_by(|a, b| a.text.cmp(&b.text));
+            fisher_yates_shuffle(&mut chunks, &mut rng);
+            chunks.truncate(take);
+            eprintln!(
+                "  sampling {}: {}/{} ({:.1}%)",
+                repo_name,
+                take,
+                chunks.len() + (repo_quota.saturating_sub(take)),
+                proportion * 100.0
+            );
+            all_chunks.extend(chunks);
+        }
     }
 
     // Final shuffle of the combined pool.
@@ -1328,6 +1385,36 @@ fn pad_with_synthetic(count: usize, dimension: usize, seed: u64) -> Vec<Vec<f32>
 }
 
 // ─── Golden query loading and evaluation ────────────────────────────
+
+/// Extract unique golden target file paths from the golden queries JSON.
+/// Used for guaranteed seeding before proportional sampling — ensures
+/// chunks from these files are always present in the corpus.
+fn load_golden_target_files(args: &BenchArgs) -> HashSet<String> {
+    let Some(path) = &args.golden_queries_path else {
+        return HashSet::new();
+    };
+    let Ok(json_str) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+        return HashSet::new();
+    };
+    let Some(repos) = parsed.get("repos").and_then(|v| v.as_object()) else {
+        return HashSet::new();
+    };
+
+    let mut target_files = HashSet::new();
+    for (_repo_name, repo_val) in repos {
+        if let Some(queries) = repo_val.get("queries").and_then(|v| v.as_array()) {
+            for query in queries {
+                if let Some(file) = query.get("expected_file").and_then(|v| v.as_str()) {
+                    target_files.insert(file.to_string());
+                }
+            }
+        }
+    }
+    target_files
+}
 
 /// Holds embedded golden queries ready for evaluation.
 struct GoldenData {
