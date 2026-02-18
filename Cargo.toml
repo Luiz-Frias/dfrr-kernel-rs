@@ -28,3 +28,4 @@ semantic-code-adapters = { workspace = true, features = ["onnx"] }
 semantic-code-ports.workspace = true
 semantic-code-testkit.workspace = true
 tempfile = "3"
+trybuild = "1.0.98"

@@ -1,0 +1,8 @@
+error[E0599]: no method named `finalize` found for struct `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan<'a, V, semantic_code_dfrr_hnsw::dfrr::search::ReadyToSearch>` in the current scope
+ --> tests/ui/typestate_fail_finalize_before_search.rs:7:18
+  |
+7 |     let _ = plan.finalize();
+  |                  ^^^^^^^^ method not found in `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan<'a, V, semantic_code_dfrr_hnsw::dfrr::search::ReadyToSearch>`
+  |
+  = note: the method was found for
+          - `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan<'_, V, semantic_code_dfrr_hnsw::dfrr::search::ReadyToRerank>`

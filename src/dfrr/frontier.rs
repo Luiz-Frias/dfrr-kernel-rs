@@ -25,7 +25,7 @@ use crate::types::NodeId;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Configuration for the bucketed frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,43 +85,32 @@ pub struct FrontierEntry {
 #[derive(Debug, Default)]
 struct FrontierBucket {
     heap: BinaryHeap<Reverse<FrontierHeapEntry>>,
+    live_len: usize,
 }
 
 impl FrontierBucket {
-    fn push(&mut self, entry: FrontierEntry) {
-        self.heap.push(Reverse(FrontierHeapEntry::new(entry)));
+    fn push_heap_entry(&mut self, entry: FrontierHeapEntry) {
+        self.heap.push(Reverse(entry));
     }
 
-    fn pop_smallest(&mut self) -> Option<FrontierEntry> {
-        self.heap.pop().map(|entry| entry.0.into_frontier_entry())
+    fn pop_heap_entry(&mut self) -> Option<FrontierHeapEntry> {
+        self.heap.pop().map(|entry| entry.0)
     }
 
-    fn peek_smallest(&self) -> Option<FrontierEntry> {
-        self.heap.peek().map(|entry| entry.0.into_frontier_entry())
+    fn peek_heap_entry(&self) -> Option<&FrontierHeapEntry> {
+        self.heap.peek().map(|entry| &entry.0)
     }
 
-    fn len(&self) -> usize {
-        self.heap.len()
+    const fn len(&self) -> usize {
+        self.live_len
     }
 
-    fn is_empty(&self) -> bool {
-        self.heap.is_empty()
+    const fn is_empty(&self) -> bool {
+        self.live_len == 0
     }
 
-    fn drain_sorted(&mut self) -> Vec<FrontierEntry> {
-        let mut drained = Vec::with_capacity(self.heap.len());
-        while let Some(entry) = self.pop_smallest() {
-            drained.push(entry);
-        }
-        drained
-    }
-
-    fn rebuild_from_sorted(&mut self, entries: Vec<FrontierEntry>) {
-        self.heap.clear();
-        self.heap.reserve(entries.len());
-        for entry in entries {
-            self.push(entry);
-        }
+    fn stale_len(&self) -> usize {
+        self.heap.len().saturating_sub(self.live_len)
     }
 }
 
@@ -131,14 +120,16 @@ struct FrontierHeapEntry {
     rank: OrderedFloat<f32>,
     node: NodeId,
     raw_distance: OrderedFloat<f32>,
+    generation: u64,
 }
 
 impl FrontierHeapEntry {
-    const fn new(entry: FrontierEntry) -> Self {
+    const fn new(node: NodeId, rank: f32, raw_distance: f32, generation: u64) -> Self {
         Self {
-            rank: OrderedFloat(entry.rank),
-            node: entry.node,
-            raw_distance: OrderedFloat(entry.raw_distance),
+            rank: OrderedFloat(rank),
+            node,
+            raw_distance: OrderedFloat(raw_distance),
+            generation,
         }
     }
 
@@ -157,6 +148,7 @@ impl Ord for FrontierHeapEntry {
             .cmp(&other.rank)
             .then_with(|| self.node.cmp(&other.node))
             .then_with(|| self.raw_distance.cmp(&other.raw_distance))
+            .then_with(|| self.generation.cmp(&other.generation))
     }
 }
 
@@ -164,6 +156,15 @@ impl PartialOrd for FrontierHeapEntry {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Latest live slot for a node currently tracked by the frontier.
+#[derive(Debug, Clone, Copy)]
+struct FrontierSlot {
+    bucket_idx: usize,
+    generation: u64,
+    rank: OrderedFloat<f32>,
+    raw_distance: OrderedFloat<f32>,
 }
 
 /// Bucketed frontier for DFRR search with rank-percentile bands.
@@ -175,8 +176,10 @@ pub struct BucketedFrontier {
     buckets: Vec<FrontierBucket>,
     /// Whether each bucket is marked complete.
     complete: Vec<bool>,
-    /// Total entry count across all buckets.
-    total_count: usize,
+    /// Latest live slot per node for dedupe + lazy invalidation.
+    slots: HashMap<NodeId, FrontierSlot>,
+    /// Monotonic generation counter for slot replacement.
+    next_generation: u64,
 }
 
 impl BucketedFrontier {
@@ -194,7 +197,8 @@ impl BucketedFrontier {
                 .map(|_| FrontierBucket::default())
                 .collect(),
             complete: vec![false; bucket_count],
-            total_count: 0,
+            slots: HashMap::new(),
+            next_generation: 1,
         })
     }
 
@@ -222,15 +226,160 @@ impl BucketedFrontier {
         if self.complete.get(bucket_idx).copied().unwrap_or(true) {
             return;
         }
-        let entry = FrontierEntry {
-            node,
-            rank,
-            raw_distance,
-        };
+        let rank_ord = OrderedFloat(rank);
+        let distance_ord = OrderedFloat(raw_distance);
+        let maybe_existing = self.slots.get(&node).copied();
+
+        if let Some(existing) = maybe_existing {
+            let improves = rank_ord < existing.rank
+                || (rank_ord == existing.rank && distance_ord < existing.raw_distance);
+            if !improves {
+                return;
+            }
+            if let Some(bucket) = self.buckets.get_mut(existing.bucket_idx) {
+                bucket.live_len = bucket.live_len.saturating_sub(1);
+            }
+        }
+
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
 
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-            bucket.push(entry);
-            self.total_count += 1;
+            bucket.push_heap_entry(FrontierHeapEntry::new(node, rank, raw_distance, generation));
+            bucket.live_len += 1;
+        }
+        self.slots.insert(
+            node,
+            FrontierSlot {
+                bucket_idx,
+                generation,
+                rank: rank_ord,
+                raw_distance: distance_ord,
+            },
+        );
+    }
+
+    fn is_entry_live_for_bucket(&self, bucket_idx: usize, entry: &FrontierHeapEntry) -> bool {
+        self.slots.get(&entry.node).is_some_and(|slot| {
+            slot.bucket_idx == bucket_idx && slot.generation == entry.generation
+        })
+    }
+
+    fn discard_stale_heads(&mut self, bucket_idx: usize) {
+        loop {
+            let stale_head = self
+                .buckets
+                .get(bucket_idx)
+                .and_then(FrontierBucket::peek_heap_entry)
+                .is_some_and(|entry| !self.is_entry_live_for_bucket(bucket_idx, entry));
+            if !stale_head {
+                break;
+            }
+            if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                let _ = bucket.pop_heap_entry();
+            }
+        }
+    }
+
+    fn pop_smallest_live(&mut self, bucket_idx: usize) -> Option<FrontierEntry> {
+        loop {
+            self.discard_stale_heads(bucket_idx);
+            let popped = self
+                .buckets
+                .get_mut(bucket_idx)
+                .and_then(FrontierBucket::pop_heap_entry);
+            let entry = popped?;
+            if self.is_entry_live_for_bucket(bucket_idx, &entry) {
+                let _ = self.slots.remove(&entry.node);
+                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                    bucket.live_len = bucket.live_len.saturating_sub(1);
+                }
+                return Some(entry.into_frontier_entry());
+            }
+        }
+    }
+
+    fn peek_smallest_live_rank(&mut self, bucket_idx: usize) -> Option<f32> {
+        self.discard_stale_heads(bucket_idx);
+        self.buckets
+            .get(bucket_idx)
+            .and_then(FrontierBucket::peek_heap_entry)
+            .map(|entry| entry.rank.into_inner())
+    }
+
+    fn clear_bucket(&mut self, bucket_idx: usize) {
+        loop {
+            let popped = self
+                .buckets
+                .get_mut(bucket_idx)
+                .and_then(FrontierBucket::pop_heap_entry);
+            let Some(entry) = popped else {
+                break;
+            };
+            if self.is_entry_live_for_bucket(bucket_idx, &entry) {
+                let _ = self.slots.remove(&entry.node);
+            }
+        }
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.live_len = 0;
+        }
+    }
+
+    fn compact_bucket_if_needed(&mut self, bucket_idx: usize) {
+        const MIN_STALE_TO_COMPACT: usize = 64;
+
+        let should_compact = self.buckets.get(bucket_idx).is_some_and(|bucket| {
+            let stale = bucket.stale_len();
+            stale >= MIN_STALE_TO_COMPACT && stale > bucket.live_len
+        });
+        if !should_compact {
+            return;
+        }
+
+        let mut live_entries = Vec::new();
+        loop {
+            let popped = self
+                .buckets
+                .get_mut(bucket_idx)
+                .and_then(FrontierBucket::pop_heap_entry);
+            let Some(entry) = popped else {
+                break;
+            };
+            if self.is_entry_live_for_bucket(bucket_idx, &entry) {
+                live_entries.push(entry);
+            }
+        }
+
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.live_len = 0;
+            bucket.heap.reserve(live_entries.len());
+            for entry in live_entries {
+                bucket.push_heap_entry(entry);
+                bucket.live_len += 1;
+            }
+        }
+    }
+
+    fn shift_slots_after_insert(&mut self, inserted_idx: usize) {
+        for slot in self.slots.values_mut() {
+            if slot.bucket_idx >= inserted_idx {
+                slot.bucket_idx += 1;
+            }
+        }
+    }
+
+    fn requeue_live_entry(&mut self, bucket_idx: usize, entry: FrontierHeapEntry) {
+        if let Some(slot) = self.slots.get_mut(&entry.node)
+            && slot.generation == entry.generation
+        {
+            slot.bucket_idx = bucket_idx;
+        }
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.push_heap_entry(entry);
+            bucket.live_len += 1;
         }
     }
 
@@ -249,15 +398,15 @@ impl BucketedFrontier {
                 continue;
             }
 
-            if let Some(bucket) = self.buckets.get_mut(idx) {
-                let drain_count = pull_count.min(bucket.len());
-                for _ in 0..drain_count {
-                    if let Some(entry) = bucket.pop_smallest() {
-                        pulled.push(entry);
-                    }
+            for _ in 0..pull_count {
+                let entry = self.pop_smallest_live(idx);
+                if let Some(entry) = entry {
+                    pulled.push(entry);
+                } else {
+                    break;
                 }
-                self.total_count = self.total_count.saturating_sub(drain_count);
             }
+            self.compact_bucket_if_needed(idx);
             break;
         }
 
@@ -280,7 +429,6 @@ impl BucketedFrontier {
     /// a new bucket is appended.
     pub fn median_split(&mut self) {
         let bucket_count = self.buckets.len();
-        let mut overflows: Vec<(usize, Vec<FrontierEntry>)> = Vec::new();
 
         for idx in 0..bucket_count {
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
@@ -293,35 +441,65 @@ impl BucketedFrontier {
                 continue;
             }
 
-            if let Some(bucket) = self.buckets.get_mut(idx) {
-                let mut sorted = bucket.drain_sorted();
-                let mid = sorted.len() / 2;
-                let overflow = sorted.split_off(mid);
-                bucket.rebuild_from_sorted(sorted);
-                overflows.push((idx, overflow));
+            let mut live_entries = Vec::new();
+            loop {
+                let popped = self
+                    .buckets
+                    .get_mut(idx)
+                    .and_then(FrontierBucket::pop_heap_entry);
+                let Some(entry) = popped else {
+                    break;
+                };
+                if self.is_entry_live_for_bucket(idx, &entry) {
+                    live_entries.push(entry);
+                }
             }
-        }
+            if let Some(bucket) = self.buckets.get_mut(idx) {
+                bucket.live_len = 0;
+            }
 
-        for (source_idx, overflow) in overflows {
-            let mut target_idx = source_idx + 1;
+            if live_entries.len() <= self.config.split_threshold {
+                for entry in live_entries {
+                    self.requeue_live_entry(idx, entry);
+                }
+                continue;
+            }
+
+            live_entries.sort_by(|left, right| {
+                left.rank
+                    .cmp(&right.rank)
+                    .then_with(|| left.node.cmp(&right.node))
+                    .then_with(|| left.raw_distance.cmp(&right.raw_distance))
+            });
+            let split_at = live_entries.len() / 2;
+
+            let mut target_idx = idx + 1;
             while target_idx < self.buckets.len()
                 && self.complete.get(target_idx).copied().unwrap_or(false)
             {
                 target_idx += 1;
             }
-            if target_idx < self.buckets.len() {
-                if let Some(target) = self.buckets.get_mut(target_idx) {
-                    for entry in overflow {
-                        target.push(entry);
-                    }
+
+            if target_idx >= self.buckets.len() {
+                self.buckets.insert(target_idx, FrontierBucket::default());
+                self.complete.insert(target_idx, false);
+                self.shift_slots_after_insert(target_idx);
+            }
+
+            let target_complete = self.complete.get(target_idx).copied().unwrap_or(true);
+            if target_complete {
+                for entry in live_entries {
+                    self.requeue_live_entry(idx, entry);
                 }
-            } else {
-                let mut bucket = FrontierBucket::default();
-                for entry in overflow {
-                    bucket.push(entry);
-                }
-                self.buckets.push(bucket);
-                self.complete.push(false);
+                continue;
+            }
+
+            let high_entries = live_entries.split_off(split_at);
+            for entry in live_entries {
+                self.requeue_live_entry(idx, entry);
+            }
+            for entry in high_entries {
+                self.requeue_live_entry(target_idx, entry);
             }
         }
     }
@@ -330,6 +508,10 @@ impl BucketedFrontier {
     ///
     /// Complete buckets are skipped by `pull_small`.
     pub fn mark_complete(&mut self, bucket_idx: usize) {
+        if bucket_idx >= self.buckets.len() {
+            return;
+        }
+        self.clear_bucket(bucket_idx);
         if let Some(flag) = self.complete.get_mut(bucket_idx) {
             *flag = true;
         }
@@ -359,16 +541,11 @@ impl BucketedFrontier {
             }
 
             let should_complete = self
-                .buckets
-                .get(idx)
-                .and_then(FrontierBucket::peek_smallest)
-                .is_some_and(|first| first.rank > best_rank);
+                .peek_smallest_live_rank(idx)
+                .is_some_and(|rank| rank > best_rank);
 
             if should_complete {
-                self.complete
-                    .get_mut(idx)
-                    .iter_mut()
-                    .for_each(|flag| **flag = true);
+                self.mark_complete(idx);
             }
         }
     }
@@ -376,23 +553,13 @@ impl BucketedFrontier {
     /// Total number of entries in non-complete buckets.
     #[must_use]
     pub fn len(&self) -> usize {
-        let complete_bucket_entries = self
-            .buckets
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| self.complete.get(*idx).copied().unwrap_or(true))
-            .map(|(_, bucket)| bucket.len())
-            .sum::<usize>();
-        self.total_count.saturating_sub(complete_bucket_entries)
+        self.slots.len()
     }
 
     /// Whether the frontier is empty (all buckets empty or complete).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buckets.iter().enumerate().all(|(idx, bucket)| {
-            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
-            is_complete || bucket.is_empty()
-        })
+        self.slots.is_empty()
     }
 
     /// Return the number of entries in each bucket.
@@ -519,6 +686,45 @@ mod tests {
         assert_eq!(pulled.len(), 2);
         assert_eq!(pulled.first().map(|e| e.node), Some(make_node(0)));
         assert_eq!(pulled.get(1).map(|e| e.node), Some(make_node(1)));
+    }
+
+    #[test]
+    fn push_with_rank_replaces_stale_node_entry() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+        let node = make_node(7);
+
+        frontier.push_with_rank(node, 0.9, 0.90);
+        frontier.push_with_rank(node, 0.7, 0.70);
+        frontier.push_with_rank(node, 0.1, 0.10);
+
+        let pulled = frontier.pull_small(8);
+        assert_eq!(pulled.len(), 1, "node updates must deduplicate in frontier");
+        assert_eq!(pulled.first().map(|entry| entry.node), Some(node));
+        assert_eq!(
+            pulled.first().map(|entry| entry.rank),
+            Some(0.10),
+            "frontier must keep newest/best entry only"
+        );
+        assert!(frontier.is_empty());
+    }
+
+    #[test]
+    fn stale_entries_are_ignored_during_pull() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+        let node_a = make_node(1);
+        let node_b = make_node(2);
+
+        frontier.push_with_rank(node_a, 0.9, 0.90);
+        frontier.push_with_rank(node_a, 0.05, 0.05);
+        frontier.push_with_rank(node_b, 0.10, 0.10);
+
+        let pulled = frontier.pull_small(4);
+        let nodes = pulled
+            .iter()
+            .map(|entry| entry.node.as_u32())
+            .collect::<Vec<_>>();
+        assert_eq!(nodes, vec![1, 2], "stale node_a entry must not be returned");
+        assert_eq!(frontier.len(), 0);
     }
 
     // P05.M2.11 — median_split reduces bucket size

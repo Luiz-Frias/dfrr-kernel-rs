@@ -208,14 +208,28 @@ impl CandidateViewLending for BestCandidates {
     }
 }
 
-struct QueryClusterUnset;
-struct QueryClusterSet(ClusterId);
-struct BeamWidthUnset;
-struct BeamWidthSet(usize);
-struct ReadyToSearch;
-struct ReadyToRerank;
+/// Typestate marker: query cluster has not been resolved yet.
+#[doc(hidden)]
+pub struct QueryClusterUnset;
+/// Typestate marker: query cluster is resolved.
+#[doc(hidden)]
+pub struct QueryClusterSet(pub(crate) ClusterId);
+/// Typestate marker: beam width has not been computed yet.
+#[doc(hidden)]
+pub struct BeamWidthUnset;
+/// Typestate marker: beam width is computed and fixed.
+#[doc(hidden)]
+pub struct BeamWidthSet(pub(crate) usize);
+/// Typestate marker: plan is fully configured and ready to search.
+#[doc(hidden)]
+pub struct ReadyToSearch;
+/// Typestate marker: search phase is complete and plan is ready to finalize.
+#[doc(hidden)]
+pub struct ReadyToRerank;
 
-struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
+/// Internal DFRR typestate builder for C1 compile-time transition checks.
+#[doc(hidden)]
+pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     query: &'a [f32],
@@ -228,7 +242,9 @@ struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
     beam_state: BeamState,
 }
 
-struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
+/// Internal DFRR typestate search plan.
+#[doc(hidden)]
+pub struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     query: &'a [f32],
@@ -242,7 +258,8 @@ struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
 }
 
 impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUnset> {
-    fn new(
+    /// Create a typestate builder with validated graph/query/vector preconditions.
+    pub fn new(
         graph: &'a FlatGraph,
         vectors: &'a V,
         query: &'a [f32],
@@ -294,7 +311,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
 }
 
 impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamState> {
-    fn resolve_query_cluster(
+    /// Resolve query cluster according to the selected rank strategy.
+    pub fn resolve_query_cluster(
         self,
     ) -> Result<SearchPlanBuilder<'a, V, QueryClusterSet, BeamState>, SearchError> {
         let query_cluster = self
@@ -317,7 +335,8 @@ impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, 
 }
 
 impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, BeamWidthUnset> {
-    fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
+    /// Compute and lock beam width for this search plan.
+    pub fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
         let beam_width = (self.config.ef_search as usize).max(self.top_k);
         SearchPlanBuilder {
             graph: self.graph,
@@ -335,7 +354,8 @@ impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, Be
 }
 
 impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
-    fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
+    /// Build a fully configured search plan.
+    pub fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
         let level_count = self.graph.level_count();
         let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
             SearchError::CapacityOverflow {
@@ -377,7 +397,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
 }
 
 impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
-    fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
+    /// Execute DFRR search and transition plan into rerank/finalize phase.
+    pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
         let level_count = self.graph.level_count();
         let mut pivots = self.pivots;
 
@@ -416,7 +437,8 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
 }
 
 impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
-    fn finalize(self) -> DfrrSearchResult {
+    /// Finalize plan into outward-facing search results.
+    pub fn finalize(self) -> DfrrSearchResult {
         finalize_results(
             &self.state.best_results,
             self.top_k,

@@ -1,0 +1,8 @@
+error[E0599]: no method named `run_search` found for struct `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan<'a, V, semantic_code_dfrr_hnsw::dfrr::search::ReadyToRerank>` in the current scope
+ --> tests/ui/typestate_fail_run_after_rerank.rs:7:18
+  |
+7 |     let _ = plan.run_search();
+  |                  ^^^^^^^^^^ method not found in `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan<'a, V, semantic_code_dfrr_hnsw::dfrr::search::ReadyToRerank>`
+  |
+  = note: the method was found for
+          - `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan<'a, V, semantic_code_dfrr_hnsw::dfrr::search::ReadyToSearch>`
