@@ -27,6 +27,7 @@ use crate::dfrr::distance::cosine_distance_from_components;
 use crate::errors::RankIndexError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -178,13 +179,41 @@ impl From<ClusterId> for u32 {
 /// Each cluster maintains a sorted map from distance to node ids. At query time,
 /// a raw distance is converted to a percentile rank in `[0.0, 1.0]` by counting
 /// the fraction of entries strictly below that distance.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RankIndex {
     /// Per-cluster sorted distance maps.
     clusters: HashMap<ClusterId, ClusterDistribution>,
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
     centroids: HashMap<ClusterId, Vec<f32>>,
+}
+
+// Custom Deserialize: rebuild precomputed CDFs from the BTreeMap distances
+// after deserialization, since the `cdf` field is `#[serde(skip)]`.
+impl<'de> Deserialize<'de> for RankIndex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RankIndexRaw {
+            clusters: HashMap<ClusterId, ClusterDistribution>,
+            #[serde(default)]
+            centroids: HashMap<ClusterId, Vec<f32>>,
+        }
+
+        let mut raw = RankIndexRaw::deserialize(deserializer)?;
+
+        // Rebuild CDFs that were skipped during deserialization.
+        for dist in raw.clusters.values_mut() {
+            dist.rebuild_cdf();
+        }
+
+        Ok(Self {
+            clusters: raw.clusters,
+            centroids: raw.centroids,
+        })
+    }
 }
 
 /// Sorted distance distribution for a single cluster.
@@ -194,6 +223,28 @@ struct ClusterDistribution {
     distances: BTreeMap<OrderedFloat<f32>, Vec<NodeId>>,
     /// Total number of nodes in this cluster (cached for fast percentile math).
     total_nodes: usize,
+    /// Precomputed CDF for O(log K) binary-search percentile lookups.
+    ///
+    /// Each entry: `(distance_threshold, cumulative_node_count_at_or_below)`.
+    /// Sorted ascending by distance. Derived from `distances` `BTreeMap` at build
+    /// time and after deserialization — never serialized.
+    #[serde(skip)]
+    cdf: Vec<(f32, usize)>,
+}
+
+impl ClusterDistribution {
+    /// Rebuild the cumulative distribution array from the sorted `distances` map.
+    ///
+    /// Must be called after constructing or deserializing a `ClusterDistribution`.
+    fn rebuild_cdf(&mut self) {
+        self.cdf.clear();
+        self.cdf.reserve(self.distances.len());
+        let mut running = 0_usize;
+        for (dist, nodes) in &self.distances {
+            running = running.saturating_add(nodes.len());
+            self.cdf.push((dist.into_inner(), running));
+        }
+    }
 }
 
 /// Assignment of a node to a cluster with a precomputed distance.
@@ -439,6 +490,7 @@ impl RankIndex {
                 .or_insert_with(|| ClusterDistribution {
                     distances: BTreeMap::new(),
                     total_nodes: 0,
+                    cdf: Vec::new(),
                 });
 
             dist.distances
@@ -446,6 +498,11 @@ impl RankIndex {
                 .or_default()
                 .push(assignment.node);
             dist.total_nodes += 1;
+        }
+
+        // Precompute CDFs for O(log K) percentile_rank lookups.
+        for dist in clusters.values_mut() {
+            dist.rebuild_cdf();
         }
 
         Ok(Self {
@@ -459,7 +516,9 @@ impl RankIndex {
     /// Returns a value in `[0.0, 1.0]` where lower = better (closer to reference).
     /// The percentile is the fraction of cluster members whose distance is
     /// **strictly less than** `raw_distance`, divided by total count.
-    /// Complexity is O(n) due to linear scan of the cluster distribution.
+    ///
+    /// Uses a precomputed CDF array with binary search for O(log K) lookups,
+    /// where K is the number of unique distance values in the cluster.
     ///
     /// # Special cases
     ///
@@ -498,16 +557,18 @@ impl RankIndex {
             return Ok(0.0);
         }
 
-        // Count nodes with distance strictly less than raw_distance.
-        let query_key = OrderedFloat(raw_distance);
-        let mut count_below: usize = 0;
-        for (distance, nodes) in &dist.distances {
-            if *distance < query_key {
-                count_below += nodes.len();
+        // Binary search on precomputed CDF: find the last entry where
+        // distance < raw_distance, then read off the cumulative count.
+        // `partition_point` returns the first index where `d >= raw_distance`,
+        // so idx-1 is the last entry with `d < raw_distance`.
+        let count_below = {
+            let idx = dist.cdf.partition_point(|&(d, _)| d < raw_distance);
+            if idx == 0 {
+                0
             } else {
-                break;
+                dist.cdf.get(idx.wrapping_sub(1)).map_or(0, |&(_, cum)| cum)
             }
-        }
+        };
 
         #[expect(
             clippy::cast_precision_loss,
