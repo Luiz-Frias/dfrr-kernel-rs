@@ -143,6 +143,24 @@ impl LevelGraph {
         Ok(active)
     }
 
+    /// Read active neighbors into a pre-allocated buffer (avoids allocation in hot loops).
+    ///
+    /// Clears `buf` before filling. Returns the number of neighbors written.
+    pub fn active_neighbors_into(
+        &self,
+        node: NodeId,
+        buf: &mut Vec<NodeId>,
+    ) -> Result<usize, GraphError> {
+        buf.clear();
+        let slice = self.neighbor_slice(node)?;
+        for raw in slice {
+            if *raw != EMPTY_NEIGHBOR {
+                buf.push(NodeId::new(*raw)?);
+            }
+        }
+        Ok(buf.len())
+    }
+
     /// Replace all active entries for a node, filling remaining slots with `EMPTY_NEIGHBOR`.
     pub fn set_neighbors(&mut self, node: NodeId, neighbors: &[NodeId]) -> Result<(), GraphError> {
         let max_neighbors = self.max_neighbors();

@@ -579,6 +579,30 @@ impl RankIndex {
         Ok(percentile.clamp(0.0, 1.0))
     }
 
+    /// Resolve a cluster's CDF handle for amortized percentile lookups.
+    ///
+    /// Returns a lightweight handle that borrows the precomputed CDF, allowing
+    /// repeated `percentile_rank` calls without re-hashing the cluster id on
+    /// each invocation. Intended for hot loops where the query cluster is fixed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RankIndexError::UnknownCluster` if the cluster is not indexed.
+    /// Returns `RankIndexError::EmptyCluster` if the cluster has no members.
+    pub fn cluster_cdf(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Result<ClusterCdfHandle<'_>, RankIndexError> {
+        let dist = self
+            .clusters
+            .get(&cluster_id)
+            .ok_or(RankIndexError::UnknownCluster { cluster_id })?;
+        if dist.total_nodes == 0 {
+            return Err(RankIndexError::EmptyCluster { cluster_id });
+        }
+        Ok(ClusterCdfHandle { dist })
+    }
+
     /// Number of distinct clusters in the index.
     #[must_use]
     pub fn cluster_count(&self) -> usize {
@@ -601,6 +625,53 @@ impl RankIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.clusters.is_empty()
+    }
+}
+
+/// Pre-resolved CDF handle for amortized percentile lookups.
+///
+/// Created via [`RankIndex::cluster_cdf`]. Holds a borrowed reference to the
+/// cluster's CDF array so that repeated `percentile_rank` calls only pay for
+/// the binary search — no `HashMap` lookup per invocation.
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterCdfHandle<'a> {
+    dist: &'a ClusterDistribution,
+}
+
+impl ClusterCdfHandle<'_> {
+    /// Compute percentile rank via binary search on the pre-resolved CDF.
+    ///
+    /// Equivalent to [`RankIndex::percentile_rank`] but skips the cluster
+    /// `HashMap` lookup. Returns `None` for non-finite distances.
+    #[must_use]
+    pub fn percentile_rank(&self, raw_distance: f32) -> Option<f32> {
+        if !raw_distance.is_finite() {
+            return None;
+        }
+
+        if self.dist.total_nodes <= 1 {
+            return Some(0.0);
+        }
+
+        let count_below = {
+            let idx = self.dist.cdf.partition_point(|&(d, _)| d < raw_distance);
+            if idx == 0 {
+                0
+            } else {
+                self.dist
+                    .cdf
+                    .get(idx.wrapping_sub(1))
+                    .map_or(0, |&(_, cum)| cum)
+            }
+        };
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "cluster sizes are small relative to f32 precision in this workload"
+        )]
+        let percentile = count_below as f32 / self.dist.total_nodes as f32;
+
+        Some(percentile.clamp(0.0, 1.0))
     }
 }
 

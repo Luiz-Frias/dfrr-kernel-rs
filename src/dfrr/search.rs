@@ -24,15 +24,16 @@
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
-use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
+use crate::dfrr::rank::{ClusterCdfHandle, ClusterId, QueryRankStrategy, RankIndex};
 use crate::errors::{FrontierError, GraphError, PivotError, RankIndexError, SearchError};
 use crate::graph::FlatGraph;
 use crate::search::SearchResult;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use ordered_float::OrderedFloat;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, btree_set};
+use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 
 /// Configuration for the DFRR search loop.
@@ -90,6 +91,8 @@ struct SearchState {
     total_expansions: usize,
     scratch: Vec<f32>,
     query_norm_sq: f32,
+    /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
+    neighbor_buf: Vec<NodeId>,
 }
 
 /// Deterministic candidate key (distance, then node id).
@@ -130,12 +133,12 @@ trait CandidateViewLending {
     where
         Self: 'a;
 
-    fn candidate_views(&self) -> Self::Iter<'_>;
+    fn candidate_views(&mut self) -> Self::Iter<'_>;
 }
 
-/// Iterator backing for `BestCandidates` lending views.
+/// Iterator backing for `BestCandidates` lending views over a sorted snapshot.
 struct BestCandidateIter<'a> {
-    inner: btree_set::Iter<'a, CandidateKey>,
+    inner: std::slice::Iter<'a, CandidateKey>,
 }
 
 impl<'a> Iterator for BestCandidateIter<'a> {
@@ -146,52 +149,115 @@ impl<'a> Iterator for BestCandidateIter<'a> {
     }
 }
 
-/// Bounded, deduplicated candidate store with deterministic ordering.
+/// Bounded, deduplicated candidate store.
+///
+/// Uses a `BinaryHeap` (max-heap: worst distance at top) for O(log n)
+/// capacity enforcement and `HashMap` for O(1) dedup. Full ordering is
+/// deferred to `sorted_snapshot()` / `candidate_views()` calls, which are
+/// only invoked at level transitions and finalization — not in the hot
+/// inner loop.
 #[derive(Debug, Clone)]
 struct BestCandidates {
     max_size: usize,
-    ordered: BTreeSet<CandidateKey>,
-    by_node: HashMap<NodeId, OrderedFloat<f32>>,
+    /// Max-heap: worst (largest distance) at top for O(log n) eviction.
+    heap: BinaryHeap<CandidateKey>,
+    /// Canonical distance per node for O(1) dedup and stale detection.
+    by_node: FxHashMap<NodeId, OrderedFloat<f32>>,
+    /// Number of live (non-stale) entries in the heap.
+    live_count: usize,
+    /// Best distance seen so far, tracked on insert for O(1) access.
+    best: Option<OrderedFloat<f32>>,
+    /// Materialized sorted snapshot, invalidated on insert.
+    sorted_cache: Vec<CandidateKey>,
+    /// Whether `sorted_cache` is up-to-date.
+    cache_valid: bool,
 }
 
 impl BestCandidates {
     fn new(max_size: usize) -> Self {
         Self {
             max_size,
-            ordered: BTreeSet::new(),
-            by_node: HashMap::with_capacity(max_size),
+            heap: BinaryHeap::with_capacity(max_size.saturating_add(1)),
+            by_node: FxHashMap::with_capacity_and_hasher(max_size, FxBuildHasher),
+            live_count: 0,
+            best: None,
+            sorted_cache: Vec::with_capacity(max_size),
+            cache_valid: false,
         }
     }
 
     fn insert(&mut self, node: NodeId, distance: f32) {
-        let candidate = CandidateKey::new(node, distance);
-        if let Some(existing) = self.by_node.get(&node) {
-            if *existing <= candidate.distance {
+        let dist_ord = OrderedFloat(distance);
+
+        // Dedup: skip if existing entry is already at least as good.
+        if let Some(&existing) = self.by_node.get(&node) {
+            if existing <= dist_ord {
                 return;
             }
-            let stale = CandidateKey {
-                node,
-                distance: *existing,
-            };
-            self.ordered.remove(&stale);
+            // Existing entry is worse — mark it stale by updating the map.
+            // The old heap entry will be skipped during eviction/snapshot.
+            self.live_count = self.live_count.saturating_sub(1);
         }
 
-        self.by_node.insert(node, candidate.distance);
-        self.ordered.insert(candidate);
+        self.by_node.insert(node, dist_ord);
+        self.heap.push(CandidateKey::new(node, distance));
+        self.live_count += 1;
+        self.cache_valid = false;
 
-        while self.ordered.len() > self.max_size {
-            if let Some(worst) = self.ordered.pop_last() {
-                self.by_node.remove(&worst.node);
-            } else {
+        // Track best distance.
+        match self.best {
+            Some(current_best) if dist_ord < current_best => self.best = Some(dist_ord),
+            None => self.best = Some(dist_ord),
+            _ => {},
+        }
+
+        // Evict worst entries when over capacity.
+        while self.live_count > self.max_size {
+            if self.pop_worst_live().is_none() {
                 break;
             }
         }
     }
 
+    /// Pop the worst live entry from the heap, skipping stale entries.
+    fn pop_worst_live(&mut self) -> Option<CandidateKey> {
+        while let Some(candidate) = self.heap.pop() {
+            // Check if this heap entry is still the canonical entry for its node.
+            if let Some(&canonical) = self.by_node.get(&candidate.node)
+                && canonical == candidate.distance
+            {
+                // Live entry — remove from map and decrement count.
+                self.by_node.remove(&candidate.node);
+                self.live_count = self.live_count.saturating_sub(1);
+                self.cache_valid = false;
+                return Some(candidate);
+            }
+            // Stale entry — discard and continue.
+        }
+        None
+    }
+
     fn best_distance(&self) -> Option<f32> {
-        self.ordered
-            .first()
-            .map(|candidate| candidate.distance.into_inner())
+        self.best.map(OrderedFloat::into_inner)
+    }
+
+    /// Materialize sorted candidates (distance asc, then node asc).
+    ///
+    /// This is called infrequently: once per level transition and once at
+    /// finalization. The sort cost is O(n log n) on `live_count` entries.
+    fn sorted_snapshot(&mut self) -> &[CandidateKey] {
+        if self.cache_valid {
+            return &self.sorted_cache;
+        }
+
+        self.sorted_cache.clear();
+        self.sorted_cache.reserve(self.by_node.len());
+        for (&node, &distance) in &self.by_node {
+            self.sorted_cache.push(CandidateKey { distance, node });
+        }
+        self.sorted_cache.sort_unstable();
+        self.cache_valid = true;
+        &self.sorted_cache
     }
 }
 
@@ -201,9 +267,10 @@ impl CandidateViewLending for BestCandidates {
     where
         Self: 'a;
 
-    fn candidate_views(&self) -> Self::Iter<'_> {
+    fn candidate_views(&mut self) -> Self::Iter<'_> {
+        self.sorted_snapshot();
         BestCandidateIter {
-            inner: self.ordered.iter(),
+            inner: self.sorted_cache.iter(),
         }
     }
 }
@@ -379,6 +446,11 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             total_expansions: 0,
             scratch: vec![0.0_f32; self.vectors.dimension()],
             query_norm_sq: self.query_norm_sq,
+            neighbor_buf: Vec::with_capacity(
+                self.graph
+                    .level(0)
+                    .map_or(32, |l| l.max_neighbors() as usize),
+            ),
         };
 
         Ok(DfrrSearchPlan {
@@ -438,9 +510,9 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
 
 impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
     /// Finalize plan into outward-facing search results.
-    pub fn finalize(self) -> DfrrSearchResult {
+    pub fn finalize(mut self) -> DfrrSearchResult {
         finalize_results(
-            &self.state.best_results,
+            &mut self.state.best_results,
             self.top_k,
             self.state.total_expansions,
         )
@@ -525,16 +597,14 @@ fn search_level(
             value: config.ef_search,
         })?;
 
+    // Resolve CDF handle once per level — amortizes the HashMap lookup across
+    // all rank computations within this level.
+    let cdf_handle = rank_index
+        .cluster_cdf(query_cluster)
+        .map_err(rank_index_to_search_error)?;
+
     // Seed frontier from pivots.
-    seed_from_pivots(
-        &mut frontier,
-        pivots,
-        query,
-        vectors,
-        rank_index,
-        query_cluster,
-        state,
-    )?;
+    seed_from_pivots(&mut frontier, pivots, query, vectors, cdf_handle, state)?;
 
     // Main expansion loop.
     expand_level(
@@ -543,8 +613,7 @@ fn search_level(
         vectors,
         query,
         level,
-        rank_index,
-        query_cluster,
+        cdf_handle,
         config,
         state,
     )?;
@@ -555,7 +624,7 @@ fn search_level(
     for candidate in state.best_results.candidate_views() {
         descent_entries.push(FrontierEntry {
             node: candidate.node(),
-            rank: rank_to_percentile(candidate.distance(), rank_index, query_cluster)?,
+            rank: rank_fast(candidate.distance(), cdf_handle)?,
             raw_distance: candidate.distance(),
         });
     }
@@ -573,8 +642,7 @@ fn seed_from_pivots(
     pivots: &[NodeId],
     query: &[f32],
     vectors: &impl VectorStore,
-    rank_index: &RankIndex,
-    query_cluster: ClusterId,
+    cdf_handle: ClusterCdfHandle<'_>,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     for &pivot in pivots {
@@ -590,7 +658,7 @@ fn seed_from_pivots(
             &mut state.scratch,
         )?;
         state.total_expansions += 1;
-        let rank = rank_to_percentile(distance, rank_index, query_cluster)?;
+        let rank = rank_fast(distance, cdf_handle)?;
         frontier.push_with_rank(pivot, distance, rank);
 
         let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(false);
@@ -611,8 +679,7 @@ fn expand_level(
     vectors: &impl VectorStore,
     query: &[f32],
     level: u8,
-    rank_index: &RankIndex,
-    query_cluster: ClusterId,
+    cdf_handle: ClusterCdfHandle<'_>,
     config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
@@ -628,9 +695,9 @@ fn expand_level(
         }
 
         for entry in &batch {
-            let neighbors = layer.active_neighbors(entry.node)?;
+            layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
 
-            for neighbor in neighbors {
+            for &neighbor in &state.neighbor_buf {
                 let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
                 if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
                     continue;
@@ -648,7 +715,7 @@ fn expand_level(
                 )?;
                 state.total_expansions += 1;
 
-                let rank = rank_to_percentile(distance, rank_index, query_cluster)?;
+                let rank = rank_fast(distance, cdf_handle)?;
                 frontier.push_with_rank(neighbor, distance, rank);
                 state.best_results.insert(neighbor, distance);
             }
@@ -659,7 +726,7 @@ fn expand_level(
         }
 
         if let Some(best_distance) = state.best_results.best_distance() {
-            let best_rank = rank_to_percentile(best_distance, rank_index, query_cluster)?;
+            let best_rank = rank_fast(best_distance, cdf_handle)?;
             frontier.prune_complete(best_rank);
         }
     }
@@ -669,7 +736,7 @@ fn expand_level(
 
 /// Convert best candidates to final `DfrrSearchResult`.
 fn finalize_results(
-    best_results: &BestCandidates,
+    best_results: &mut BestCandidates,
     top_k: usize,
     expansions: usize,
 ) -> DfrrSearchResult {
@@ -688,15 +755,17 @@ fn finalize_results(
     }
 }
 
-/// Convert a raw distance to a percentile rank.
-fn rank_to_percentile(
-    distance: f32,
-    rank_index: &RankIndex,
-    cluster: ClusterId,
-) -> Result<f32, SearchError> {
-    rank_index
-        .percentile_rank(cluster, distance)
-        .map_err(|error| SearchError::Frontier(FrontierError::RankIndex(error)))
+/// Fast percentile rank via a pre-resolved CDF handle (no `HashMap` lookup).
+///
+/// Resolves the cluster distribution once per graph level via
+/// [`RankIndex::cluster_cdf`], then passes the handle here for each candidate.
+/// This amortizes the `HashMap` lookup across all rank computations within a level.
+fn rank_fast(distance: f32, cdf_handle: ClusterCdfHandle<'_>) -> Result<f32, SearchError> {
+    cdf_handle
+        .percentile_rank(distance)
+        .ok_or(SearchError::InvalidQueryVector {
+            reason: "non-finite distance in rank computation",
+        })
 }
 
 const fn rank_index_to_search_error(error: RankIndexError) -> SearchError {
@@ -1046,7 +1115,7 @@ mod tests {
         best_results.insert(node0, 0.01);
         best_results.insert(node0, 0.01);
 
-        let finalized = finalize_results(&best_results, 2, 3);
+        let finalized = finalize_results(&mut best_results, 2, 3);
         let nodes: Vec<u32> = finalized.results.iter().map(|r| r.node.as_u32()).collect();
         assert_eq!(
             nodes,

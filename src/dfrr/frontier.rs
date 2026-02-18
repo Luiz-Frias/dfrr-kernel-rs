@@ -23,9 +23,10 @@ use crate::dfrr::rank::{ClusterId, RankIndex};
 use crate::errors::FrontierError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 /// Configuration for the bucketed frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +178,7 @@ pub struct BucketedFrontier {
     /// Whether each bucket is marked complete.
     complete: Vec<bool>,
     /// Latest live slot per node for dedupe + lazy invalidation.
-    slots: HashMap<NodeId, FrontierSlot>,
+    slots: FxHashMap<NodeId, FrontierSlot>,
     /// Monotonic generation counter for slot replacement.
     next_generation: u64,
 }
@@ -197,7 +198,7 @@ impl BucketedFrontier {
                 .map(|_| FrontierBucket::default())
                 .collect(),
             complete: vec![false; bucket_count],
-            slots: HashMap::new(),
+            slots: FxHashMap::default(),
             next_generation: 1,
         })
     }
@@ -222,44 +223,78 @@ impl BucketedFrontier {
     ///
     /// Useful when the rank has already been computed or when testing.
     pub fn push_with_rank(&mut self, node: NodeId, raw_distance: f32, rank: f32) {
+        use std::collections::hash_map::Entry;
+
         let bucket_idx = self.rank_to_bucket(rank);
         if self.complete.get(bucket_idx).copied().unwrap_or(true) {
             return;
         }
         let rank_ord = OrderedFloat(rank);
         let distance_ord = OrderedFloat(raw_distance);
-        let maybe_existing = self.slots.get(&node).copied();
 
-        if let Some(existing) = maybe_existing {
-            let improves = rank_ord < existing.rank
-                || (rank_ord == existing.rank && distance_ord < existing.raw_distance);
-            if !improves {
-                return;
-            }
-            if let Some(bucket) = self.buckets.get_mut(existing.bucket_idx) {
-                bucket.live_len = bucket.live_len.saturating_sub(1);
-            }
-        }
+        // Single hash lookup via entry API (replaces two lookups: get + insert).
+        match self.slots.entry(node) {
+            Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                let improves = rank_ord < existing.rank
+                    || (rank_ord == existing.rank && distance_ord < existing.raw_distance);
+                if !improves {
+                    return;
+                }
+                // Decrement old bucket's live count (old heap entry becomes stale).
+                if let Some(bucket) = self.buckets.get_mut(existing.bucket_idx) {
+                    bucket.live_len = bucket.live_len.saturating_sub(1);
+                }
 
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-        if self.next_generation == 0 {
-            self.next_generation = 1;
-        }
+                let generation = self.next_generation;
+                self.next_generation = self.next_generation.wrapping_add(1);
+                if self.next_generation == 0 {
+                    self.next_generation = 1;
+                }
 
-        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-            bucket.push_heap_entry(FrontierHeapEntry::new(node, rank, raw_distance, generation));
-            bucket.live_len += 1;
-        }
-        self.slots.insert(
-            node,
-            FrontierSlot {
-                bucket_idx,
-                generation,
-                rank: rank_ord,
-                raw_distance: distance_ord,
+                // Update slot in place.
+                *occ.get_mut() = FrontierSlot {
+                    bucket_idx,
+                    generation,
+                    rank: rank_ord,
+                    raw_distance: distance_ord,
+                };
+
+                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                    bucket.push_heap_entry(FrontierHeapEntry::new(
+                        node,
+                        rank,
+                        raw_distance,
+                        generation,
+                    ));
+                    bucket.live_len += 1;
+                }
             },
-        );
+            Entry::Vacant(vac) => {
+                let generation = self.next_generation;
+                self.next_generation = self.next_generation.wrapping_add(1);
+                if self.next_generation == 0 {
+                    self.next_generation = 1;
+                }
+
+                vac.insert(FrontierSlot {
+                    bucket_idx,
+                    generation,
+                    rank: rank_ord,
+                    raw_distance: distance_ord,
+                });
+
+                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                    bucket.push_heap_entry(FrontierHeapEntry::new(
+                        node,
+                        rank,
+                        raw_distance,
+                        generation,
+                    ));
+                    bucket.live_len += 1;
+                }
+            },
+        }
     }
 
     fn is_entry_live_for_bucket(&self, bucket_idx: usize, entry: &FrontierHeapEntry) -> bool {
