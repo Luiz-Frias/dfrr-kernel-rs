@@ -2,7 +2,7 @@
 
 use crate::types::{NodeId, NodeIdError};
 use semantic_code_shared::{ErrorClass, ErrorCode, ErrorEnvelope};
-use semantic_code_vector::quantization::QuantizationError;
+use semantic_code_vector::QuantizationError;
 use std::io;
 use std::path::PathBuf;
 use thiserror::Error;

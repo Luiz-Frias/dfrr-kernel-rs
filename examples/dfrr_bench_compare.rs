@@ -16,8 +16,8 @@
 //!   Fast but produces scattered point clouds that systematically disadvantage
 //!   HNSW's greedy descent.
 
+use semantic_code_adapters::TreeSitterSplitter;
 use semantic_code_adapters::embedding::onnx::{OnnxEmbedding, OnnxEmbeddingConfig};
-use semantic_code_adapters::splitter::TreeSitterSplitter;
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
     Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
@@ -25,8 +25,7 @@ use semantic_code_dfrr_hnsw::{
     dfrr_search_with_strategy, search_with_stats,
 };
 use semantic_code_domain::Language;
-use semantic_code_ports::embedding::{EmbedBatchRequest, EmbeddingPort};
-use semantic_code_ports::splitter::{SplitOptions, SplitterPort};
+use semantic_code_ports::{EmbedBatchRequest, EmbeddingPort, SplitOptions, SplitterPort};
 use semantic_code_shared::RequestContext;
 use semantic_code_vector::{HnswParams, VectorIndex, VectorMatch, VectorRecord};
 use serde::Serialize;

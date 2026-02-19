@@ -5,7 +5,7 @@
 
 use crate::errors::VectorStoreError;
 use crate::types::NodeId;
-use semantic_code_vector::quantization::{QuantizationParams, Quantizer, quantize_f32_to_u8};
+use semantic_code_vector::{QuantizationParams, Quantizer, quantize_f32_to_u8};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
