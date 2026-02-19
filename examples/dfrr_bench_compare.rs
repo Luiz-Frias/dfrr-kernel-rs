@@ -17,13 +17,16 @@
 //!   HNSW's greedy descent.
 
 use semantic_code_adapters::embedding::onnx::{OnnxEmbedding, OnnxEmbeddingConfig};
+use semantic_code_adapters::splitter::TreeSitterSplitter;
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
     Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
     RankIndex, SearchResult, StoredVectorSlice, VectorStore, build_graph,
     dfrr_search_with_strategy, search_with_stats,
 };
+use semantic_code_domain::Language;
 use semantic_code_ports::embedding::{EmbedBatchRequest, EmbeddingPort};
+use semantic_code_ports::splitter::{SplitOptions, SplitterPort};
 use semantic_code_shared::RequestContext;
 use semantic_code_vector::{HnswParams, VectorIndex, VectorMatch, VectorRecord};
 use serde::Serialize;
@@ -91,6 +94,14 @@ enum EmbedMode {
     Hash,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkMode {
+    /// Each non-empty trimmed line = 1 chunk (original behavior).
+    Line,
+    /// AST-aware tree-sitter splitting (matches production `SplitterPort`).
+    Ast,
+}
+
 #[derive(Debug, Clone)]
 struct BenchArgs {
     repo_paths: Vec<PathBuf>,
@@ -111,6 +122,7 @@ struct BenchArgs {
     embed_mode: EmbedMode,
     embed_batch_size: usize,
     golden_queries_path: Option<PathBuf>,
+    chunk_mode: ChunkMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +330,7 @@ struct JsonReport {
     max_chunks: usize,
     dimension: usize,
     embed_mode: String,
+    chunk_mode: String,
     query_count: usize,
     top_k: usize,
     query_noise: f32,
@@ -390,17 +403,25 @@ fn main() {
 fn run() -> BenchResult<()> {
     let mut args = parse_args()?;
 
+    // Create shared runtime for async operations (splitter + embedding).
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("tokio runtime init failed: {error}"))?;
+
     eprintln!(
-        "embed_mode: {} | model_dir: {}",
+        "chunk_mode: {} | embed_mode: {} | model_dir: {}",
+        chunk_mode_label(args.chunk_mode),
         embed_mode_label(args.embed_mode),
         args.onnx_model_dir
             .as_deref()
             .map_or("<none>".to_string(), |p| p.display().to_string()),
     );
 
-    // Phase 1: Read ALL lines from every repo (no per-repo cap).
+    // Phase 1: Read ALL chunks from every repo (no per-repo cap).
+    let splitter = TreeSitterSplitter::default();
     let mut repo_pools: Vec<(String, Vec<Chunk>, CorpusStats)> = Vec::new();
-    let mut grand_total_lines = 0usize;
+    let mut grand_total_chunks = 0usize;
     let mut total_files_seen = 0usize;
     let mut total_files_ignored = 0usize;
     let mut total_lines = 0usize;
@@ -408,19 +429,22 @@ fn run() -> BenchResult<()> {
     let mut total_chars = 0usize;
 
     for repo_path in &args.repo_paths {
-        let (chunks, stats) = read_repo_chunks(repo_path);
+        let (chunks, stats) = match args.chunk_mode {
+            ChunkMode::Line => read_repo_chunks_line(repo_path),
+            ChunkMode::Ast => read_repo_chunks_ast(repo_path, &splitter, &runtime),
+        };
         let repo_name = repo_path.display().to_string();
         total_files_seen = total_files_seen.saturating_add(stats.files_seen);
         total_files_ignored = total_files_ignored.saturating_add(stats.files_ignored);
         total_lines = total_lines.saturating_add(stats.lines_used);
         total_words = total_words.saturating_add(stats.words_used);
         total_chars = total_chars.saturating_add(stats.chars_used);
-        grand_total_lines = grand_total_lines.saturating_add(chunks.len());
-        eprintln!("  repo {}: {} lines", repo_name, chunks.len(),);
+        grand_total_chunks = grand_total_chunks.saturating_add(chunks.len());
+        eprintln!("  repo {}: {} chunks", repo_name, chunks.len(),);
         repo_pools.push((repo_name, chunks, stats));
     }
 
-    if grand_total_lines == 0 {
+    if grand_total_chunks == 0 {
         let paths: Vec<_> = args
             .repo_paths
             .iter()
@@ -433,8 +457,8 @@ fn run() -> BenchResult<()> {
     }
 
     eprintln!(
-        "Total corpus: {} lines across {} repos → sampling {} proportionally",
-        grand_total_lines,
+        "Total corpus: {} chunks across {} repos → sampling {} proportionally",
+        grand_total_chunks,
         repo_pools.len(),
         args.max_chunks,
     );
@@ -537,7 +561,7 @@ fn run() -> BenchResult<()> {
 
     // Embed real chunks using the selected strategy.
     let mut vectors = match args.embed_mode {
-        EmbedMode::Onnx => embed_chunks_onnx(&texts, &args)?,
+        EmbedMode::Onnx => embed_chunks_onnx(&texts, &args, &runtime)?,
         EmbedMode::Hash => texts
             .iter()
             .map(|chunk| embed_text_to_unit_vector(chunk, args.dimension))
@@ -557,7 +581,7 @@ fn run() -> BenchResult<()> {
             EmbedMode::Onnx => {
                 // Embed synthetic text through ONNX to keep distribution consistent.
                 let synthetic_texts = generate_synthetic_texts(&texts, needed, args.seed);
-                embed_chunks_onnx(&synthetic_texts, &args)?
+                embed_chunks_onnx(&synthetic_texts, &args, &runtime)?
             },
             EmbedMode::Hash => pad_with_synthetic(needed, args.dimension, args.seed),
         };
@@ -579,7 +603,7 @@ fn run() -> BenchResult<()> {
     };
 
     // Load and embed golden queries if path is provided.
-    let golden_data = load_and_embed_golden_queries(&args, &provenance)?;
+    let golden_data = load_and_embed_golden_queries(&args, &provenance, &runtime)?;
 
     let queries = build_queries(&vectors, args.query_count, args.query_noise, args.seed);
 
@@ -678,6 +702,7 @@ fn parse_args() -> BenchResult<BenchArgs> {
     let mut embed_mode_explicit: Option<EmbedMode> = None;
     let mut embed_batch_size = DEFAULT_EMBED_BATCH_SIZE;
     let mut golden_queries_path: Option<PathBuf> = None;
+    let mut chunk_mode = ChunkMode::Ast;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -760,6 +785,13 @@ fn parse_args() -> BenchResult<BenchArgs> {
                     "--golden-queries",
                 )?));
             },
+            "--chunk-mode" => {
+                chunk_mode = match next_arg_value(&mut args, "--chunk-mode")?.as_str() {
+                    "line" => ChunkMode::Line,
+                    "ast" => ChunkMode::Ast,
+                    _ => return Err("--chunk-mode must be one of: line, ast".to_string()),
+                };
+            },
             "--json" => json = true,
             "--help" | "-h" => {
                 print_usage();
@@ -824,6 +856,7 @@ fn parse_args() -> BenchResult<BenchArgs> {
         embed_mode,
         embed_batch_size,
         golden_queries_path,
+        chunk_mode,
     })
 }
 
@@ -848,6 +881,7 @@ fn print_usage() {
                              then .context/models/onnx/Xenova-all-MiniLM-L6-v2)\n\
         --embed-mode <onnx|hash> embedding strategy (default: onnx if model dir exists, else hash)\n\
         --embed-batch-size <n> batch size for ONNX embedding (default: 64)\n\
+        --chunk-mode <line|ast> chunking strategy: line (per-line) or ast (tree-sitter) (default: ast)\n\
         --golden-queries <path> golden queries JSON file (default: benchmarks/golden_queries.json if exists)"
     );
 }
@@ -1119,18 +1153,20 @@ fn build_vector_main_index(
     Ok(index)
 }
 
-/// Read **all** non-empty source lines from a repository (no per-repo cap).
-///
-/// The caller is responsible for proportional down-sampling to `max_chunks`.
-fn read_repo_chunks(repo_path: &Path) -> (Vec<Chunk>, CorpusStats) {
-    let mut chunks = Vec::new();
-    let mut stack = vec![repo_path.to_path_buf()];
+/// Collected file entry with pre-read content and relative path.
+struct RepoFile {
+    relative_path: String,
+    content: String,
+}
 
-    let mut files_seen = 0usize;
+/// Walk a repository directory and collect all readable target source files.
+///
+/// Returns `(files, files_ignored)` — the successfully read source files and
+/// the count of entries that were skipped (unreadable, wrong extension, etc.).
+fn collect_repo_files(repo_path: &Path) -> (Vec<RepoFile>, usize) {
+    let mut files = Vec::new();
+    let mut stack = vec![repo_path.to_path_buf()];
     let mut files_ignored = 0usize;
-    let mut lines_used = 0usize;
-    let mut words_used = 0usize;
-    let mut chars_used = 0usize;
 
     while let Some(path) = stack.pop() {
         let Ok(metadata) = fs::metadata(&path) else {
@@ -1180,7 +1216,6 @@ fn read_repo_chunks(repo_path: &Path) -> (Vec<Chunk>, CorpusStats) {
             continue;
         }
 
-        // Compute the relative file path within the repo.
         let relative_path = path
             .strip_prefix(repo_path)
             .unwrap_or(&path)
@@ -1189,24 +1224,45 @@ fn read_repo_chunks(repo_path: &Path) -> (Vec<Chunk>, CorpusStats) {
 
         match fs::read_to_string(&path) {
             Ok(content) => {
-                files_seen = files_seen.saturating_add(1);
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    chunks.push(Chunk {
-                        text: trimmed.to_string(),
-                        file_path: relative_path.clone(),
-                    });
-                    lines_used = lines_used.saturating_add(1);
-                    words_used = words_used.saturating_add(trimmed.split_whitespace().count());
-                    chars_used = chars_used.saturating_add(trimmed.chars().count());
-                }
+                files.push(RepoFile {
+                    relative_path,
+                    content,
+                });
             },
             Err(_) => {
                 files_ignored = files_ignored.saturating_add(1);
             },
+        }
+    }
+
+    (files, files_ignored)
+}
+
+/// Read **all** non-empty source lines from a repository (no per-repo cap).
+///
+/// The caller is responsible for proportional down-sampling to `max_chunks`.
+fn read_repo_chunks_line(repo_path: &Path) -> (Vec<Chunk>, CorpusStats) {
+    let (repo_files, files_ignored) = collect_repo_files(repo_path);
+    let files_seen = repo_files.len();
+
+    let mut chunks = Vec::new();
+    let mut lines_used = 0usize;
+    let mut words_used = 0usize;
+    let mut chars_used = 0usize;
+
+    for file in &repo_files {
+        for line in file.content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            chunks.push(Chunk {
+                text: trimmed.to_string(),
+                file_path: file.relative_path.clone(),
+            });
+            lines_used = lines_used.saturating_add(1);
+            words_used = words_used.saturating_add(trimmed.split_whitespace().count());
+            chars_used = chars_used.saturating_add(trimmed.chars().count());
         }
     }
 
@@ -1216,6 +1272,80 @@ fn read_repo_chunks(repo_path: &Path) -> (Vec<Chunk>, CorpusStats) {
             files_seen,
             files_ignored,
             chunks_used: lines_used,
+            lines_used,
+            words_used,
+            chars_used,
+        },
+    )
+}
+
+/// Read **all** AST-aware chunks from a repository using tree-sitter splitting.
+///
+/// Produces multi-line, function-boundary-aware chunks that match the production
+/// `SplitterPort` pipeline. Falls back to line-based splitting for languages
+/// without a tree-sitter grammar (TOML, YAML, JSON, etc.).
+fn read_repo_chunks_ast(
+    repo_path: &Path,
+    splitter: &TreeSitterSplitter,
+    runtime: &tokio::runtime::Runtime,
+) -> (Vec<Chunk>, CorpusStats) {
+    let (repo_files, mut files_ignored) = collect_repo_files(repo_path);
+    let mut files_seen = repo_files.len();
+
+    let mut chunks = Vec::new();
+    let mut lines_used = 0usize;
+    let mut chunks_used = 0usize;
+    let mut words_used = 0usize;
+    let mut chars_used = 0usize;
+
+    for file in repo_files {
+        let extension = Path::new(&file.relative_path)
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        let language = Language::from_extension(extension);
+        let ctx = RequestContext::new_request();
+        let options = SplitOptions {
+            file_path: Some(file.relative_path.clone().into_boxed_str()),
+        };
+
+        let split_result = runtime.block_on(splitter.split(
+            &ctx,
+            file.content.into_boxed_str(),
+            language,
+            options,
+        ));
+
+        if let Ok(code_chunks) = split_result {
+            for code_chunk in &code_chunks {
+                let line_count = code_chunk
+                    .span
+                    .end_line()
+                    .saturating_sub(code_chunk.span.start_line())
+                    .saturating_add(1);
+                lines_used = lines_used.saturating_add(u32_to_usize(line_count));
+                let text = code_chunk.content.to_string();
+                words_used = words_used.saturating_add(text.split_whitespace().count());
+                chars_used = chars_used.saturating_add(text.chars().count());
+                chunks.push(Chunk {
+                    text,
+                    file_path: file.relative_path.clone(),
+                });
+            }
+            chunks_used = chunks_used.saturating_add(code_chunks.len());
+        } else {
+            // Splitter failed for this file — count it as ignored.
+            files_seen = files_seen.saturating_sub(1);
+            files_ignored = files_ignored.saturating_add(1);
+        }
+    }
+
+    (
+        chunks,
+        CorpusStats {
+            files_seen,
+            files_ignored,
+            chunks_used,
             lines_used,
             words_used,
             chars_used,
@@ -1274,7 +1404,18 @@ const fn embed_mode_label(mode: EmbedMode) -> &'static str {
     }
 }
 
-fn embed_chunks_onnx(chunks: &[String], args: &BenchArgs) -> BenchResult<Vec<Vec<f32>>> {
+const fn chunk_mode_label(mode: ChunkMode) -> &'static str {
+    match mode {
+        ChunkMode::Line => "line",
+        ChunkMode::Ast => "ast",
+    }
+}
+
+fn embed_chunks_onnx(
+    chunks: &[String],
+    args: &BenchArgs,
+    runtime: &tokio::runtime::Runtime,
+) -> BenchResult<Vec<Vec<f32>>> {
     let model_dir = args
         .onnx_model_dir
         .as_ref()
@@ -1285,11 +1426,6 @@ fn embed_chunks_onnx(chunks: &[String], args: &BenchArgs) -> BenchResult<Vec<Vec
     let config = OnnxEmbeddingConfig::new(model_dir.clone());
     let embedder =
         OnnxEmbedding::new(&config).map_err(|error| format!("ONNX model init failed: {error}"))?;
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("tokio runtime init failed: {error}"))?;
 
     let ctx = RequestContext::new_request();
     let batch_size = args.embed_batch_size.max(1);
@@ -1429,6 +1565,7 @@ struct GoldenData {
 fn load_and_embed_golden_queries(
     args: &BenchArgs,
     provenance: &[String],
+    runtime: &tokio::runtime::Runtime,
 ) -> BenchResult<Option<GoldenData>> {
     let Some(path) = &args.golden_queries_path else {
         return Ok(None);
@@ -1495,7 +1632,7 @@ fn load_and_embed_golden_queries(
     // Embed golden query texts using the same strategy as the corpus.
     let query_strings: Vec<String> = golden_queries.iter().map(|gq| gq.query.clone()).collect();
     let query_vectors = match args.embed_mode {
-        EmbedMode::Onnx => embed_chunks_onnx(&query_strings, args)?,
+        EmbedMode::Onnx => embed_chunks_onnx(&query_strings, args, runtime)?,
         EmbedMode::Hash => query_strings
             .iter()
             .map(|text| embed_text_to_unit_vector(text, args.dimension))
@@ -1935,6 +2072,10 @@ fn usize_to_f64(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
+fn u32_to_usize(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[ConfigSummary]) {
     println!("dfrr_hnsw compare benchmark (real codebase)");
     let repo_labels: Vec<_> = args
@@ -1948,11 +2089,12 @@ fn print_text_report(args: &BenchArgs, corpus: &CorpusStats, summaries: &[Config
         corpus.chunks_used, args.max_chunks
     );
     println!(
-        "queries: {} | dim: {} | top_k: {} | embed_mode: {}",
+        "queries: {} | dim: {} | top_k: {} | embed_mode: {} | chunk_mode: {}",
         args.query_count,
         args.dimension,
         args.top_k,
-        embed_mode_label(args.embed_mode)
+        embed_mode_label(args.embed_mode),
+        chunk_mode_label(args.chunk_mode),
     );
     println!(
         "query_noise: {:.4} | cluster_count: {} | centroid_mode: {} | fallback: {} | qa_mode: {} | qa_probe_count: {} | qa_min_cluster_size: {} | seed: {}",
@@ -2048,6 +2190,7 @@ fn print_json_report(
         max_chunks: args.max_chunks,
         dimension: args.dimension,
         embed_mode: embed_mode_label(args.embed_mode).to_string(),
+        chunk_mode: chunk_mode_label(args.chunk_mode).to_string(),
         query_count: args.query_count,
         top_k: args.top_k,
         query_noise: args.query_noise,

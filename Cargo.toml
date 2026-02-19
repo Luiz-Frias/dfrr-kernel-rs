@@ -27,6 +27,7 @@ tracing.workspace = true
 [dev-dependencies]
 hnsw_rs.workspace = true
 semantic-code-adapters = { workspace = true, features = ["onnx"] }
+semantic-code-domain.workspace = true
 semantic-code-ports.workspace = true
 semantic-code-testkit.workspace = true
 tempfile = "3"
