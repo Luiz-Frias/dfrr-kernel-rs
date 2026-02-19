@@ -585,6 +585,51 @@ impl BucketedFrontier {
         }
     }
 
+    /// Like [`prune_complete`](Self::prune_complete), but returns the count of
+    /// newly-completed buckets (allocation-free).
+    pub fn prune_complete_counted(&mut self, best_rank: f32) -> usize {
+        let mut pruned = 0;
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+
+            let should_complete = self
+                .peek_smallest_live_rank(idx)
+                .is_some_and(|rank| rank > best_rank);
+
+            if should_complete {
+                self.mark_complete(idx);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Ratio of non-empty, non-complete buckets to total buckets.
+    ///
+    /// Returns `0.0` when there are no buckets.
+    #[must_use]
+    pub fn bucket_utilization(&self) -> f32 {
+        if self.buckets.is_empty() {
+            return 0.0;
+        }
+        let active = self
+            .buckets
+            .iter()
+            .zip(self.complete.iter())
+            .filter(|&(bucket, complete)| !complete && bucket.live_len > 0)
+            .count();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "bucket counts are small; f32 precision is sufficient for a ratio"
+        )]
+        {
+            active as f32 / self.buckets.len() as f32
+        }
+    }
+
     /// Total number of entries in non-complete buckets.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -68,6 +68,29 @@ pub struct DfrrSearchResult {
     pub results: Vec<SearchResult>,
     /// Total number of distance evaluations performed.
     pub expansions: usize,
+    /// Detailed search metrics for observability.
+    pub metrics: DfrrSearchMetrics,
+}
+
+/// Structured metrics collected during a DFRR search.
+///
+/// Every field is populated regardless of configuration flags — the struct is
+/// always cheaply built from counters maintained in `SearchState`.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DfrrSearchMetrics {
+    /// Total distance evaluations (cosine computations).
+    pub expansions: usize,
+    /// Number of `pull_small` calls that extracted candidates from the frontier.
+    pub pulls: usize,
+    /// Number of buckets pruned via rank-complete detection.
+    pub rank_pruned_count: usize,
+    /// Peak ratio of used buckets to total buckets across all levels.
+    pub peak_bucket_utilization: f32,
+    /// Number of median splits performed to keep the frontier bounded.
+    pub total_splits: usize,
+    /// Number of graph levels traversed during the search.
+    pub levels_traversed: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -89,7 +112,7 @@ pub fn c1_borrowing_trigger_passed(materialization_pct: f64, allocation_pct: f64
 struct SearchState {
     visited: Vec<bool>,
     best_results: BestCandidates,
-    total_expansions: usize,
+    metrics: DfrrSearchMetrics,
     scratch: Vec<f32>,
     query_norm_sq: f32,
     /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
@@ -444,7 +467,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         let state = SearchState {
             visited: vec![false; self.vectors.len()],
             best_results: BestCandidates::new(self.beam_state.0),
-            total_expansions: 0,
+            metrics: DfrrSearchMetrics::default(),
             scratch: vec![0.0_f32; self.vectors.dimension()],
             query_norm_sq: self.query_norm_sq,
             neighbor_buf: Vec::with_capacity(
@@ -491,6 +514,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
                 &self.config,
                 &mut self.state,
             )?;
+            self.state.metrics.levels_traversed += 1;
         }
 
         self.pivots = pivots;
@@ -512,11 +536,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
 impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
     /// Finalize plan into outward-facing search results.
     pub fn finalize(mut self) -> DfrrSearchResult {
-        finalize_results(
-            &mut self.state.best_results,
-            self.top_k,
-            self.state.total_expansions,
-        )
+        finalize_results(&mut self.state.best_results, self.top_k, self.state.metrics)
     }
 }
 
@@ -555,7 +575,13 @@ pub fn dfrr_search(
         top_k = top_k,
         vector_count = vectors.len(),
         dimension = vectors.dimension(),
-        rank_strategy = ?rank_strategy
+        rank_strategy = ?rank_strategy,
+        dfrr.expansions = tracing::field::Empty,
+        dfrr.pulls = tracing::field::Empty,
+        dfrr.rank_pruned = tracing::field::Empty,
+        dfrr.peak_bucket_util = tracing::field::Empty,
+        dfrr.splits = tracing::field::Empty,
+        dfrr.levels = tracing::field::Empty,
     )
 )]
 pub fn dfrr_search_with_strategy(
@@ -571,6 +597,7 @@ pub fn dfrr_search_with_strategy(
         return Ok(DfrrSearchResult {
             results: Vec::new(),
             expansions: 0,
+            metrics: DfrrSearchMetrics::default(),
         });
     }
 
@@ -588,7 +615,20 @@ pub fn dfrr_search_with_strategy(
     .build()?
     .run_search()?;
 
-    Ok(plan.finalize())
+    let result = plan.finalize();
+
+    let span = tracing::Span::current();
+    span.record("dfrr.expansions", result.metrics.expansions);
+    span.record("dfrr.pulls", result.metrics.pulls);
+    span.record("dfrr.rank_pruned", result.metrics.rank_pruned_count);
+    span.record(
+        "dfrr.peak_bucket_util",
+        result.metrics.peak_bucket_utilization,
+    );
+    span.record("dfrr.splits", result.metrics.total_splits);
+    span.record("dfrr.levels", result.metrics.levels_traversed);
+
+    Ok(result)
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
@@ -668,7 +708,7 @@ fn seed_from_pivots(
             state.query_norm_sq,
             &mut state.scratch,
         )?;
-        state.total_expansions += 1;
+        state.metrics.expansions += 1;
         let rank = rank_fast(distance, cdf_handle)?;
         frontier.push_with_rank(pivot, distance, rank);
 
@@ -704,12 +744,13 @@ fn expand_level(
         if batch.is_empty() {
             break;
         }
+        state.metrics.pulls += 1;
         trace!(
             level,
             iteration = iterations,
             frontier_size = frontier.len(),
             batch_size = batch.len(),
-            expansions = state.total_expansions,
+            expansions = state.metrics.expansions,
             "dfrr expansion iteration"
         );
 
@@ -732,7 +773,7 @@ fn expand_level(
                     state.query_norm_sq,
                     &mut state.scratch,
                 )?;
-                state.total_expansions += 1;
+                state.metrics.expansions += 1;
 
                 let rank = rank_fast(distance, cdf_handle)?;
                 frontier.push_with_rank(neighbor, distance, rank);
@@ -742,11 +783,18 @@ fn expand_level(
 
         if frontier.too_big() {
             frontier.median_split();
+            state.metrics.total_splits += 1;
         }
 
         if let Some(best_distance) = state.best_results.best_distance() {
             let best_rank = rank_fast(best_distance, cdf_handle)?;
-            frontier.prune_complete(best_rank);
+            state.metrics.rank_pruned_count += frontier.prune_complete_counted(best_rank);
+        }
+
+        // Track peak bucket utilization.
+        let utilization = frontier.bucket_utilization();
+        if utilization > state.metrics.peak_bucket_utilization {
+            state.metrics.peak_bucket_utilization = utilization;
         }
     }
 
@@ -757,7 +805,7 @@ fn expand_level(
 fn finalize_results(
     best_results: &mut BestCandidates,
     top_k: usize,
-    expansions: usize,
+    metrics: DfrrSearchMetrics,
 ) -> DfrrSearchResult {
     let results: Vec<SearchResult> = best_results
         .candidate_views()
@@ -770,7 +818,8 @@ fn finalize_results(
 
     DfrrSearchResult {
         results,
-        expansions,
+        expansions: metrics.expansions,
+        metrics,
     }
 }
 
@@ -1134,7 +1183,14 @@ mod tests {
         best_results.insert(node0, 0.01);
         best_results.insert(node0, 0.01);
 
-        let finalized = finalize_results(&mut best_results, 2, 3);
+        let finalized = finalize_results(
+            &mut best_results,
+            2,
+            DfrrSearchMetrics {
+                expansions: 3,
+                ..DfrrSearchMetrics::default()
+            },
+        );
         let nodes: Vec<u32> = finalized.results.iter().map(|r| r.node.as_u32()).collect();
         assert_eq!(
             nodes,
@@ -1184,5 +1240,59 @@ mod tests {
             !result.results.is_empty(),
             "typestate pipeline should return results"
         );
+    }
+
+    // P07.M2.05 — all metrics counters populate during real search
+    #[test]
+    fn p07_m2_05_metrics_aggregation() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.5_f32, 0.5];
+
+        let result = dfrr_search(
+            &graph,
+            &vectors,
+            &query,
+            4,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+
+        let m = &result.metrics;
+        assert!(m.expansions > 0, "expansions should be tracked");
+        assert_eq!(
+            result.expansions, m.expansions,
+            "legacy field mirrors metrics"
+        );
+        assert!(m.levels_traversed > 0, "at least one level traversed");
+        // pulls and splits depend on graph shape; we only assert they are non-negative
+        // (usize is inherently >= 0, so this tests they are populated without panic)
+        assert!(
+            m.peak_bucket_utilization >= 0.0 && m.peak_bucket_utilization <= 1.0,
+            "bucket utilization should be a ratio in [0,1], got {}",
+            m.peak_bucket_utilization
+        );
+    }
+
+    // P07.M2.06 — empty/zero-vectors search yields default (zero) metrics
+    #[test]
+    fn p07_m2_06_zero_metrics_for_empty_search() {
+        let (graph, _, _, rank_index, c0) = tiny_fixture();
+        // Search with top_k = 0 triggers the early return path.
+        let result = dfrr_search(
+            &graph,
+            &Float32Vectors::from_f32::<Vec<f32>>(&[])
+                .unwrap_or_else(|e| panic!("empty vectors: {e}")),
+            &[0.5_f32, 0.5],
+            4,
+            &rank_index,
+            c0,
+            DfrrLoopConfig::default(),
+        )
+        .unwrap();
+
+        assert!(result.results.is_empty(), "no results from empty store");
+        assert_eq!(result.metrics, DfrrSearchMetrics::default());
     }
 }

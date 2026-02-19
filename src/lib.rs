@@ -12,6 +12,8 @@
 //! boundaries first. Search/build/snapshot algorithms are added in later
 //! milestones.
 
+#![feature(once_cell_try)]
+
 /// HNSW insertion/build helpers.
 pub mod build;
 /// DFRR kernel configuration types.
@@ -24,6 +26,8 @@ pub mod errors;
 pub mod graph;
 /// Three-lane index state architecture (staging/building/ready).
 pub mod index_state;
+/// Real DFRR kernel (`VectorKernel` implementation with lazy state).
+pub mod kernel;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;
 /// Baseline search API for phase 04.
@@ -43,8 +47,8 @@ pub use dfrr::rank::{
     ClusterAssignment, ClusterId, QueryCentroid, QueryRankStrategy, RankIndex, resolve_cluster,
 };
 pub use dfrr::search::{
-    C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT, DfrrLoopConfig, DfrrSearchResult,
-    c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
+    C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT, DfrrLoopConfig, DfrrSearchMetrics,
+    DfrrSearchResult, c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
 pub use errors::{
     BuildError, DfrrConfigError, FrontierError, GraphError, IndexStateError, PivotError,
@@ -52,6 +56,7 @@ pub use errors::{
 };
 pub use graph::{FlatGraph, LevelGraph};
 pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};
+pub use kernel::{DfrrKernel, DfrrKernelConfig};
 pub use mmap::{MmapBytes, MmapGraph};
 pub use search::{
     DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult,
