@@ -22,7 +22,7 @@ crc32fast.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing = "0.1"
+tracing.workspace = true
 
 [dev-dependencies]
 hnsw_rs.workspace = true

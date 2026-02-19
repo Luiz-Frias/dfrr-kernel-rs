@@ -552,7 +552,7 @@ pub fn dfrr_search(
     name = "kernel.dfrr.search_with_strategy",
     skip_all,
     fields(
-        top_k,
+        top_k = top_k,
         vector_count = vectors.len(),
         dimension = vectors.dimension(),
         rank_strategy = ?rank_strategy
