@@ -35,6 +35,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use std::collections::BinaryHeap;
 use std::marker::PhantomData;
+use tracing::{instrument, trace};
 
 /// Configuration for the DFRR search loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +548,16 @@ pub fn dfrr_search(
 }
 
 /// Run the DFRR search loop on a built HNSW graph with query-aware rank routing.
+#[instrument(
+    name = "kernel.dfrr.search_with_strategy",
+    skip_all,
+    fields(
+        top_k,
+        vector_count = vectors.len(),
+        dimension = vectors.dimension(),
+        rank_strategy = ?rank_strategy
+    )
+)]
 pub fn dfrr_search_with_strategy(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
@@ -693,6 +704,14 @@ fn expand_level(
         if batch.is_empty() {
             break;
         }
+        trace!(
+            level,
+            iteration = iterations,
+            frontier_size = frontier.len(),
+            batch_size = batch.len(),
+            expansions = state.total_expansions,
+            "dfrr expansion iteration"
+        );
 
         for entry in &batch {
             layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;

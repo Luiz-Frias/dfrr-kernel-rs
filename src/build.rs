@@ -6,6 +6,7 @@ use crate::graph::FlatGraph;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use std::cmp::{Ordering, Reverse};
+use tracing::instrument;
 
 /// Fixed seed used to produce deterministic node levels for `P04.M1`.
 pub const DEFAULT_LEVEL_SEED: u64 = 0xD4F6_59DE_0A97_2B4F_u64;
@@ -39,6 +40,17 @@ impl BuildResult {
 }
 
 /// Build an HNSW graph with deterministic level assignment and fixed seed.
+#[instrument(
+    name = "kernel.dfrr.build_graph",
+    skip_all,
+    fields(
+        vector_count = vectors.len(),
+        dimension = vectors.dimension(),
+        max_levels = config.max_levels,
+        max_neighbors = config.max_neighbors,
+        ef_construction = config.ef_construction
+    )
+)]
 pub fn build_graph(
     graph: &mut FlatGraph,
     vectors: &impl VectorStore,
