@@ -1,0 +1,306 @@
+{
+  "description": "Golden query/chunk pairs for DFRR vs HNSW benchmark recall validation",
+  "version": 1,
+  "repos": {
+    "dspy": {
+      "base_path": "tmp/dspy/dspy",
+      "queries": [
+        {
+          "query": "how does prediction work in dspy",
+          "expected_file": "predict/predict.py",
+          "expected_symbol": "Predict",
+          "why_golden": "Core Predict class - the primary interface for making predictions"
+        },
+        {
+          "query": "what is a dspy module",
+          "expected_file": "primitives/module.py",
+          "expected_symbol": "Module",
+          "why_golden": "Base Module class that all dspy modules inherit from"
+        },
+        {
+          "query": "how to define task signatures",
+          "expected_file": "signatures/signature.py",
+          "expected_symbol": "Signature",
+          "why_golden": "Signature system - defines input/output schema for predictions"
+        },
+        {
+          "query": "chain of thought implementation",
+          "expected_file": "predict/chain_of_thought.py",
+          "expected_symbol": "ChainOfThought",
+          "why_golden": "CoT prompting pattern implementation"
+        },
+        {
+          "query": "bootstrapping few-shot examples",
+          "expected_file": "teleprompt/bootstrap.py",
+          "expected_symbol": "BootstrapFewShot",
+          "why_golden": "Bootstrap optimizer for automatic few-shot example selection"
+        },
+        {
+          "query": "language model configuration",
+          "expected_file": "clients/lm.py",
+          "expected_symbol": "LM",
+          "why_golden": "LM client abstraction layer"
+        },
+        {
+          "query": "evaluation framework",
+          "expected_file": "evaluate/evaluate.py",
+          "expected_symbol": "Evaluate",
+          "why_golden": "Evaluation pipeline for scoring predictions"
+        },
+        {
+          "query": "streaming predictions",
+          "expected_file": "streaming/streaming_listener.py",
+          "expected_symbol": "StreamingListener",
+          "why_golden": "Streaming handler for real-time prediction output"
+        },
+        {
+          "query": "adapter system architecture",
+          "expected_file": "adapters/base.py",
+          "expected_symbol": "Adapter",
+          "why_golden": "Base adapter class for LM API integration"
+        }
+      ]
+    },
+    "pytorch": {
+      "base_path": "tmp/pytorch/pytorch",
+      "queries": [
+        {
+          "query": "neural network module base class",
+          "expected_file": "torch/nn/modules/module.py",
+          "expected_symbol": "Module",
+          "why_golden": "Foundation class for all neural network modules"
+        },
+        {
+          "query": "automatic differentiation system",
+          "expected_file": "torch/autograd/__init__.py",
+          "expected_symbol": "autograd",
+          "why_golden": "Autograd entry point - core of PyTorch's differentiation engine"
+        },
+        {
+          "query": "optimizer base implementation",
+          "expected_file": "torch/optim/optimizer.py",
+          "expected_symbol": "Optimizer",
+          "why_golden": "Base class for all optimization algorithms"
+        },
+        {
+          "query": "tensor class definition",
+          "expected_file": "torch/_tensor.py",
+          "expected_symbol": "Tensor",
+          "why_golden": "Core Tensor class - fundamental data structure"
+        },
+        {
+          "query": "functional neural network operations",
+          "expected_file": "torch/nn/functional.py",
+          "expected_symbol": "functional",
+          "why_golden": "Stateless functional API for neural network operations"
+        },
+        {
+          "query": "data loading and batching",
+          "expected_file": "torch/utils/data/dataloader.py",
+          "expected_symbol": "DataLoader",
+          "why_golden": "DataLoader - primary interface for data loading pipelines"
+        },
+        {
+          "query": "distributed training communication",
+          "expected_file": "torch/distributed/__init__.py",
+          "expected_symbol": "distributed",
+          "why_golden": "Distributed training primitives entry point"
+        }
+      ]
+    },
+    "langchain": {
+      "base_path": "tmp/langchain/langchain",
+      "queries": [
+        {
+          "query": "chain base class implementation",
+          "expected_file": "libs/langchain/langchain_classic/chains/base.py",
+          "expected_symbol": "Chain",
+          "why_golden": "Base Chain class - foundation for all LangChain chains"
+        },
+        {
+          "query": "language model base interface",
+          "expected_file": "libs/core/langchain_core/language_models/llms.py",
+          "expected_symbol": "BaseLLM",
+          "why_golden": "Base LLM interface - abstraction layer for language models"
+        },
+        {
+          "query": "prompt template system",
+          "expected_file": "libs/core/langchain_core/prompts/base.py",
+          "expected_symbol": "BasePromptTemplate",
+          "why_golden": "PromptTemplate base - core prompt engineering abstraction"
+        },
+        {
+          "query": "vector store interface",
+          "expected_file": "libs/core/langchain_core/vectorstores/base.py",
+          "expected_symbol": "VectorStore",
+          "why_golden": "VectorStore interface - abstraction for vector databases"
+        },
+        {
+          "query": "retriever base implementation",
+          "expected_file": "libs/core/langchain_core/retrievers.py",
+          "expected_symbol": "BaseRetriever",
+          "why_golden": "Retriever base class - foundation for document retrieval"
+        },
+        {
+          "query": "document schema definition",
+          "expected_file": "libs/core/langchain_core/documents/base.py",
+          "expected_symbol": "Document",
+          "why_golden": "Document class - core data model for text content"
+        },
+        {
+          "query": "output parser interface",
+          "expected_file": "libs/core/langchain_core/output_parsers/base.py",
+          "expected_symbol": "BaseOutputParser",
+          "why_golden": "Output parser base - structured output extraction"
+        }
+      ]
+    },
+    "fastapi": {
+      "base_path": "tmp/fastapi/fastapi",
+      "queries": [
+        {
+          "query": "fastapi application class and route registration",
+          "expected_file": "fastapi/applications.py",
+          "expected_symbol": "FastAPI",
+          "why_golden": "Core FastAPI app class - entry point for all ASGI applications"
+        },
+        {
+          "query": "api router and route definition",
+          "expected_file": "fastapi/routing.py",
+          "expected_symbol": "APIRouter",
+          "why_golden": "APIRouter - modular routing with path operations and decorators"
+        },
+        {
+          "query": "dependency injection resolution",
+          "expected_file": "fastapi/dependencies/utils.py",
+          "expected_symbol": "solve_dependencies",
+          "why_golden": "DI solver - resolves dependency graph for request handlers"
+        },
+        {
+          "query": "query path body parameter definitions",
+          "expected_file": "fastapi/params.py",
+          "expected_symbol": "Query",
+          "why_golden": "Parameter classes (Query, Path, Body, Header) for request parsing"
+        },
+        {
+          "query": "oauth2 password bearer security",
+          "expected_file": "fastapi/security/oauth2.py",
+          "expected_symbol": "OAuth2PasswordBearer",
+          "why_golden": "OAuth2 security scheme - token-based authentication flow"
+        },
+        {
+          "query": "request parameter function helpers",
+          "expected_file": "fastapi/param_functions.py",
+          "expected_symbol": "Depends",
+          "why_golden": "Depends() - the fundamental dependency injection marker"
+        },
+        {
+          "query": "api key security scheme",
+          "expected_file": "fastapi/security/api_key.py",
+          "expected_symbol": "APIKeyHeader",
+          "why_golden": "API key authentication via header, query, or cookie"
+        }
+      ]
+    },
+    "sqlmodel": {
+      "base_path": "tmp/sqlmodel/sqlmodel",
+      "queries": [
+        {
+          "query": "sqlmodel base class and field definition",
+          "expected_file": "sqlmodel/main.py",
+          "expected_symbol": "SQLModel",
+          "why_golden": "Core SQLModel class - merges Pydantic BaseModel with SQLAlchemy ORM"
+        },
+        {
+          "query": "database session management",
+          "expected_file": "sqlmodel/orm/session.py",
+          "expected_symbol": "Session",
+          "why_golden": "Session wrapper - query execution and ORM lifecycle management"
+        },
+        {
+          "query": "sql select expression building",
+          "expected_file": "sqlmodel/sql/expression.py",
+          "expected_symbol": "select",
+          "why_golden": "Type-safe select() statement construction for queries"
+        },
+        {
+          "query": "pydantic sqlalchemy compatibility layer",
+          "expected_file": "sqlmodel/_compat.py",
+          "expected_symbol": "_compat",
+          "why_golden": "Compatibility bridge between Pydantic v1/v2 and SQLAlchemy"
+        },
+        {
+          "query": "field default values and configuration",
+          "expected_file": "sqlmodel/default.py",
+          "expected_symbol": "Default",
+          "why_golden": "Default value handling for SQLModel fields"
+        },
+        {
+          "query": "sqlmodel public api exports",
+          "expected_file": "sqlmodel/__init__.py",
+          "expected_symbol": "SQLModel",
+          "why_golden": "Public API surface - all user-facing symbols exported here"
+        },
+        {
+          "query": "generated select query helpers",
+          "expected_file": "sqlmodel/sql/_expression_select_gen.py",
+          "expected_symbol": "SelectOfScalar",
+          "why_golden": "Code-generated typed select overloads for type safety"
+        }
+      ]
+    },
+    "pydantic": {
+      "base_path": "tmp/pydantic/pydantic",
+      "queries": [
+        {
+          "query": "pydantic base model class",
+          "expected_file": "pydantic/main.py",
+          "expected_symbol": "BaseModel",
+          "why_golden": "Core BaseModel - foundation for all Pydantic data validation"
+        },
+        {
+          "query": "field definition and metadata",
+          "expected_file": "pydantic/fields.py",
+          "expected_symbol": "Field",
+          "why_golden": "Field() function - configures validation, defaults, and metadata"
+        },
+        {
+          "query": "field and model validators",
+          "expected_file": "pydantic/functional_validators.py",
+          "expected_symbol": "field_validator",
+          "why_golden": "@field_validator and @model_validator decorators for custom validation"
+        },
+        {
+          "query": "custom serialization decorators",
+          "expected_file": "pydantic/functional_serializers.py",
+          "expected_symbol": "field_serializer",
+          "why_golden": "@field_serializer and @model_serializer for custom output formatting"
+        },
+        {
+          "query": "type adapter for arbitrary validation",
+          "expected_file": "pydantic/type_adapter.py",
+          "expected_symbol": "TypeAdapter",
+          "why_golden": "TypeAdapter - validates any type without requiring a BaseModel"
+        },
+        {
+          "query": "json schema generation from models",
+          "expected_file": "pydantic/json_schema.py",
+          "expected_symbol": "GenerateJsonSchema",
+          "why_golden": "JSON Schema generator - produces OpenAPI-compatible schemas"
+        },
+        {
+          "query": "model metaclass construction",
+          "expected_file": "pydantic/_internal/_model_construction.py",
+          "expected_symbol": "ModelMetaclass",
+          "why_golden": "Metaclass that powers BaseModel creation and field resolution"
+        },
+        {
+          "query": "core schema generation from type hints",
+          "expected_file": "pydantic/_internal/_generate_schema.py",
+          "expected_symbol": "GenerateSchema",
+          "why_golden": "Schema generator - converts Python type annotations to validation schemas"
+        }
+      ]
+    }
+  }
+}

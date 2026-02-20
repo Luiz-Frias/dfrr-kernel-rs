@@ -1,0 +1,88 @@
+# =============================================================================
+# DFRR KERNEL — COMMIT MESSAGE TEMPLATE
+# =============================================================================
+# Format: <type>(<scope>): <subject>
+#
+# Example: feat(dfrr): add pivotized bucketed frontier search
+# Example: fix(mmap): resolve CRC32 checksum mismatch on reload
+# Example: perf(quantization): SIMD-accelerate SQ8 distance computation
+# =============================================================================
+
+# <type>(<scope>): <subject>
+
+# <body>
+# - Explain WHAT changed and WHY (not HOW)
+# - Reference Rust patterns/idioms when relevant
+# - Note any safety or determinism implications
+# - Wrap at 72 characters
+
+# <footer>
+# - BREAKING CHANGE: description
+# - Closes #123, Fixes #456
+
+# =============================================================================
+# COMMIT TYPES
+# =============================================================================
+# feat:     New feature (triggers MINOR version bump)
+# fix:      Bug fix (triggers PATCH version bump)
+# docs:     Documentation only
+# style:    Code style (formatting, no logic change)
+# refactor: Code restructure (neither fix nor feature)
+# perf:     Performance improvement
+# test:     Adding or updating tests
+# build:    Build system, Cargo.toml, dependencies
+# ci:       CI/CD configuration (GitHub Actions)
+# chore:    Maintenance, tooling, configs
+# revert:   Reverts a previous commit
+#
+# =============================================================================
+# SCOPES (single-crate kernel repo)
+# =============================================================================
+#
+# --- Core Algorithm ---
+# dfrr          DFRR search loop, frontier, pivot selection
+# hnsw          HNSW graph construction and navigation
+# quantization  SQ8/PQ quantization primitives
+# mmap          Memory-mapped file I/O, snapshot persistence
+# distance      Distance metrics (cosine, dot, L2)
+#
+# --- Supporting ---
+# types         Domain types, newtypes, validated constructors
+# config        Configuration schema, parameters
+# bench         Benchmarks, golden queries
+# deps          Dependency updates (Cargo.lock, deny.toml)
+# tooling       justfile, pre-commit, rustfmt, clippy configs
+# ci            GitHub Actions, CI/CD workflows
+# docs          README, architecture docs, API docs
+# tests         Integration/E2E tests
+#
+# =============================================================================
+# RUST-SPECIFIC CONVENTIONS
+# =============================================================================
+# When touching Rust code, note in body:
+# - Safety: Does this involve unsafe blocks? If so, explain invariants.
+# - Ownership: Any notable ownership/borrowing decisions?
+# - Error handling: New error variants? Error propagation changes?
+# - Async: Cancellation-safe? Blocking operations properly handled?
+#
+# =============================================================================
+# GUIDELINES
+# =============================================================================
+# 1. Subject: max 50 chars, imperative mood ("add" not "added")
+# 2. Subject: no trailing period
+# 3. Body: separated by blank line, wrap at 72 chars
+# 4. Body: explain what/why, not how
+# 5. Footer: reference issues, note breaking changes
+# 6. BREAKING CHANGE in footer triggers MAJOR version bump
+#
+# =============================================================================
+# EXAMPLES
+# =============================================================================
+# feat(dfrr): add rank-based bucketed frontier pruning
+# fix(mmap): handle partial writes during snapshot flush
+# perf(quantization): batch SQ8 encoding with SIMD intrinsics
+# refactor(hnsw): simplify layer selection with geometric distribution
+# test(dfrr): add golden query regression suite
+# docs: update architecture diagram for Phase 10
+# build(deps): bump memmap2 to 0.10 for splice support
+

@@ -1,0 +1,144 @@
+# =============================================================================
+# PRE-COMMIT CONFIGURATION — dfrr-kernel-rs (single crate)
+# =============================================================================
+
+minimum_pre_commit_version: "3.7.0"
+default_language_version:
+  python: python3
+default_install_hook_types:
+  - pre-commit
+  - pre-push
+  - commit-msg
+default_stages:
+  - pre-commit
+fail_fast: true
+exclude: |
+  (?x)^(
+    \.git/|
+    \.venv/|
+    target/|
+    \.cargo/|
+    \.DS_Store
+  )
+
+repos:
+  # ===========================================================================
+  # SECURITY & SECRETS
+  # ===========================================================================
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+        name: gitleaks (secrets scan)
+        stages: [pre-commit, pre-push]
+        args: ["--config", ".gitleaks.toml", "--no-banner", "--redact"]
+
+  # ===========================================================================
+  # GENERAL HYGIENE
+  # ===========================================================================
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=2048"]
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+
+  # ===========================================================================
+  # TOML FORMATTING
+  # ===========================================================================
+  - repo: https://github.com/ComPWA/taplo-pre-commit
+    rev: v0.9.3
+    hooks:
+      - id: taplo-format
+        name: taplo (TOML format)
+        stages: [pre-commit]
+
+  # ===========================================================================
+  # RUST QUALITY & TESTING
+  # ===========================================================================
+  - repo: https://github.com/AndrejOrsula/pre-commit-cargo
+    rev: 0.5.0
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        stages: [pre-commit]
+      - id: cargo-clippy
+        name: cargo clippy (production)
+        stages: [pre-commit]
+        require_serial: true
+        args: [
+          "--lib",
+          "--bins",
+          "--all-features",
+          "--",
+          "-D",
+          "warnings",
+          "-D",
+          "clippy::unwrap_used",
+          "-D",
+          "clippy::expect_used",
+          "-D",
+          "clippy::panic",
+          "-D",
+          "clippy::allow_attributes",
+          "-W",
+          "clippy::await_holding_lock",
+          "-W",
+          "clippy::dbg_macro",
+          "-W",
+          "clippy::todo",
+          "-W",
+          "clippy::unimplemented",
+          "-D",
+          "unused_must_use",
+        ]
+      - id: cargo-deny-check
+        name: cargo deny
+        stages: [pre-push]
+
+  - repo: local
+    hooks:
+      - id: cargo-nextest-unit
+        name: cargo nextest (unit)
+        entry: cargo nextest run --lib
+        language: system
+        stages: [pre-commit]
+        files: \.(rs|toml)$
+        pass_filenames: false
+        require_serial: true
+
+      - id: cargo-nextest-all
+        name: cargo nextest (all)
+        entry: cargo nextest run --all-targets
+        language: system
+        stages: [pre-push]
+        files: \.(rs|toml)$
+        pass_filenames: false
+
+      - id: cargo-test-doc
+        name: cargo test (doc)
+        entry: cargo test --doc
+        language: system
+        stages: [pre-push]
+        files: \.(rs|toml)$
+        pass_filenames: false
+
+  # ===========================================================================
+  # COMMITS
+  # ===========================================================================
+  - repo: https://github.com/commitizen-tools/commitizen
+    rev: v4.13.0
+    hooks:
+      - id: commitizen
+        stages: [commit-msg]
+
+  - repo: https://github.com/jorisroovers/gitlint
+    rev: v0.19.1
+    hooks:
+      - id: gitlint
+        stages: [commit-msg]

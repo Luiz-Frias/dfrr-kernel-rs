@@ -1,0 +1,46 @@
+# =============================================================================
+# GITLINT CONFIGURATION
+# =============================================================================
+# Keep commit checks aligned with standard Conventional Commits:
+# <type>[optional scope][!]: <description>
+# =============================================================================
+
+[general]
+# Body is optional and body line wrapping is not part of the Conventional
+# Commits spec.
+ignore=B6,B1
+# Silence gitlint regex migration warnings in newer releases.
+regex-style-search=true
+ignore-merge-commits=true
+ignore-fixup-commits=true
+ignore-fixup-amend-commits=true
+ignore-squash-commits=true
+ignore-revert-commits=true
+contrib=
+ignore-stdin=false
+verbosity=2
+debug=false
+
+[title-match-regex]
+# Conventional Commits v1.0.0:
+# <type>[optional scope][!]: <description>
+regex=^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9._/-]+\))?(!)?: .+$
+
+[title-max-length]
+# Keep header readable while allowing scoped commits.
+line-length=72
+
+[title-trailing-whitespace]
+
+[title-hard-tab]
+
+[body-first-line-empty]
+# Keep a blank line between title and body when body exists.
+
+[ignore-by-title]
+# Ignore generated commit formats.
+regex=^(Merge|Revert|fixup!|squash!|amend!).*
+
+[ignore-body-lines]
+# Ignore common metadata trailers.
+regex=(Signed-off-by:|Co-authored-by:|Generated with|Reviewed-by:|Acked-by:|Tested-by:)

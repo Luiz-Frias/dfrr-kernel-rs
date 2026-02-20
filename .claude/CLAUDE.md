@@ -1,0 +1,162 @@
+# CLAUDE.md — dfrr-kernel-rs
+
+This file provides guidance to Claude Code when working with code in this repository.
+
+## Project Overview
+
+**dfrr-kernel-rs** is the DFRR (Deterministic Frontier-Reduced Retrieval) search kernel — an experimental HNSW variant optimized for semantic code search. Licensed under BSL 1.1 (core IP). This is a private single-crate repository extracted from the `semantic-code-agents-rs` monolith.
+
+The production default in the public monolith remains `hnsw_rs` in `semantic-code-vector`. This crate provides the experimental DFRR kernel with:
+
+- Flat `Vec<u32>` adjacency graph (cache-friendly layout)
+- SQ8 quantized vector storage with per-dimension scale/zero
+- Rank-based bucketed frontier (distribution-invariant pruning)
+- Three-lane query architecture (flat cosine → HNSW build → shadow PQ)
+- Memory-mapped snapshot persistence with CRC32 integrity
+
+## Build & Development Commands
+
+```bash
+# Setup
+just setup                    # Install all dev tools (mise, prek hooks, cargo tools)
+just verify                   # Verify dev environment is complete
+
+# Build
+cargo build                   # Debug build
+just build-release            # Release build
+
+# Testing
+just test-unit                # Unit tests only (nextest, fast — pre-commit)
+just test                     # All targets (nextest)
+just test-all                 # Full suite: nextest + doc tests (pre-push)
+cargo nextest run --lib -E 'test(name_pattern)'  # Single test by name
+
+# Linting & Formatting
+just fmt                      # Format code (cargo fmt)
+just clippy                   # Clippy: production + tests
+just clippy-fix               # Auto-fix clippy warnings
+
+# Quality gates
+just check                    # fmt-check + clippy + test-unit (pre-commit equivalent)
+just check-all                # check + test-all + deny + audit (pre-push equivalent)
+just pc                       # Run prek pre-commit hooks on staged files
+just pc-full                  # Full gate before pushing
+```
+
+## Architecture
+
+Single crate with internal module structure:
+
+```
+src/
+├── lib.rs              # Public API surface
+├── types.rs            # NodeId, ClusterId, DfrrConfig
+├── errors.rs           # GraphError, SnapshotError, SearchError
+├── config.rs           # Configuration validation
+├── graph.rs            # LevelGraph, FlatGraph (flat Vec<u32> adjacency)
+├── vectors.rs          # VectorStore trait, QuantizedVectors, Float32Vectors
+├── build.rs            # HNSW graph construction
+├── search.rs           # Baseline HNSW search (greedy descent + beam search)
+├── snapshot.rs         # Three-file snapshot IO (manifest + graph.bin + vectors.bin)
+├── mmap.rs             # Memory-mapped file access (only unsafe code location)
+├── index_state.rs      # Three-lane IndexState (Staging → Ready)
+├── kernel.rs           # DfrrKernel: VectorKernel trait implementation
+└── dfrr/               # DFRR-specific search components
+    ├── mod.rs
+    ├── rank.rs          # RankIndex: per-cluster percentile rank computation
+    ├── frontier.rs      # BucketedFrontier: rank-based bucketed frontier
+    ├── pivots.rs        # Pivot selection for level-to-level transitions
+    ├── search.rs        # DFRR search loop with rank-based pruning
+    └── distance.rs      # Distance metrics (cosine, dot)
+```
+
+### Key Design Patterns
+
+- **Rank-based frontier**: Buckets by percentile rank within cluster (distribution-invariant), not raw distance
+- **Three-lane architecture**: Lane 1 (flat cosine for instant queries), Lane 2 (background HNSW build), Lane 3 (shadow PQ measurement)
+- **Hard cutover**: No two-tier merge — `IndexState::Staging → Ready` via `try_promote` with recall@k validation
+- **Typestate search pipeline**: `SearchPlanBuilder::new().resolve_query_cluster().with_beam_width().build().run_search().finalize()`
+- **Cache-friendly layout**: Flat `Vec<u32>` adjacency so traversal walks contiguous memory
+
+### Dependencies
+
+- `semantic-code-shared` (from crates.io) — Error envelopes, Result<T>, concurrency primitives
+- `semantic-code-vector` (from crates.io) — SQ8 quantization, mmap primitives, HNSW types
+
+## Rust-Specific Rules
+
+### Production Code
+
+- **No `unwrap()` / `expect()` / `panic!()`** — enforced via `#![deny(clippy::unwrap_used)]` etc.
+- **No `#[allow(clippy::*)]`** in production — enforced via `-D clippy::allow_attributes`
+- **`unsafe` is denied by default**. Only `src/mmap.rs` has a scoped allow with documented safety invariants.
+- Use `Result` + `?` + context everywhere.
+
+### Test Code
+
+- `#[allow(clippy::foo, reason = "...")]` is OK in tests — reason is **required**
+- Tests use `cargo-nextest`
+
+### Lint Config
+
+Pedantic + nursery clippy groups are enabled as warnings. Key denials in `Cargo.toml` under `[lints]`.
+
+## Toolchain
+
+| Tool | Purpose |
+|------|---------|
+| `mise` | Version management + env vars (see `mise.toml`) |
+| `just` | Task runner (`justfile`) |
+| `prek` | Pre-commit hooks (Rust-based, fast) |
+| `sccache` | Compilation cache (`RUSTC_WRAPPER=sccache`) |
+| `bacon` | Background TUI checker |
+| `cargo-nextest` | Fast test runner |
+
+- **Rust edition**: 2024 (`rust-version = "1.95.0"`, nightly channel)
+- **Incremental compilation disabled** — sccache replaces it
+
+## Structured Tracing
+
+Uses `tracing` crate for structured spans and events.
+
+### Span Naming Convention
+
+`kernel.dfrr.{operation}` — examples:
+- `kernel.dfrr.search` — per-query span
+- `kernel.dfrr.search_with_strategy` — typestate pipeline span
+- `kernel.dfrr.build_state` — one-time initialization
+
+## Commit Conventions
+
+- Conventional commits enforced by `commitizen` + `gitlint` hooks
+- Format: `<type>(<scope>): <subject>`
+- Types: `feat|fix|docs|style|refactor|perf|test|build|ci|chore`
+- Scopes: `dfrr|hnsw|quantization|mmap|distance|types|config|bench|deps|tooling|ci|docs|tests`
+- Subject: max 50 chars, imperative mood, no period
+
+## Safety Boundary
+
+Unsafe code is restricted to `src/mmap.rs`. The wrapper API exposes immutable bytes only and keeps mmap invariants local.
+
+## Current Development Phase
+
+Active development on DFRR algorithm phases. See `docs/plans/` for the full roadmap:
+- **Phase 01-04**: Complete (foundations, graph, search, safety)
+- **Phase 05**: Complete (rank-based frontier, three-lane architecture, pivot selection, DFRR loop)
+- **Phase 06-07**: Integration, feature gating, benchmarks, observability
+- **Phase 08+**: Shadow PQ instrumentation, conditional PQ bounds
+
+## Key Files
+
+| File | What it teaches |
+|------|-----------------|
+| `src/dfrr/search.rs` | DFRR search loop with rank-based bucketed frontier |
+| `src/dfrr/rank.rs` | Per-cluster percentile rank computation |
+| `src/dfrr/frontier.rs` | BucketedFrontier rank-based design |
+| `src/index_state.rs` | Three-lane IndexState (Staging → Ready) |
+| `src/kernel.rs` | VectorKernel trait implementation |
+| `src/graph.rs` | Flat Vec<u32> adjacency graph |
+| `src/vectors.rs` | VectorStore trait, SQ8 + f32 storage |
+| `src/mmap.rs` | Safe mmap wrapper (only unsafe location) |
+| `src/snapshot.rs` | Three-file snapshot IO with CRC32 |
+| `docs/dfrr-hnsw.md` | Algorithm documentation and phase status |

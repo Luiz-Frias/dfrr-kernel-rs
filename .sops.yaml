@@ -1,0 +1,68 @@
+# =============================================================================
+# SOPS Configuration - Encrypted Secrets Management
+# =============================================================================
+#
+# This file tells SOPS how to encrypt/decrypt secrets in this repo.
+# Reference: https://github.com/getsops/sops
+#
+# =============================================================================
+# SETUP GUIDE (One-time per machine)
+# =============================================================================
+#
+# 1. INSTALL TOOLS
+#    -------------
+#    # Any OS
+#    mise install sops age
+#
+# 2. GENERATE YOUR AGE KEYPAIR
+#    --------------------------
+#    # Creates ~/.config/sops/age/keys.txt (private key - NEVER share/commit!)
+#    mkdir -p ~/.config/sops/age
+#    age-keygen -o ~/.config/sops/age/keys.txt
+#
+#    # This outputs your PUBLIC key (starts with "age1...") - copy it!
+#    # Example output:
+#    #   Public key: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+#
+# 3. ADD YOUR PUBLIC KEY BELOW
+#    --------------------------
+#    Add your public key to the `age:` list below (one per line, with leading dash).
+#    Commit this file so other machines can encrypt files you can decrypt.
+#
+# 4. PULL ON SECOND MACHINE & REPEAT STEPS 1-3
+#    ------------------------------------------
+#    Generate a NEW keypair on the second machine and add THAT public key too.
+#    Now files encrypted with SOPS can be decrypted on EITHER machine.
+#
+# =============================================================================
+# DAILY USAGE
+# =============================================================================
+#
+# ENCRYPT your .env (creates .env.enc):
+#   sops -e .env > .env.enc
+#
+# DECRYPT to stdout (preview):
+#   sops -d .env.enc
+#
+# DECRYPT to file:
+#   sops -d .env.enc > .env
+#
+# EDIT encrypted file in-place (opens $EDITOR):
+#   sops .env.enc
+#
+# RE-ENCRYPT after adding new recipient key:
+#   sops updatekeys .env.enc
+#
+# =============================================================================
+
+creation_rules:
+  # Default rule for .env files (matches input .env or output .env.enc)
+  - path_regex: \.env(\.enc)?$
+    age:
+      # =========================================================================
+      # ADD YOUR PUBLIC KEYS BELOW (one per machine)
+      # =========================================================================
+      # Format: age1<base62-encoded-public-key>
+      #
+      # YOUR KEYS:
+      - age1cpm46dfk6v5lyyvng9u8t0cuxtg7n0axjt66ws23dy4aahsjnq0q274r9q

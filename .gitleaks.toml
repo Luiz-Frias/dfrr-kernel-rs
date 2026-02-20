@@ -1,0 +1,158 @@
+# =============================================================================
+# GITLEAKS CONFIGURATION — dfrr-kernel-rs
+# =============================================================================
+# Secrets detection rules for pre-commit scanning.
+# https://github.com/gitleaks/gitleaks
+# =============================================================================
+
+title = "DFRR Kernel Gitleaks Configuration"
+
+[extend]
+# Extend the default gitleaks rules
+useDefault = true
+
+[allowlist]
+description = "Global allowlist for Rust project"
+
+# Allow paths that shouldn't be scanned
+paths = [
+    # Version control
+    '''^\.git/''',
+
+    # Rust build artifacts
+    '''^target/''',
+    '''^\.cargo/''',
+    '''\.rustup/''',
+
+    # IDE and editor
+    '''^\.idea/''',
+    '''^\.vscode/''',
+    '''^\.cursor/''',
+
+    # Data and artifacts
+    '''^artifacts/''',
+
+    # DVC pointer files (contain MD5 hashes, not secrets)
+    '''\.dvc$''',
+    '''^\.dvc/''',
+
+    # Test fixtures that may contain example keys
+    '''^tests/fixtures/''',
+
+    # SOPS config contains age PUBLIC keys (meant to be committed)
+    '''\.sops\.yaml$''',
+]
+
+# Allow specific regex patterns (e.g., example keys in docs)
+regexes = [
+    # Example/placeholder keys in documentation
+    '''example[_-]?(api[_-]?)?key''',
+    '''EXAMPLE[_-]?(API[_-]?)?KEY''',
+    '''your[_-]?api[_-]?key[_-]?here''',
+
+    # Rust doc comments with example placeholders
+    '''///.*(?:example|placeholder|your_)''',
+
+    # Test fixture identifiers
+    '''test[_-]?(?:api[_-]?)?key''',
+    '''mock[_-]?(?:api[_-]?)?key''',
+    '''fixture[_-]?(?:api[_-]?)?key''',
+
+    # Cargo.toml placeholder versions
+    '''version\s*=\s*"0\.0\.0"''',
+
+    # age PUBLIC keys (start with "age1") - safe to commit
+    '''age1[a-z0-9]{58}''',
+]
+
+# Allow specific commits (use sparingly)
+commits = []
+
+# Allow specific stopwords
+stopwords = [
+    "example",
+    "sample",
+    "test",
+    "dummy",
+    "placeholder",
+    "fixture",
+    "mock",
+    "fake",
+]
+
+# =============================================================================
+# CUSTOM RULES FOR RUST PROJECTS
+# =============================================================================
+
+# Detect hardcoded API keys in Rust source
+[[rules]]
+id = "rust-hardcoded-api-key"
+description = "Hardcoded API key in Rust source"
+regex = '''(?i)(?:api[_-]?key|apikey)\s*[:=]\s*["']([a-zA-Z0-9_\-]{32,})["']'''
+entropy = 3.5
+tags = ["key", "API", "rust"]
+path = '''\.rs$'''
+
+[rules.allowlist]
+regexes = [
+    '''(?i)example''',
+    '''(?i)placeholder''',
+    '''(?i)your.*here''',
+    '''(?i)test''',
+    '''(?i)mock''',
+]
+
+# Detect secrets in Rust const/static declarations
+[[rules]]
+id = "rust-const-secret"
+description = "Secret in Rust const/static declaration"
+regex = '''(?:const|static)\s+(?:mut\s+)?[A-Z_]+(?:SECRET|KEY|TOKEN|PASSWORD|CREDENTIAL)[A-Z_]*\s*:\s*&?str\s*=\s*["']([^"']{16,})["']'''
+entropy = 3.0
+tags = ["secret", "rust", "const"]
+path = '''\.rs$'''
+
+[rules.allowlist]
+regexes = [
+    '''(?i)example''',
+    '''(?i)placeholder''',
+    '''(?i)test''',
+]
+
+# Detect secrets in .env files
+[[rules]]
+id = "dotenv-secret"
+description = "Secret in .env file"
+regex = '''(?:SECRET|KEY|TOKEN|PASSWORD|CREDENTIAL)[A-Z_]*\s*=\s*["']?([a-zA-Z0-9_\-]{16,})["']?'''
+entropy = 3.5
+tags = ["secret", "env"]
+path = '''\.env(?:\..*)?$'''
+
+[rules.allowlist]
+regexes = [
+    '''(?i)example''',
+    '''(?i)placeholder''',
+    '''(?i)your.*here''',
+    '''changeme''',
+]
+
+# Detect secrets in config.toml
+[[rules]]
+id = "toml-secret"
+description = "Secret in TOML configuration"
+regex = '''(?i)(?:secret|key|token|password|credential)\s*=\s*["']([a-zA-Z0-9_\-]{16,})["']'''
+entropy = 3.5
+tags = ["secret", "toml", "config"]
+path = '''\.toml$'''
+
+[rules.allowlist]
+regexes = [
+    '''(?i)example''',
+    '''(?i)placeholder''',
+    '''(?i)test''',
+]
+paths = [
+    '''Cargo\.toml$''',
+    '''rustfmt\.toml$''',
+    '''clippy\.toml$''',
+    '''deny\.toml$''',
+]
