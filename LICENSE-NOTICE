@@ -1,0 +1,32 @@
+License Notice for semantic-code-dfrr-hnsw
+==========================================
+
+This crate is licensed under the Business Source License 1.1 (BSL 1.1).
+It is NOT covered by the workspace-level MIT OR Apache-2.0 license.
+
+What this means
+---------------
+
+BEFORE 2027-08-20 (Change Date):
+  - You MAY: read, study, copy, modify, and redistribute the source code.
+  - You MAY: use it for non-production evaluation, testing, academic
+    research, and personal non-commercial projects.
+  - You MAY: use it internally within your organization.
+  - You MAY NOT: use it in production as part of a commercial product or
+    service that competes with this project's semantic code search
+    capabilities.
+
+AFTER 2027-08-20 (Change Date):
+  - The license automatically converts to Apache License, Version 2.0.
+  - All BSL restrictions are removed.
+  - You may use it for any purpose, including commercial, under Apache 2.0
+    terms.
+
+Rest of the workspace
+---------------------
+
+All other crates in the semantic-code-agents-rs workspace remain licensed
+under MIT OR Apache-2.0. Only the crates/dfrr_hnsw directory is covered
+by BSL 1.1.
+
+See LICENSE in this directory for the full license text.
