@@ -16,8 +16,7 @@
 //!   Fast but produces scattered point clouds that systematically disadvantage
 //!   HNSW's greedy descent.
 
-use semantic_code_adapters::TreeSitterSplitter;
-use semantic_code_adapters::embedding::onnx::{OnnxEmbedding, OnnxEmbeddingConfig};
+use semantic_code_adapters::{OnnxEmbedding, OnnxEmbeddingConfig, TreeSitterSplitter};
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
     Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
