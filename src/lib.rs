@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2025-2026 Luiz Frias. All rights reserved.
+// Licensed under the Business Source License 1.1.
+// See LICENSE in this crate's directory for details.
+// Change Date: 2027-08-20 | Change License: Apache-2.0
+
 //! # semantic-code-dfrr-hnsw
 //!
 //! Experimental DFRR/HNSW kernel scaffolding.
