@@ -1,0 +1,62 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Testing, Benchmarks & Fuzzing
+
+## Testing Approach (Hybrid TDD)
+When to use **TDD** (test-first):
+- New public APIs / trait definitions → defines the contract upfront
+- Bug fixes → write failing test that reproduces, then fix
+- Complex business logic with many edge cases
+
+When to use **Test-After**:
+- Prototyping / exploratory spikes → move fast, lock down before merge
+- Integration / E2E tests → system must exist first
+- Internal implementation details that may change
+
+**Gate loop**: `just pc-full` runs full test suite before commit/push.
+
+## MUST
+- **Do not commit with failing tests**.
+- **Tests must be deterministic**:
+  - Avoid timing-dependent assertions and race-sensitive behavior.
+  - Seed randomness where applicable.
+- **Avoid flaky tests**: if a test is flaky, fix it or gate it explicitly.
+- **Test behavior, not implementation details** (especially across module boundaries).
+- **Keep tests focused**: avoid “giant test functions” that cover multiple behaviors.
+
+## SHOULD
+- Use **unit tests** (`#[test]`) for local behavior.
+- Use **integration tests** (`tests/`) for cross-module contracts.
+- Use **property-based testing** (e.g., `proptest`) for invariants and edge cases.
+- Use clear naming and structure (`#[cfg(test)]` modules, helpers/fixtures).
+- Add **async tests** (`tokio::test`) for async components; always include timeouts.
+- Add **benchmarks** for critical hot paths (e.g., Criterion) and watch regressions.
+- Use **snapshot testing** (e.g., `insta`) for complex outputs where it improves clarity.
+- Consider **fuzzing** (`cargo-fuzz`) for parsers, boundary layers, and unsafe-adjacent code.
+- Consider **mutation testing** (`cargo-mutants`) to assess test-suite effectiveness.
+
+## Anti-patterns to avoid
+- Over-mocking that tests mocks instead of behavior
+- Test-order dependencies / shared global test state
+- Ignoring slow test suite growth
+
+## MAY (Advanced)
+- Custom test harnesses/runners for domain-specific validation
+- Contract testing for service boundaries
+- Differential testing across multiple implementations
+
+## Experimental (opt-in only)
+- See `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (Testing)
+
+## Enforcement (recommended)
+- Make CI run `cargo test` on every change.
+- Keep a small benchmark suite for performance-sensitive kernels.
+
+## Quick checklist
+- Tests are deterministic, focused, and behavior-driven
+- Async tests include timeouts and clean shutdowns
+- Benchmarks/fuzzing exist for critical or risky components
+- CI runs `cargo test` (and benchmarks when relevant)

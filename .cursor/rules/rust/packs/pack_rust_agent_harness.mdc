@@ -1,0 +1,28 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Pack: Rust Agent Harness
+
+Use this pack when building agent orchestrators, tool routers, background workers, and long-lived async components.
+
+## Load these modules (in order)
+- `.cursor/rules/rust/modules/00_rust_core_guardrails.mdc`
+- `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc`
+- `.cursor/rules/rust/modules/06_agent_policy_matrix.mdc`
+- `.cursor/rules/rust/modules/11_agent_dev_loop_and_models.mdc`
+- `.cursor/rules/rust/modules/30_error_handling.mdc`
+- `.cursor/rules/rust/modules/40_async_concurrency_and_services.mdc`
+- `.cursor/rules/rust/modules/70_testing_bench_fuzz.mdc`
+
+## Optional add-ons
+- `.cursor/rules/rust/modules/20_types_traits_api_design.mdc` (if you expose plugin-like trait APIs)
+- `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc` (if hot paths emerge)
+- `.cursor/rules/rust/modules/35_state_machines_and_builders.mdc` (if orchestration has complex states)
+- `.cursor/rules/rust/modules/47_database_patterns_sqlx_diesel.mdc` (if persisting state to DB)
+
+## Priorities / conflict resolution
+- Correctness + cancellation safety > throughput
+- Bounded concurrency + backpressure > “just spawn more tasks”
+- Typed errors + context > opaque failures

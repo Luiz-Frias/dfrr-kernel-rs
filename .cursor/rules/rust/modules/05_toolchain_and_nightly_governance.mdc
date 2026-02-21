@@ -1,0 +1,72 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+# Toolchain, Nightly Governance & Learning Loop
+
+Purpose: define **how** we use nightly Rust in this repo, and how we capture what we learn.
+
+## Project Reality (Read First)
+- **We actively use nightly toolchains in this project.**
+- Experimental patterns remain **opt-in**, but we **encourage** targeted use to build experience.
+- The **conservative “dip-toe” approach is discouraged**; we favor ambitious pattern trials with clear rollback.
+- Decisions are **informed + ROI-led**, balancing exploration with stable, functional delivery.
+
+## Pattern Novelty Threshold (Definition + Filter)
+- Treat any Rust pattern outside current comfortable practice (especially nightly or ambiguous patterns) as **new**.
+- Be risk-tolerant when ROI-positive: experiential learning, performance, communication clarity, or emergent capability.
+- Avoid novelty for novelty’s sake unless explicitly requested.
+- Choose the “ambitious middle”: durable, sticky solutions that still make sense if the code sits untouched.
+- If a pattern is not already documented in rules/modules, add a small example with a brief disclaimer, then loop back to verify outcomes.
+
+## MUST
+- **Pin the toolchain** when nightly features are used (`rust-toolchain.toml`).
+- **Gate nightly-only code** behind `cfg` / feature flags with a stable fallback when feasible.
+- **Bound experimental surface area**: isolate experiments to small modules or crates (contain risk, don’t avoid it).
+- **State the hypothesis** for any nightly feature adoption (what it improves and how we’ll verify).
+- **Record a post-op note** after adoption (see below).
+
+## SHOULD
+- **Prefer deliberate design over reflexive patching**:
+  - Think through the pattern first, then implement.
+  - Use a branch/loop workflow for experiments; avoid “apply → patch → test → learn” without a plan.
+- **Fail fast, but safely**:
+  - **Start with the hard pattern first**, then step down by elimination if it fails.
+  - If results are unclear or negative, revert or quarantine behind a feature flag.
+- **Use a CI matrix** where compatibility matters (stable/beta/pinned nightly).
+
+## Priority Nightly Exploration Areas (Opt-In, Encouraged)
+These are the **priority** areas to experiment in, when aligned with the current task’s ROI:
+- **Borrow checking advances**: Polonius (when it unlocks designs otherwise blocked).
+- **Const evaluation**: const traits + inline const for compile-time validation.
+- **Build speed**: parallel frontend + Cranelift for dev builds.
+- **Macro ergonomics**: declarative attr/derive macros (when stable enough for safe trials).
+- **Async ergonomics**: async generators / dyn async trait patterns where they reduce boilerplate.
+
+## Post-Op Analysis Log (Required for New Patterns)
+After applying a **new** stable or experimental pattern, append a short note to:
+- `.cursor/rules/rust/post_ops/collection_rust_patterns.md`
+
+### Minimum Template
+- Date
+- Pattern / feature
+- Context / module
+- Hypothesis (expected benefit)
+- Outcome (worked / didn’t / partially)
+- Evidence (tests, benchmarks, qualitative notes)
+- Decision (keep, revert, gate, revisit)
+- Notes (including tooling friction like lints/formatters)
+
+**Tolerance note**: If the experiment fails due to lint/formatter/tooling friction, log it as such and move on.
+
+### Naming Guidance
+- If the pattern is tied to a specific module, create a new file in `post_ops/` named after the module.
+  - Example: `.cursor/rules/rust/post_ops/module_40_async_concurrency.md`
+- If the pattern is tied to a pack/collection, name it after the pack.
+  - Example: `.cursor/rules/rust/post_ops/pack_rust_async_service_mcp_grpc.md`
+
+## Quick checklist
+- Nightly usage is pinned and gated
+- Hypothesis is explicit
+- Experiment is isolated and reversible
+- Post-op note recorded

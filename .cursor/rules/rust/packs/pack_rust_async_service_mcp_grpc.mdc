@@ -1,0 +1,29 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Pack: Rust Async Service (MCP / gRPC)
+
+Use this pack for networked services: MCP servers, gRPC/HTTP servers, background sync daemons, and long-lived runtimes.
+
+## Load these modules (in order)
+- `.cursor/rules/rust/modules/00_rust_core_guardrails.mdc`
+- `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc`
+- `.cursor/rules/rust/modules/15_modern_stdlib.mdc`
+- `.cursor/rules/rust/modules/30_error_handling.mdc`
+- `.cursor/rules/rust/modules/40_async_concurrency_and_services.mdc`
+- `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc`
+- `.cursor/rules/rust/modules/70_testing_bench_fuzz.mdc`
+
+## Optional add-ons
+- `.cursor/rules/rust/modules/20_types_traits_api_design.mdc` (if you publish/maintain stable service traits)
+- `.cursor/rules/rust/modules/35_state_machines_and_builders.mdc` (if service has complex state transitions)
+- `.cursor/rules/rust/modules/47_database_patterns_sqlx_diesel.mdc` (if the service uses a DB)
+- `.cursor/rules/rust/modules/12_smart_pointers_and_memory_mgmt.mdc` (if shared ownership gets complex)
+- `.cursor/rules/rust/modules/28_unsafe_encapsulation.mdc` (if unsafe or FFI is introduced)
+
+## Priorities / conflict resolution
+- No blocking in async > convenience
+- Shutdown/cancellation correctness > “fire-and-forget”
+- Backpressure > unbounded buffering

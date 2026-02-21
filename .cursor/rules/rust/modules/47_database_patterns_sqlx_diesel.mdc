@@ -1,0 +1,41 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+# Database Patterns (Diesel / SQLx)
+
+## MUST
+- **Use connection pooling**; do not open a new connection per query.
+- **Respect transaction boundaries** for multi-step updates.
+- **Handle database errors explicitly**; never ignore query failures.
+- **Avoid N+1 queries**; use joins or batched loading.
+- **Use async drivers in async code**; never block the async runtime.
+
+## SHOULD
+- Use compile-time checked queries where possible (`sqlx::query!` / Diesel schema types).
+- Migrate schema changes with versioned, reversible migrations.
+- Use prepared statements and bind parameters to avoid injection risk.
+- Add indexing that matches query patterns.
+- Keep DB access behind a repository/service layer.
+
+## Anti-patterns to avoid
+- Creating a new pool per request
+- Long-lived transactions that hold locks unnecessarily
+- Stringly-typed SQL at public boundaries without validation
+- Unbounded connection pools with no timeouts
+
+## MAY (Advanced)
+- Read replicas and routing (read vs write separation)
+- Query caching for hot reads
+- Sharding/partitioning strategies
+- Event sourcing or CQRS patterns
+
+## Enforcement (recommended)
+- Integration tests for migrations and transactional behavior.
+- Load tests to validate pool sizing and query performance.
+
+## Quick checklist
+- Pooling + timeouts are configured and tested
+- Transactions wrap multi-step writes
+- N+1 patterns are avoided or explicitly justified
+- Async queries use async drivers/endpoints

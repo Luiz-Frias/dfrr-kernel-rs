@@ -1,0 +1,53 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Macros, Codegen & `cfg` Patterns
+
+## MUST
+- **Macros are a last resort**: prefer functions, traits, and generics when they express the same idea.
+- **Keep macros focused on syntax generation**; do not embed business logic in macro expansions.
+- **Procedural macros must live in a dedicated proc-macro crate** (don’t mix with normal code).
+- **Macro hygiene matters**:
+  - Avoid identifier capture.
+  - Use `$crate` for paths inside exported macros.
+- **Macros must have usable diagnostics**:
+  - Emit clear compile errors.
+  - Cover error cases in tests.
+- **Avoid compile-time bloat**: don’t generate huge expansions without strong justification.
+
+## SHOULD
+- Use `macro_rules!` for small, repetitive patterns.
+- Prefer derive/attribute macros for boilerplate reduction.
+- For proc macros: use `syn` for parsing and `quote!` for generation.
+- Use `trybuild` to snapshot/validate proc-macro error messages and expansion behavior.
+- Use `#[cfg]` / feature flags to keep optional functionality isolated.
+- Use `#[cfg]` on **individual `asm!` blocks** when you need fine-grained, per-target assembly.
+
+## Anti-patterns to avoid
+- Replacing normal functions with macros “for style”
+- Deep macro recursion / token-tree munching when simpler APIs work
+- Intentionally breaking hygiene
+- Generating massive code that hurts compile times and binary size
+
+## MAY (Advanced)
+- Token-tree munching for structured input parsing (only when necessary)
+- Attribute macro composition (stacking) with careful documentation
+- Proc-macro workspace patterns to keep compile/test cycles manageable
+- **Macro_rules improvements (Rust 2024)**:
+  - Matching const expressions and `_` in `expr` fragments reduces workarounds.
+  - Prefer these over custom parsing when the edition/MSRV allows.
+
+## Experimental (opt-in only)
+- See `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (Macros/codegen)
+
+## Enforcement (recommended)
+- `trybuild` tests for proc-macro crates.
+- Monitor compile times when macros are introduced or expanded.
+
+## Quick checklist
+- Macro use is justified vs functions/traits/generics
+- Proc macros live in a dedicated crate and have `trybuild` tests
+- `$crate` and hygiene rules are applied correctly
+- `cfg` and feature flags isolate optional code paths

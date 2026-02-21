@@ -1,0 +1,29 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Pack: Rust Agent Discipline & Learning Loop
+
+Use this pack for **agent-centric development sessions** to keep a steady
+prototype → test → harden → expand loop with clear policy constraints.
+
+## Load these modules (in order)
+- `.cursor/rules/rust/modules/00_rust_core_guardrails.mdc`
+- `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc`
+- `.cursor/rules/rust/modules/06_agent_policy_matrix.mdc`
+- `.cursor/rules/rust/modules/11_agent_dev_loop_and_models.mdc`
+- `.cursor/rules/rust/modules/30_error_handling.mdc`
+- `.cursor/rules/rust/modules/40_async_concurrency_and_services.mdc`
+- `.cursor/rules/rust/modules/70_testing_bench_fuzz.mdc`
+
+## Optional add-ons
+- `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc` (if hot paths emerge)
+- `.cursor/rules/rust/modules/20_types_traits_api_design.mdc` (if public APIs or plugin traits)
+- `.cursor/rules/rust/modules/35_state_machines_and_builders.mdc` (if workflows have complex states)
+- `.cursor/rules/rust/modules/50_macros_codegen_and_cfg.mdc` (if macro/codegen is involved)
+
+## Priorities / conflict resolution
+- Safety + correctness > speed
+- Bounded concurrency + cancellation > “just spawn more tasks”
+- Readability + modularity > cleverness

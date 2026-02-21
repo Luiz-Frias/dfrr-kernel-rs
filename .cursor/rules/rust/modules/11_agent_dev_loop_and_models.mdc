@@ -1,0 +1,53 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+# Agent Development Loop & Mental Models
+
+Purpose: keep a consistent **prototype → test → fix+harden → expand** loop with
+clear mental models for readability, modularity, and hexagonal boundaries.
+
+## Base (Default)
+- **Prototype**: start with the **most capable pattern** that could plausibly work; if it fails, step down by elimination.
+- **Test**: add a minimal test that proves the behavior and failure path.
+- **Fix + Harden**: remove hacks, name invariants, tighten types, add guardrails.
+- **Expand**: only then generalize, extract traits, or add abstractions.
+
+## Novelty Filter (Reinforcement)
+- Treat unfamiliar or ambiguous patterns as **new** and apply the same prototype → test → harden loop.
+- Prefer the ambitious middle that is durable and ROI-positive; avoid novelty for novelty’s sake unless explicitly requested.
+- If a pattern isn’t documented yet, add a minimal example with a brief disclaimer, then loop back to validate the outcome.
+
+## Intermediate (Production)
+- **Hexagonal boundaries**: push I/O to adapters, keep domain logic pure.
+- **Cleverness is allowed when explained**: favor bold patterns if you document the invariants and rationale.
+- **Type model first**: encode invariants in types, not runtime checks.
+- **Data model discipline**: define data ownership, lifetimes, and boundaries early.
+
+## Advanced (Research)
+- **Abstract when it improves capability or correctness**: measure when possible, but don’t wait for perfect data to try.
+- **Isolation by design**: experimental patterns live in small, gated modules.
+
+## Contextual Priorities (Relative, Not Absolute)
+- **Feature/refactor work**: prioritize capability, abstraction, and architectural clarity over minimal change.
+- **Incremental fixes / hot paths**: prioritize smallest safe change unless a root cause demands redesign.
+- **Root-cause architecture**: make a strong case to refactor toward a **more robust and elegant** (but simple) solution.
+- **Optimization**: only when ROI is clear; avoid “optimization for optimization’s sake.”
+
+## Mental Models (Quick Reference)
+- **Boundary model**: ports define inputs/outputs; adapters do side effects.
+- **Data model**: who owns what, when; avoid ambiguous lifetimes.
+- **Type model**: make invalid states unrepresentable; prefer newtypes/enums.
+- **Time model**: timeouts, cancellation, and shutdown are part of correctness.
+
+## Learning Loop & Cache
+- Reuse prior learnings instead of starting from scratch each session.
+- Check post-op notes before repeating a pattern:
+  - `.cursor/rules/rust/post_ops/collection_rust_patterns.md`
+- Log new pattern outcomes after adoption (successes and failures).
+
+## Quick checklist
+- Prototype small → test → harden → expand
+- Boundaries are clear; side effects are isolated
+- Types encode invariants; data ownership is explicit
+- Post-op learning is recorded and reused

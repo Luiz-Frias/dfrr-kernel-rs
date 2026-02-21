@@ -1,0 +1,40 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+# CLI Application Patterns
+
+## MUST
+- **Provide clear usage/help** for every command and subcommand.
+- **Return meaningful exit codes** for success vs failure cases.
+- **Surface actionable errors**; avoid opaque panic messages.
+- **Support stdin/stdout correctly** (pipe-friendly, no interactive prompts when non-TTY).
+- **Do not print binary data to stdout** unless explicitly documented.
+
+## SHOULD
+- Use `clap`/derive-based parsing for type-safe arguments.
+- Support config layering (flags > env > config file).
+- Provide consistent human-readable and machine-readable output modes.
+- Use progress indicators for long-running operations.
+- Handle Ctrl-C/shutdown cleanly for long tasks.
+
+## Anti-patterns to avoid
+- Inconsistent or undocumented exit codes
+- Hidden global state or hard-coded paths
+- Unclear error messages that lack context
+- Ignoring environment variables in configurable tools
+
+## MAY (Advanced)
+- Interactive prompts for complex workflows
+- Plugin architectures for extensibility
+- Async command execution for I/O-heavy CLIs
+
+## Enforcement (recommended)
+- Add CLI integration tests for common commands and error paths.
+- Snapshot test help output if it is part of the interface contract.
+
+## Quick checklist
+- Help/usage is complete and accurate
+- Exit codes are documented and consistent
+- Errors are actionable and contextual
+- Output is stable for scripts and humans

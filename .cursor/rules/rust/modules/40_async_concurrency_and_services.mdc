@@ -1,0 +1,423 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Async, Concurrency & Service Patterns (Tokio + Services)
+
+## MUST
+- **Never block inside async contexts**:
+  - No blocking I/O inside async fns/handlers.
+  - For CPU-heavy or blocking work, use `spawn_blocking` (or a dedicated thread pool).
+- **Do not hold locks across `.await`**.
+  - Minimize critical sections; acquire lock, copy what you need, release, then await.
+- **Avoid `std::sync::Mutex` in async code**; prefer async-aware synchronization (`tokio::sync::*`).
+- **Use bounded channels by default**.
+  - Unbounded channels are opt-in with a clear memory/backpressure justification.
+- **Manage task lifecycles**:
+  - Don’t spawn “fire-and-forget” tasks without an ownership plan.
+  - Observe `JoinHandle` results; propagate/log errors.
+  - Prefer `tokio::task::JoinSet` for fan-out so errors are collected, not lost.
+- **Timeouts and cancellation are first-class**:
+  - Add timeouts around external calls.
+  - Ensure shutdown paths cancel/await tasks and release resources.
+
+## SHOULD
+- **Structured concurrency**:
+  - Organize work into task groups with clear ownership and shutdown semantics.
+  - Prefer patterns where cancellation propagates naturally.
+- **Backpressure-aware design**:
+  - Use bounded queues, rate limits, and explicit concurrency limits.
+- **Use concrete coordination primitives**:
+  - `tokio_util::sync::CancellationToken` for coordinated shutdown.
+  - `tokio::sync::Semaphore` for concurrency limits and resource caps.
+- **Runtime awareness**:
+  - Configure Tokio runtime for workload (I/O heavy vs CPU heavy).
+  - Avoid accidental blocking that starves the executor.
+- **Prefer message passing for shared mutable state** when contention appears.
+- **Cancellation-safe operations**: dropped futures must not leak resources or leave state inconsistent.
+- **Pick the right fan-out primitive**:
+  - `tokio::join!` / `try_join!` for a small, fixed set of futures.
+  - `FuturesUnordered` or `JoinSet` for many homogeneous tasks.
+  - `buffer_unordered(n)` / semaphores to cap concurrency.
+- **Handle `!Send` futures explicitly**:
+  - Use `LocalSet` or a current-thread runtime for non-`Send` tasks.
+- **Use async closures** for small callbacks when MSRV allows (reduces boilerplate).
+
+## Anti-patterns to avoid
+- Blocking file/network/database calls in async handlers
+- Spawning tasks without tracking completion or failures
+- Holding `Mutex`/`RwLock` guards over `.await`
+- Using unbounded channels as a “fix” for backpressure
+- One-shot `select!` without a loop when continuous monitoring is needed
+- “Leaked” tasks that never complete (missing shutdown wiring)
+
+## MAY (Advanced)
+- Async streams (`Stream`) for pipelined / incremental processing
+- Broadcast channels for one-to-many event notification
+- Actor model (task + mailbox) to encapsulate concurrent state
+- Async-aware connection/resource pooling patterns
+
+## Services / Web framework guidance (Axum / Actix / tower)
+### MUST
+- **Keep handlers thin**: parse/validate input, call service layer, map result to response.
+- **Do not leak internal errors** to clients; sanitize at the boundary.
+- **Use semantic status codes**; avoid “200 for everything.”
+- **Avoid coarse-grained global locking** (e.g., one `Mutex` for all app state).
+
+### SHOULD
+- Layered architecture: handlers → services → repositories
+- Type-safe request parsing (extractors), type-safe responses (`IntoResponse`)
+- Middleware used intentionally (auth/logging/tracing), not as an unbounded stack
+- Connection pooling for DB/external services
+
+## Experimental (opt-in only)
+- See `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (Async & concurrency)
+
+## Enforcement (recommended)
+- Add async tests with timeouts (`tokio::test`).
+- Add load tests/benchmarks for endpoints and hot paths where regressions matter.
+
+---
+
+# EXPANDED: Guardrails & Recipes (Progressive Disclosure)
+
+> **Why this section exists**: These are patterns I tend to get wrong or forget to reach for.
+
+## Guardrails (Where I Mess Up)
+
+### Pin<T> — I Hand-Wave This
+
+**Decision tree**:
+1. Writing a custom `Future` impl? → You need `Pin<&mut Self>`
+2. Storing a future in a struct? → The struct needs `Pin<Box<F>>` or careful design
+3. Just using `async fn`? → Compiler handles it; don't think about Pin
+
+**The trap**: I use `Pin::new_unchecked` when I shouldn't, or ignore Pin when I must.
+
+```rust
+// WRONG: I sometimes try to move a pinned future
+let fut = pin!(async { /* ... */ });
+let moved = fut;  // ERROR: can't move out of pinned
+
+// CORRECT: Pin means "don't move me"
+let fut = pin!(async { /* ... */ });
+fut.await;  // Use in place, don't move
+```
+
+**When Pin is actually needed**:
+- Self-referential structs (futures that borrow from themselves)
+- Manual `Future` implementations
+- Async trait methods that store futures
+
+**Safe escape hatch**: If confused, use `Box::pin(future)`. It's slightly less efficient but always correct.
+
+### Async Cancellation Safety — I Forget Drop Hazards
+
+**The trap**: Dropping a future at an `.await` can leave state partially modified.
+
+```rust
+// UNSAFE pattern: partial write then await
+async fn dangerous(data: &mut Vec<u8>) {
+    data.clear();           // State modified!
+    fetch_new_data().await; // If cancelled here, data is empty
+    data.extend(result);    // Never reached
+}
+
+// SAFE pattern: prepare, then commit atomically
+async fn safe(data: &mut Vec<u8>) {
+    let new_data = fetch_new_data().await;  // Cancellation here is fine
+    data.clear();                            // Atomic commit
+    data.extend(new_data);
+}
+```
+
+**Rule**: Never modify external state before an `.await` unless you can handle cancellation at that point.
+
+### Memory Ordering — I Default to SeqCst
+
+**Decision tree** (use the weakest that's correct):
+
+| Ordering | Use When |
+|----------|----------|
+| `Relaxed` | Counter/stats where ordering doesn't matter |
+| `Acquire` | Reading data that was "released" by another thread |
+| `Release` | Publishing data for other threads to "acquire" |
+| `AcqRel` | Both reading and publishing (swap/compare_exchange) |
+| `SeqCst` | Need global ordering across ALL atomics (rare) |
+
+```rust
+// WRONG: I default to this
+counter.fetch_add(1, Ordering::SeqCst);  // Overkill for a counter
+
+// CORRECT: Relaxed for independent counters
+counter.fetch_add(1, Ordering::Relaxed);
+
+// CORRECT: Acquire/Release for publish-subscribe
+// Producer:
+data.store(42, Ordering::Relaxed);
+ready.store(true, Ordering::Release);  // "Publish" the data
+
+// Consumer:
+if ready.load(Ordering::Acquire) {     // "Acquire" the data
+    let d = data.load(Ordering::Relaxed);  // Safe: happens-after release
+}
+```
+
+### Bounded Channel Sizing — I Pick Arbitrary Numbers
+
+**Heuristics**:
+
+| Pattern | Sizing Rule |
+|---------|-------------|
+| Request/response | 1 (oneshot) or very small (2-4) |
+| Work queue | 2x expected concurrent producers |
+| Event bus | 2x expected burst size |
+| Backpressure-sensitive | Start with 16, tune via metrics |
+
+```rust
+// WRONG: I pick random numbers
+let (tx, rx) = mpsc::channel(100);  // Why 100?
+
+// BETTER: Explicit reasoning
+const EXPECTED_CONCURRENT_REQUESTS: usize = 32;
+const BURST_HEADROOM: usize = 2;
+let (tx, rx) = mpsc::channel(EXPECTED_CONCURRENT_REQUESTS * BURST_HEADROOM);
+```
+
+**Rule**: If you can't justify the number, start with 16 and add metrics to tune.
+
+---
+
+## Recipes (Copy-Paste)
+
+### CancellationToken Pattern
+
+```rust
+use tokio_util::sync::CancellationToken;
+
+async fn worker(token: CancellationToken) {
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                // Cleanup and exit
+                break;
+            }
+            result = do_work() => {
+                // Process result
+            }
+        }
+    }
+}
+
+// Usage:
+let token = CancellationToken::new();
+let worker_token = token.child_token();  // Child for worker
+
+tokio::spawn(worker(worker_token));
+
+// Later: graceful shutdown
+token.cancel();  // All children also cancelled
+```
+
+### JoinSet Pattern (Track Spawned Tasks)
+
+```rust
+use tokio::task::JoinSet;
+
+async fn run_all(tasks: Vec<Work>) -> Result<Vec<Output>, Error> {
+    let mut set = JoinSet::new();
+    for task in tasks {
+        set.spawn(do_work(task));
+    }
+
+    let mut out = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(value) => out.push(value),
+            Err(e) => return Err(Error::from(e)),
+        }
+    }
+    Ok(out)
+}
+```
+
+### async-trait Pattern
+
+**Prefer native `async fn` in traits** (stable) when you don’t need dynamic dispatch.  
+Use `async_trait` only when you require trait objects or boxed futures and accept the overhead.
+
+```rust
+use async_trait::async_trait;
+
+#[async_trait]
+pub trait Repository {
+    async fn find(&self, id: u64) -> Result<Option<Entity>, Error>;
+    async fn save(&self, entity: &Entity) -> Result<(), Error>;
+}
+
+// Implementation
+#[async_trait]
+impl Repository for PostgresRepo {
+    async fn find(&self, id: u64) -> Result<Option<Entity>, Error> {
+        let row = sqlx::query_as("SELECT * FROM entities WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+    // ...
+}
+```
+
+**Trade-off**: `async_trait` boxes futures. For hot paths, consider manual `impl Future` or `-> impl Future`.
+
+### Actor Pattern (Task + Mailbox)
+
+```rust
+use tokio::sync::{mpsc, oneshot};
+
+// Messages the actor handles
+enum ActorMessage {
+    GetState { reply: oneshot::Sender<State> },
+    UpdateState { new_value: u64 },
+    Shutdown,
+}
+
+struct Actor {
+    state: State,
+    receiver: mpsc::Receiver<ActorMessage>,
+}
+
+impl Actor {
+    async fn run(mut self) {
+        while let Some(msg) = self.receiver.recv().await {
+            match msg {
+                ActorMessage::GetState { reply } => {
+                    let _ = reply.send(self.state.clone());
+                }
+                ActorMessage::UpdateState { new_value } => {
+                    self.state.value = new_value;
+                }
+                ActorMessage::Shutdown => break,
+            }
+        }
+    }
+}
+
+// Handle for interacting with the actor
+#[derive(Clone)]
+struct ActorHandle {
+    sender: mpsc::Sender<ActorMessage>,
+}
+
+#[derive(Debug)]
+enum ActorError {
+    Closed,
+}
+
+impl ActorHandle {
+    fn new() -> (Self, tokio::task::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(32);
+        let actor = Actor { state: State::default(), receiver };
+        let handle = tokio::spawn(actor.run());
+        (Self { sender }, handle)
+    }
+
+    async fn get_state(&self) -> Result<State, ActorError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(ActorMessage::GetState { reply: tx })
+            .await
+            .map_err(|_| ActorError::Closed)?;
+        rx.await.map_err(|_| ActorError::Closed)
+    }
+}
+```
+
+### Async Stream Processing
+
+```rust
+use futures::{Stream, StreamExt};
+use tokio_stream::wrappers::ReceiverStream;
+
+// Convert channel to stream
+fn events_stream(rx: mpsc::Receiver<Event>) -> impl Stream<Item = Event> {
+    ReceiverStream::new(rx)
+}
+
+// Process stream with backpressure
+async fn process_events(rx: mpsc::Receiver<Event>) {
+    let stream = events_stream(rx);
+
+    stream
+        .filter(|e| futures::future::ready(e.is_important()))
+        .map(|e| transform(e))
+        .buffer_unordered(4)  // Concurrent processing with limit
+        .for_each(|result| async move {
+            handle_result(result).await;
+        })
+        .await;
+}
+```
+
+### Connection Pool Pattern
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
+
+#[derive(Debug)]
+enum PoolError {
+    Closed,
+}
+
+pub struct Pool<T> {
+    connections: Vec<Arc<T>>,
+    semaphore: Arc<Semaphore>,
+    next: AtomicUsize,
+}
+
+impl<T> Pool<T> {
+    pub fn new(connections: Vec<T>, max_concurrent: usize) -> Self {
+        Self {
+            connections: connections.into_iter().map(Arc::new).collect(),
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    pub async fn acquire(&self) -> Result<PoolGuard<'_, T>, PoolError> {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| PoolError::Closed)?;
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.connections.len();
+        Ok(PoolGuard {
+            conn: self.connections[idx].clone(),
+            _permit: permit,
+        })
+    }
+}
+
+pub struct PoolGuard<'a, T> {
+    conn: Arc<T>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<T> std::ops::Deref for PoolGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.conn }
+}
+```
+
+## Quick checklist
+- No blocking calls inside async; `spawn_blocking` for CPU-bound work
+- Locks are never held across `.await`
+- Spawned tasks are tracked (`JoinHandle`/`JoinSet`) and errors observed
+- Bounded channels + timeouts + cancellation are in place
+- Fan-out uses `join!`/`JoinSet`/`FuturesUnordered` appropriately
+- `!Send` tasks run on `LocalSet` / current-thread runtimes

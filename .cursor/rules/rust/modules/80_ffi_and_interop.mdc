@@ -1,0 +1,61 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# FFI & Interoperability
+
+## MUST
+- **FFI is `unsafe` by default**: treat every boundary as potentially UB until invariants are proven.
+- **Never panic across an FFI boundary**.
+  - Catch panics (`catch_unwind`) before returning into C/C++.
+- **Make ownership/lifetime rules explicit**:
+  - Who allocates? who frees? on which thread? when?
+  - Avoid double-free and “mixed allocators.”
+- **Use ABI-stable representations**:
+  - `extern "C"` for C ABI.
+  - `#[repr(C)]` for structs crossing the boundary.
+  - Prefer opaque pointers/handles over exposing Rust internals.
+- **Avoid passing complex Rust types** over FFI; stick to C-compatible primitives and stable layouts.
+- **String and buffer safety**:
+  - Use `CString`/`CStr` for C strings.
+  - Validate pointers/lengths; avoid out-of-bounds reads/writes.
+- **Async + FFI**:
+  - Don’t call blocking C code on the async executor.
+  - Use `spawn_blocking` or dedicated threads when bridging to blocking libraries.
+
+## SHOULD
+- **Design safe Rust wrappers** around unsafe bindings:
+  - RAII for resource lifecycle.
+  - Newtypes for handles.
+  - Minimize the unsafe surface area.
+- **Error handling across boundaries**:
+  - Use error codes or out-parameters in C APIs.
+  - Map to typed Rust errors in wrappers.
+- **ABI stability planning**:
+  - Version APIs; avoid breaking layout/signature changes.
+- **Test FFI boundaries** across platforms/targets you support.
+
+## Anti-patterns to avoid
+- Passing Rust-owned pointers to C without a clear ownership contract
+- Letting C call back into Rust with unclear thread-safety requirements
+- Exposing Rust enums/traits/collections directly over FFI
+
+## MAY (Advanced)
+- C++ interop via `cxx` for safer bindings
+- Zero-copy FFI where lifetimes and aliasing rules are *fully* specified
+- Dynamic library loading (plugin patterns) via `libloading`
+- Async bridging patterns (C callbacks → Rust futures) with careful cancellation rules
+
+## Experimental (opt-in only)
+- See `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (FFI & interop)
+
+## Enforcement (recommended)
+- Document invariants in code comments at the boundary.
+- Add integration tests that exercise allocate/free, error paths, and callback threading.
+
+## Quick checklist
+- Ownership/allocator rules are explicit at the boundary
+- `extern "C"` and `#[repr(C)]` used for all cross-FFI types
+- No panics across FFI (use `catch_unwind`)
+- Strings/buffers validated for length and null-termination

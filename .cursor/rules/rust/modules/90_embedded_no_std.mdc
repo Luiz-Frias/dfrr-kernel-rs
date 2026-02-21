@@ -1,0 +1,56 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Embedded / `no_std` Patterns
+
+## MUST
+- **Use `#![no_std]` appropriately** for embedded targets; avoid accidental `std` dependencies.
+- **Avoid dynamic allocation unless you have a proven allocator story**:
+  - Prefer `static`, `const`, and stack allocation.
+  - If you use `alloc`, document constraints and failure behavior.
+- **Interrupt handlers must be short and non-blocking**:
+  - Do not block in ISRs.
+  - Defer work to tasks/executors.
+- **Safe hardware access**:
+  - Wrap MMIO/volatile reads/writes in safe abstractions.
+  - Document all `unsafe` around register access.
+- **Avoid global mutable state without synchronization**.
+- **Respect stack limits**: avoid large stack frames; measure worst-case stack usage.
+
+## SHOULD
+- Use **HAL traits** (`embedded-hal`) for portability and testability.
+- Design for **deterministic behavior** (timing, resource usage).
+- Use **peripheral singleton patterns** to enforce exclusive access.
+- Prefer **compile-time configuration** (types/consts) over runtime setup where practical.
+- Consider **RTIC** for interrupt-driven concurrency and deterministic scheduling.
+- Consider **Embassy** for async embedded when it fits the hardware/runtime model.
+- Use **critical sections** (`critical-section` crate or `cortex_m::interrupt::free`) for ISR-safe shared state.
+- Use **defmt** (or equivalent) for low-overhead logging in constrained environments.
+- The **superloop** pattern is valid: keep the main loop simple and coordinate with ISRs safely.
+
+## Anti-patterns to avoid
+- Heap allocation as a default pattern in constrained environments
+- Long-running or blocking work in interrupt context
+- Unjustified `unsafe` usage
+- Platform assumptions (hard-coded addresses/behavior) when portability is a goal
+
+## MAY (Advanced)
+- DMA-driven I/O and zero-copy buffers (with strict ownership rules)
+- Atomics for lock-free synchronization where supported
+- Custom linker scripts for precise memory layout control
+- Cortex-M exception model tuning and platform-specific optimization
+
+## Experimental (opt-in only)
+- See `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (Embedded/no_std)
+
+## Enforcement (recommended)
+- Run target-specific builds/tests in CI.
+- Add hardware-in-the-loop tests where feasible.
+
+## Quick checklist
+- `no_std` build stays clean; no accidental std deps
+- ISRs are short and non-blocking; work deferred to tasks
+- Unsafe MMIO is encapsulated with documented invariants
+- Stack usage is bounded and measured

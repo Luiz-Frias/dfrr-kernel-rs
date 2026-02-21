@@ -1,0 +1,50 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+# Rust Rules (2025): Packs + Policy Capsules
+
+This file is the entrypoint index.
+
+- The prior monolithic doc is preserved verbatim at:
+  - `.cursor/rules/rust/_archive/rust_patterns_dec_2025_raw.mdc`
+
+## How to use
+- Prefer selecting a **pack** (profile) from `.cursor/rules/rust/packs/`.
+- Packs are **index files** that list the **modules** (capsules) to load.
+
+## Packs (profiles)
+- `.cursor/rules/rust/packs/pack_rust_agent_harness.mdc`
+- `.cursor/rules/rust/packs/pack_rust_agent_discipline.mdc` *(NEW: policy loop + learning discipline)*
+- `.cursor/rules/rust/packs/pack_rust_async_service_mcp_grpc.mdc`
+- `.cursor/rules/rust/packs/pack_rust_vector_ann_kernel.mdc`
+- `.cursor/rules/rust/packs/pack_rust_llm_inference_embeddings_onnx.mdc`
+- `.cursor/rules/rust/packs/pack_rust_cli_tui_shell.mdc`
+- `.cursor/rules/rust/packs/pack_rust_desktop_tauri_shell.mdc`
+
+## Modules (policy capsules)
+- `.cursor/rules/rust/modules/00_rust_core_guardrails.mdc`
+- `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc` *(NEW: nightly governance + learning loop)*
+- `.cursor/rules/rust/modules/06_agent_policy_matrix.mdc` *(NEW: safety/privacy/reliability/governance matrix)*
+- `.cursor/rules/rust/modules/10_ownership_borrowing_lifetimes.mdc`
+- `.cursor/rules/rust/modules/11_agent_dev_loop_and_models.mdc` *(NEW: prototype→test→harden→expand loop)*
+- `.cursor/rules/rust/modules/12_smart_pointers_and_memory_mgmt.mdc` *(NEW: Box/Rc/Arc/Weak, lock strategy)*
+- `.cursor/rules/rust/modules/15_modern_stdlib.mdc` *(NEW: LazyLock, OnceLock, LazyCell)*
+- `.cursor/rules/rust/modules/20_types_traits_api_design.mdc`
+- `.cursor/rules/rust/modules/25_advanced_type_patterns.mdc` *(NEW: GATs, sealed traits, variance)*
+- `.cursor/rules/rust/modules/28_unsafe_encapsulation.mdc` *(NEW: unsafe invariants, safe wrappers)*
+- `.cursor/rules/rust/modules/30_error_handling.mdc`
+- `.cursor/rules/rust/modules/35_state_machines_and_builders.mdc` *(NEW: typestate, FSM, builders)*
+- `.cursor/rules/rust/modules/40_async_concurrency_and_services.mdc`
+- `.cursor/rules/rust/modules/45_cli_app_patterns.mdc` *(NEW: CLI UX + exit codes)*
+- `.cursor/rules/rust/modules/47_database_patterns_sqlx_diesel.mdc` *(NEW: pooling, migrations, SQLx/Diesel)*
+- `.cursor/rules/rust/modules/50_macros_codegen_and_cfg.mdc`
+- `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc`
+- `.cursor/rules/rust/modules/70_testing_bench_fuzz.mdc`
+- `.cursor/rules/rust/modules/80_ffi_and_interop.mdc`
+- `.cursor/rules/rust/modules/90_embedded_no_std.mdc`
+- `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` *(NEW: consolidated experimental annex)*
+
+## Experimental / research patterns
+Experimental content lives in a separate opt-in module:
+- `.cursor/rules/rust/modules/95_experimental_opt_in.mdc`
