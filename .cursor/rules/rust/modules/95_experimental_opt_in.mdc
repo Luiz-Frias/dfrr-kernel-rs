@@ -6,7 +6,7 @@ alwaysApply: false
 
 **Use only when a pack or file explicitly opts in.** These are exploratory, unstable, or research-grade ideas.
 
-**Project note**: We actively use nightly toolchains in this repo. Experimental patterns are **opt-in** but **encouraged** when aligned with ROI and an explicit hypothesis.  
+**Project note**: We actively use nightly toolchains in this repo. Experimental patterns are **opt-in** but **encouraged** when aligned with ROI and an explicit hypothesis.
 See `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc` for gating and post-op logging.
 
 ## Toolchain & Build (Nightly)

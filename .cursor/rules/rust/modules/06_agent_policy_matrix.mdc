@@ -7,7 +7,7 @@ alwaysApply: false
 Purpose: a single, agent-native policy overlay with **Base → Intermediate → Advanced** guidance.
 These rules are enforceable by code, CI, or runtime guardrails.
 
-> Use this module for agent-facing systems and orchestration code.  
+> Use this module for agent-facing systems and orchestration code.
 > For concrete async primitives and Rust patterns, see `40_async_concurrency_and_services.mdc`.
 
 ## Conflict Resolution (Relative, Contextual)

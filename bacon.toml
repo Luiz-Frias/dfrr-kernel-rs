@@ -52,14 +52,7 @@ command = ["cargo", "nextest", "run", "--lib", "--color", "always"]
 need_stdout = true
 
 [jobs.test-all]
-command = [
-  "cargo",
-  "nextest",
-  "run",
-  "--all-targets",
-  "--color",
-  "always",
-]
+command = ["cargo", "nextest", "run", "--all-targets", "--color", "always"]
 need_stdout = true
 
 [jobs.doc]

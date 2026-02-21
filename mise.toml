@@ -24,6 +24,9 @@ sccache = "latest"
 sops = "latest"
 age = "latest"
 shellcheck = "latest"
+# Profiling & debugging (project-scoped; LLDB requires Homebrew: `brew install llvm`)
+"cargo:samply" = "latest"     # CPU profiler (wraps perf/dtrace)
+"cargo:ferroscope" = "latest" # MCP debugger server (LLDB backend)
 
 [tasks.check]
 description = "Run quality checks (fmt + clippy + test-unit)"

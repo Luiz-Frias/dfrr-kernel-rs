@@ -244,7 +244,7 @@ async fn run_all(tasks: Vec<Work>) -> Result<Vec<Output>, Error> {
 
 ### async-trait Pattern
 
-**Prefer native `async fn` in traits** (stable) when you don’t need dynamic dispatch.  
+**Prefer native `async fn` in traits** (stable) when you don’t need dynamic dispatch.
 Use `async_trait` only when you require trait objects or boxed futures and accept the overhead.
 
 ```rust
