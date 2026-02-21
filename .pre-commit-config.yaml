@@ -94,15 +94,6 @@ repos:
   # Read-only hooks (cargo-fmt, cargo-deny) do not need it.
   # -----------------------------------------------------------------------------
 
-  # TOML formatting (Cargo.toml, rustfmt.toml, clippy.toml, deny.toml)
-  # Using ComPWA mirror which provides proper pre-commit hooks
-  - repo: https://github.com/ComPWA/taplo-pre-commit
-    rev: v0.9.3
-    hooks:
-      - id: taplo-format
-        name: taplo (TOML format)
-        stages: [pre-commit]
-
   - repo: https://github.com/AndrejOrsula/pre-commit-cargo
     rev: 0.5.0
     hooks:

@@ -54,13 +54,13 @@ bacon-clippy:
 bacon-test:
     bacon test
 
-# Run the CLI binary
-run *ARGS:
-    cargo run --bin sca -- {{ARGS}}
+# Run an example binary (default: dfrr_bench)
+run example="dfrr_bench" *ARGS:
+    cargo run --example {{example}} -- {{ARGS}}
 
-# Run the CLI binary in release mode
-run-release *ARGS:
-    cargo run --release --bin sca -- {{ARGS}}
+# Run an example binary in release mode (default: dfrr_bench)
+run-release example="dfrr_bench" *ARGS:
+    cargo run --release --example {{example}} -- {{ARGS}}
 
 # Prepare release notes + version bump (no commit)
 release-prep *ARGS:
@@ -419,7 +419,7 @@ ci-agent-dry:
 # Show detailed help
 help:
     @echo ""
-    @echo "semantic-code-agents-rs - Development Tasks"
+    @echo "semantic-code-dfrr-hnsw - Development Tasks"
     @echo "============================================"
     @echo ""
     @echo "Quick Start:"
@@ -431,7 +431,8 @@ help:
     @echo "  just fmt       # Format code"
     @echo "  just clippy    # Run linter"
     @echo "  just build     # Build debug"
-    @echo "  just run       # Run CLI"
+    @echo "  just run       # Run default example (dfrr_bench)"
+    @echo "  just run dfrr_bench_compare # Run specific example"
     @echo ""
     @echo "Background Checker (bacon):"
     @echo "  just bacon        # Start bacon (TUI, press c/l/t/d/r to switch jobs)"
