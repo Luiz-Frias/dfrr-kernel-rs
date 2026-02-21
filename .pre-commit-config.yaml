@@ -33,6 +33,27 @@ repos:
         stages: [pre-commit, pre-push]
         args: ["--config", ".gitleaks.toml", "--no-banner", "--redact"]
 
+  - repo: https://github.com/yuvipanda/pre-commit-hook-ensure-sops
+    rev: v1.1
+    hooks:
+      - id: sops-encryption
+        # Ensures files matching patterns are encrypted with SOPS
+        # Works with .sops.yaml configuration
+        files: secrets/.*\.(yaml|yml|json|env)$|\.env\.(prod|production|staging)$
+
+  - repo: https://github.com/returntocorp/semgrep
+    rev: v1.150.0
+    hooks:
+      - id: semgrep
+        name: semgrep (policy)
+        stages: [pre-push]
+        args:
+          - "--config"
+          - "p/ci"
+          - "--error"
+          - "--timeout"
+          - "120"
+
   # ===========================================================================
   # GENERAL HYGIENE
   # ===========================================================================
@@ -58,63 +79,122 @@ repos:
         name: taplo (TOML format)
         stages: [pre-commit]
 
-  # ===========================================================================
+  # =============================================================================
   # RUST QUALITY & TESTING
-  # ===========================================================================
+  # =============================================================================
+  # Quality gates aligned with Phase 01 Milestone 3 of the migration plan.
+  # See: docs/plans/pending/rust_new_repo_cli_migration.plan.md
+  #
+  # ⚠️  CARGO LOCK CONTENTION GUARD:
+  # All cargo-based hooks that write to the target/ directory MUST include:
+  #   require_serial: true
+  # Without this, parallel hook execution causes intermittent
+  # "Blocking waiting for file lock on build directory" errors.
+  # This applies to: clippy, nextest, cargo-check, cargo-build, cargo-bench.
+  # Read-only hooks (cargo-fmt, cargo-deny) do not need it.
+  # -----------------------------------------------------------------------------
+
+  # TOML formatting (Cargo.toml, rustfmt.toml, clippy.toml, deny.toml)
+  # Using ComPWA mirror which provides proper pre-commit hooks
+  - repo: https://github.com/ComPWA/taplo-pre-commit
+    rev: v0.9.3
+    hooks:
+      - id: taplo-format
+        name: taplo (TOML format)
+        stages: [pre-commit]
+
   - repo: https://github.com/AndrejOrsula/pre-commit-cargo
     rev: 0.5.0
     hooks:
+      # ─────────────────────────────────────────────────────────────────────────
+      # PRE-COMMIT: Fast checks that run on every commit
+      # ─────────────────────────────────────────────────────────────────────────
       - id: cargo-fmt
-        name: cargo fmt
+        name: cargo fmt (format)
         stages: [pre-commit]
+        args: ["--all"]
+
+      # NOTE: cargo-check removed — clippy already performs type checking
+      # Having both caused lock contention and duplicate work
+
       - id: cargo-clippy
-        name: cargo clippy (production)
+        name: cargo clippy (production - no allows)
         stages: [pre-commit]
-        require_serial: true
-        args: [
-          "--lib",
-          "--bins",
-          "--all-features",
-          "--",
-          "-D",
-          "warnings",
-          "-D",
-          "clippy::unwrap_used",
-          "-D",
-          "clippy::expect_used",
-          "-D",
-          "clippy::panic",
-          "-D",
-          "clippy::allow_attributes",
-          "-W",
-          "clippy::await_holding_lock",
-          "-W",
-          "clippy::dbg_macro",
-          "-W",
-          "clippy::todo",
-          "-W",
-          "clippy::unimplemented",
-          "-D",
-          "unused_must_use",
-        ]
+        require_serial: true # Prevent parallel execution with nextest
+        args:
+          [
+            "--workspace",
+            "--lib",
+            "--bins",
+            "--exclude",
+            "semantic-code-testkit",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+            "-D",
+            "clippy::unwrap_used",
+            "-D",
+            "clippy::expect_used",
+            "-D",
+            "clippy::panic",
+            "-D",
+            "clippy::allow_attributes",
+            "-W",
+            "clippy::await_holding_lock",
+            "-W",
+            "clippy::dbg_macro",
+            "-W",
+            "clippy::todo",
+            "-W",
+            "clippy::unimplemented",
+            "-D",
+            "unused_must_use",
+          ]
+
+      # ─────────────────────────────────────────────────────────────────────────
+      # PRE-PUSH: Security checks (tests moved to local hooks for nextest)
+      # ─────────────────────────────────────────────────────────────────────────
+
       - id: cargo-deny-check
-        name: cargo deny
+        name: cargo deny (advisories + licenses)
         stages: [pre-push]
 
+  # Security audit for known vulnerabilities
   - repo: local
     hooks:
+      - id: cargo-audit
+        name: cargo audit (CVE scan)
+        entry: cargo audit --db .cargo/advisory-db
+        language: system
+        stages: [pre-push]
+        files: Cargo\.(toml|lock)$
+        pass_filenames: false
+
+      # Dead dependency detection
+      - id: cargo-machete
+        name: cargo machete (unused deps)
+        entry: cargo machete --skip-target-dir
+        language: system
+        stages: [pre-push]
+        files: Cargo\.toml$
+        pass_filenames: false
+
+      # ─────────────────────────────────────────────────────────────────────────
+      # TESTING: Using cargo-nextest for speed + lower memory usage
+      # ─────────────────────────────────────────────────────────────────────────
       - id: cargo-nextest-unit
         name: cargo nextest (unit)
-        entry: cargo nextest run --lib
+        entry: cargo nextest run --workspace --lib --all-features
         language: system
         stages: [pre-commit]
         files: \.(rs|toml)$
         pass_filenames: false
-        require_serial: true
+        require_serial: true # Prevent parallel execution with other cargo hooks
 
       - id: cargo-nextest-all
         name: cargo nextest (all)
-        entry: cargo nextest run --all-targets
+        entry: cargo nextest run --workspace --lib --tests --benches --all-features
         language: system
         stages: [pre-push]
         files: \.(rs|toml)$
@@ -122,11 +202,61 @@ repos:
 
       - id: cargo-test-doc
         name: cargo test (doc)
-        entry: cargo test --doc
+        entry: cargo test --workspace --doc --all-features
         language: system
         stages: [pre-push]
         files: \.(rs|toml)$
         pass_filenames: false
+
+  - repo: https://github.com/aRustyDev/pre-commit-hooks
+    rev: v0.3.1
+    hooks:
+      - id: cargo-bench
+        name: cargo bench (performance regression)
+        stages: [pre-push]
+        args: ["--all-features"]
+
+  # =============================================================================
+  # CONTAINERS
+  # =============================================================================
+  - repo: https://github.com/hadolint/hadolint
+    rev: v2.14.0
+    hooks:
+      - id: hadolint
+        args: ["--ignore", "DL3008", "--ignore", "DL3013", "--ignore", "DL3009"]
+
+  - repo: https://github.com/pryorda/dockerfilelint-precommit-hooks
+    rev: v0.1.0 # pragma: allowlist secret
+    hooks:
+      - id: dockerfilelint
+        files: Dockerfile.*$
+
+  # =============================================================================
+  # YAML / JSON / GITOPS
+  # =============================================================================
+  - repo: https://github.com/adrienverge/yamllint
+    rev: v1.38.0
+    hooks:
+      - id: yamllint
+        args: ["-c", ".yamllint.yaml"]
+        exclude: ^(charts/|templates/|\.github/workflows/|.cursor/|.devcontainer/)
+
+  - repo: https://github.com/python-jsonschema/check-jsonschema
+    rev: 0.36.1
+    hooks:
+      - id: check-github-workflows
+      - id: check-github-actions
+      - id: check-dependabot
+      - id: check-renovate
+      - id: check-azure-pipelines
+      - id: check-gitlab-ci
+      - id: check-bitbucket-pipelines
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.10
+    hooks:
+      - id: actionlint
+        stages: [pre-commit]
 
   # ===========================================================================
   # COMMITS

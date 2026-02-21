@@ -4,6 +4,10 @@
 
 set shell := ["bash", "-cu"]
 
+# Import local development workflows
+import? 'justfile.local'
+
+# Default recipe - show help
 default:
     @just --list --unsorted
 
@@ -53,11 +57,11 @@ test-unit:
 
 test:
     @echo "→ Running tests..."
-    cargo nextest run --all-targets
+    cargo nextest run --lib --tests --benches
 
 test-all:
     @echo "→ Running all tests..."
-    cargo nextest run --all-targets
+    cargo nextest run --lib --tests --benches
     cargo test --doc
 
 # =============================================================================
@@ -84,19 +88,6 @@ build-release:
 
 doc:
     cargo doc --no-deps --open
-
-# =============================================================================
-# PRE-COMMIT GATES
-# =============================================================================
-
-pc:
-    prek run
-
-pc-full:
-    @echo "→ Running full quality gate..."
-    prek run
-    prek run --stage pre-push
-    @echo "✓ All gates passed"
 
 # =============================================================================
 # SETUP

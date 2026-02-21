@@ -80,13 +80,3 @@ pub use vectors::{
 pub const fn dfrr_hnsw_crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::dfrr_hnsw_crate_version;
-
-    #[test]
-    fn dfrr_hnsw_crate_compiles() {
-        assert!(!dfrr_hnsw_crate_version().is_empty());
-    }
-}

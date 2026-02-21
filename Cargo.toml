@@ -36,8 +36,9 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [dependencies]
-semantic-code-shared = "0.2"
-semantic-code-vector = "0.2"
+# TODO: switch to crates.io versions after publishing (e.g. "0.2")
+semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared", version = "0.2.0" }
+semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector", version = "0.2.0" }
 memmap2 = "0.9"
 ordered-float = { version = "4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -52,3 +53,4 @@ tracing = "0.1"
 hnsw_rs = "0.3"
 tempfile = "3"
 trybuild = "1.0.98"
+semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit", version = "0.2.0" }
