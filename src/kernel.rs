@@ -7,7 +7,7 @@
 use crate::build::build_graph;
 use crate::config::DfrrConfig;
 use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryRankStrategy, RankIndex};
-use crate::dfrr::search::{DfrrLoopConfig, dfrr_search_with_strategy};
+use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
 use crate::types::NodeId;
 use crate::vectors::Float32Vectors;
@@ -16,6 +16,7 @@ use semantic_code_vector::{
     KernelSearchStats, VectorIndex, VectorKernel, VectorKernelKind, VectorMatch,
     VectorSearchBackend, VectorSearchOutput,
 };
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use tracing::instrument;
 
@@ -151,14 +152,36 @@ impl VectorKernel for DfrrKernel {
             })
             .collect();
 
+        let extra = build_extra_metrics(&result.metrics);
+
         Ok(VectorSearchOutput {
             matches,
             stats: KernelSearchStats {
                 expansions: Some(expansions),
                 kernel: VectorKernelKind::Dfrr,
+                extra,
             },
         })
     }
+}
+
+/// Map internal [`DfrrSearchMetrics`] into the `extra` metrics map for
+/// [`KernelSearchStats`]. Keys use camelCase to match the JSON wire format.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "DFRR counters are small integers (< 2^53); f64 is exact"
+)]
+fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
+    let mut map = BTreeMap::new();
+    map.insert("pulls".into(), m.pulls as f64);
+    map.insert("rankPrunedCount".into(), m.rank_pruned_count as f64);
+    map.insert(
+        "peakBucketUtilization".into(),
+        f64::from(m.peak_bucket_utilization),
+    );
+    map.insert("totalSplits".into(), m.total_splits as f64);
+    map.insert("levelsTraversed".into(), m.levels_traversed as f64);
+    map
 }
 
 /// Build DFRR structures from a `VectorIndex`.

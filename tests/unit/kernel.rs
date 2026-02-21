@@ -86,3 +86,58 @@ fn dfrr_kernel_lazy_init_is_idempotent() -> semantic_code_shared::Result<()> {
     assert_eq!(r1, r2, "repeated searches should produce identical results");
     Ok(())
 }
+
+#[test]
+fn dfrr_kernel_populates_extra_metrics() -> semantic_code_shared::Result<()> {
+    let kernel = DfrrKernel::with_defaults();
+    let mut index = VectorIndex::new(2, HnswParams::default())?;
+    index.insert(vec![
+        VectorRecord {
+            id: "a".into(),
+            vector: vec![1.0, 0.0],
+        },
+        VectorRecord {
+            id: "b".into(),
+            vector: vec![0.0, 1.0],
+        },
+        VectorRecord {
+            id: "c".into(),
+            vector: vec![0.9, 0.1],
+        },
+        VectorRecord {
+            id: "d".into(),
+            vector: vec![0.3, 0.7],
+        },
+    ])?;
+
+    let results = kernel.search(&index, &[0.95, 0.05], 2, VectorSearchBackend::F32Hnsw)?;
+    let extra = &results.stats.extra;
+
+    // All 5 DFRR-specific metric keys must be present.
+    let expected_keys = [
+        "pulls",
+        "rankPrunedCount",
+        "peakBucketUtilization",
+        "totalSplits",
+        "levelsTraversed",
+    ];
+    for key in &expected_keys {
+        assert!(
+            extra.contains_key(*key),
+            "extra metrics missing key '{key}'"
+        );
+    }
+
+    // No NaN values — DFRR metrics are always finite.
+    for (key, value) in extra {
+        assert!(value.is_finite(), "extra['{key}'] is not finite: {value}");
+    }
+
+    // Pulls must be positive for a non-empty index search.
+    assert!(
+        extra["pulls"] > 0.0,
+        "pulls should be positive for non-empty search"
+    );
+
+    Ok(())
+}
