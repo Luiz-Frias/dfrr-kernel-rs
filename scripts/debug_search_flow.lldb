@@ -1,0 +1,63 @@
+# LLDB script: Trace the DFRR kernel search data flow.
+#
+# Usage:
+#   cd dfrr-kernel-rs
+#   cargo build --example debug_search_flow
+#   lldb --batch --source scripts/debug_search_flow.lldb
+#
+# Traces: ensure_ready → build_dfrr_state → VectorSearchOutput assembly
+# and evaluates key variables at each stop to verify stats propagation.
+#
+# NOTE: ferroscope MCP v1.1.0 has an async I/O bug where `process launch`
+# returns before LLDB's stop notification is captured, causing breakpoints
+# to appear as "never hit". Use this batch script as a workaround.
+# See: https://github.com/douglance/ferroscope
+
+target create target/debug/examples/debug_search_flow
+
+# ── Breakpoints ──────────────────────────────────────────────────────
+# BP1: Kernel entry — ensure_ready (lazy init via OnceLock)
+breakpoint set --name ensure_ready
+
+# BP2: State builder — builds FlatGraph, Float32Vectors, RankIndex
+breakpoint set --name build_dfrr_state
+
+# BP3: VectorSearchOutput assembly (kernel.rs line 154)
+# This is where KernelSearchStats are constructed — the critical point.
+breakpoint set --file kernel.rs --line 154
+
+breakpoint list
+
+# ── Launch and trace ─────────────────────────────────────────────────
+process launch
+
+# ── Stop 1: ensure_ready (kernel.rs:78) ──────────────────────────────
+script print("\n" + "═" * 60)
+script print("STOP 1: ensure_ready — DfrrKernel lazy init")
+script print("═" * 60)
+thread backtrace --count 4
+frame variable self index
+continue
+
+# ── Stop 2: build_dfrr_state (kernel.rs:168) ─────────────────────────
+script print("\n" + "═" * 60)
+script print("STOP 2: build_dfrr_state — building DFRR structures")
+script print("═" * 60)
+thread backtrace --count 4
+frame variable config
+continue
+
+# ── Stop 3: VectorSearchOutput assembly (kernel.rs:154) ──────────────
+script print("\n" + "═" * 60)
+script print("STOP 3: VectorSearchOutput — stats assembly (kernel.rs:154)")
+script print("  → This is where KernelSearchStats { expansions, kernel } is built")
+script print("═" * 60)
+thread backtrace --count 4
+frame variable expansions
+frame variable matches
+continue
+
+# ── Process exit ─────────────────────────────────────────────────────
+script print("\n" + "═" * 60)
+script print("TRACE COMPLETE")
+script print("═" * 60)
