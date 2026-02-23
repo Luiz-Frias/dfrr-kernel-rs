@@ -108,6 +108,7 @@ impl VectorKernel for DfrrKernel {
         let span = tracing::Span::current();
         span.record("active_records", state.node_to_id.len());
 
+        let search_start = std::time::Instant::now();
         let result = dfrr_search_with_strategy(
             &state.graph,
             &state.vectors,
@@ -124,6 +125,7 @@ impl VectorKernel for DfrrKernel {
                 semantic_code_shared::ErrorClass::NonRetriable,
             )
         })?;
+        let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
 
         span.record("dfrr.expansions", result.expansions);
         let expansions = u64::try_from(result.expansions).map_err(|_| {
@@ -160,6 +162,7 @@ impl VectorKernel for DfrrKernel {
                 expansions: Some(expansions),
                 kernel: VectorKernelKind::Dfrr,
                 extra,
+                kernel_search_duration_ns,
             },
         })
     }
