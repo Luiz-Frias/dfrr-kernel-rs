@@ -538,6 +538,39 @@ pub enum VectorStoreError {
     },
 }
 
+/// Errors for clustering operations during DFRR state initialization.
+#[derive(Debug, Clone, Error, PartialEq)]
+pub enum ClusteringError {
+    /// Cannot cluster an empty vector store.
+    #[error("cannot cluster: vector store is empty")]
+    EmptyVectorStore,
+    /// Cluster count must be at least 1.
+    #[error("invalid cluster count: {count}, must be >= 1")]
+    InvalidClusterCount {
+        /// Requested cluster count.
+        count: usize,
+    },
+    /// Centroid dimension does not match vector dimension.
+    #[error(
+        "centroid dimension mismatch: centroid has {centroid_dim} dimensions, vectors have {vector_dim}"
+    )]
+    DimensionMismatch {
+        /// Centroid vector dimension.
+        centroid_dim: usize,
+        /// Vector store dimension.
+        vector_dim: usize,
+    },
+    /// Underlying vector store error.
+    #[error(transparent)]
+    VectorStore(#[from] VectorStoreError),
+    /// Rank index construction error.
+    #[error(transparent)]
+    RankIndex(#[from] RankIndexError),
+    /// Node id conversion error.
+    #[error(transparent)]
+    NodeId(#[from] NodeIdError),
+}
+
 /// Errors for the per-cluster rank index used by DFRR frontiers.
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum RankIndexError {
@@ -1071,6 +1104,53 @@ impl From<RankIndexError> for ErrorEnvelope {
             },
         }
         envelope
+    }
+}
+
+impl ClusteringError {
+    fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::EmptyVectorStore => ErrorCode::new("dfrr", "clustering_empty_vector_store"),
+            Self::InvalidClusterCount { .. } => {
+                ErrorCode::new("dfrr", "clustering_invalid_cluster_count")
+            },
+            Self::DimensionMismatch { .. } => {
+                ErrorCode::new("dfrr", "clustering_dimension_mismatch")
+            },
+            Self::VectorStore(_) => ErrorCode::new("dfrr", "clustering_vector_store_error"),
+            Self::RankIndex(_) => ErrorCode::new("dfrr", "clustering_rank_index_error"),
+            Self::NodeId(_) => ErrorCode::new("dfrr", "clustering_node_id_error"),
+        }
+    }
+}
+
+impl From<ClusteringError> for ErrorEnvelope {
+    fn from(error: ClusteringError) -> Self {
+        match error {
+            ClusteringError::EmptyVectorStore => {
+                Self::invariant(error.error_code(), error.to_string())
+            },
+            ClusteringError::InvalidClusterCount { count } => {
+                Self::expected(error.error_code(), error.to_string())
+                    .with_metadata("cluster_count", count.to_string())
+            },
+            ClusteringError::DimensionMismatch {
+                centroid_dim,
+                vector_dim,
+            } => Self::invariant(error.error_code(), error.to_string())
+                .with_metadata("centroid_dim", centroid_dim.to_string())
+                .with_metadata("vector_dim", vector_dim.to_string()),
+            ClusteringError::VectorStore(inner) => Self::from(inner),
+            ClusteringError::RankIndex(inner) => Self::from(inner),
+            ClusteringError::NodeId(inner) => {
+                let mut envelope = Self::invariant(
+                    ErrorCode::new("dfrr", "clustering_node_id_error"),
+                    inner.to_string(),
+                );
+                envelope = envelope.with_metadata("node_id_error", inner.to_string());
+                envelope
+            },
+        }
     }
 }
 

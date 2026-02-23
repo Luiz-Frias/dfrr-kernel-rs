@@ -7,6 +7,8 @@
 //! - `pivots`: Pivot selection and frontier seeding
 //! - `search`: Core DFRR search loop
 
+/// Clustering for real distance-based rank initialization.
+pub mod clustering;
 /// Shared cosine-distance helpers.
 pub(crate) mod distance;
 /// Bucketed frontier with rank-percentile bands.

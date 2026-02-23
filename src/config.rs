@@ -7,6 +7,7 @@ const DEFAULT_MAX_NEIGHBORS: u32 = 16;
 const DEFAULT_EF_CONSTRUCTION: u32 = 200;
 const DEFAULT_EF_SEARCH: u32 = 50;
 const DEFAULT_MAX_LEVELS: u8 = 16;
+const DEFAULT_CLUSTER_COUNT: usize = 8;
 
 /// Tunables for DFRR/HNSW graph build and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,51 @@ impl Default for DfrrConfig {
             ef_construction: DEFAULT_EF_CONSTRUCTION,
             ef_search: DEFAULT_EF_SEARCH,
             max_levels: DEFAULT_MAX_LEVELS,
+        }
+    }
+}
+
+/// Strategy for resolving query clusters at search time.
+///
+/// This is the configuration-level enum. It gets resolved into a runtime
+/// [`QueryRankStrategy`](crate::dfrr::rank::QueryRankStrategy) at kernel
+/// initialization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueryRankStrategyKind {
+    /// Use a fixed cluster for the entire query (legacy behavior).
+    Static,
+    /// Resolve cluster per-query using nearest preconfigured centroid.
+    #[default]
+    NearestCentroid,
+    /// Probe multiple nearest centroids, preferring sufficiently populated clusters.
+    NearestCentroidMultiProbe {
+        /// Number of nearest centroids to probe.
+        probe_count: usize,
+        /// Minimum cluster size accepted immediately.
+        min_cluster_size: usize,
+    },
+}
+
+/// Configuration for clustering during DFRR state initialization.
+///
+/// Controls how vectors are partitioned into clusters for rank-based
+/// frontier pruning. More clusters give finer-grained distance distributions
+/// but need enough members per cluster for meaningful CDFs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusteringConfig {
+    /// Number of clusters to create (clamped to vector count if larger).
+    pub cluster_count: usize,
+    /// Strategy for resolving query clusters at search time.
+    pub query_strategy: QueryRankStrategyKind,
+}
+
+impl Default for ClusteringConfig {
+    fn default() -> Self {
+        Self {
+            cluster_count: DEFAULT_CLUSTER_COUNT,
+            query_strategy: QueryRankStrategyKind::default(),
         }
     }
 }

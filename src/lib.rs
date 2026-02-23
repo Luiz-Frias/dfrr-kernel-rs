@@ -40,7 +40,11 @@ pub mod types;
 pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
-pub use config::DfrrConfig;
+pub use config::{ClusteringConfig, DfrrConfig, QueryRankStrategyKind};
+pub use dfrr::clustering::{
+    ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
+    build_stride_centroids,
+};
 pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 pub use dfrr::pivots::{PivotConfig, choose_pivots, seed_frontier, select_descent_pivots};
 pub use dfrr::rank::{
@@ -51,8 +55,8 @@ pub use dfrr::search::{
     DfrrSearchResult, c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
 pub use errors::{
-    BuildError, DfrrConfigError, FrontierError, GraphError, IndexStateError, PivotError,
-    RankIndexError, SearchError, SnapshotError, VectorStoreError,
+    BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,
+    PivotError, RankIndexError, SearchError, SnapshotError, VectorStoreError,
 };
 pub use graph::{FlatGraph, LevelGraph};
 pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};

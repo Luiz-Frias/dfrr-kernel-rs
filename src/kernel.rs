@@ -5,11 +5,10 @@
 //! for thread-safe, lock-free reads on subsequent queries.
 
 use crate::build::build_graph;
-use crate::config::DfrrConfig;
-use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryRankStrategy, RankIndex};
+use crate::config::{ClusteringConfig, DfrrConfig, QueryRankStrategyKind};
+use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
-use crate::types::NodeId;
 use crate::vectors::Float32Vectors;
 use semantic_code_shared::{ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
@@ -27,6 +26,8 @@ pub struct DfrrKernelConfig {
     pub loop_config: DfrrLoopConfig,
     /// Graph build configuration.
     pub graph_config: DfrrConfig,
+    /// Clustering configuration for rank-based frontier pruning.
+    pub clustering: ClusteringConfig,
 }
 
 /// Lazily-initialized DFRR state built from a `VectorIndex`.
@@ -34,7 +35,8 @@ struct DfrrReadyState {
     graph: FlatGraph,
     vectors: Float32Vectors,
     rank_index: RankIndex,
-    default_cluster: ClusterId,
+    /// Resolved query-aware routing strategy built from config at init time.
+    query_strategy: QueryRankStrategy,
     /// Maps DFRR `NodeId(i)` → original string ID from `VectorIndex`.
     node_to_id: Vec<Box<str>>,
 }
@@ -112,9 +114,7 @@ impl VectorKernel for DfrrKernel {
             query,
             limit,
             &state.rank_index,
-            QueryRankStrategy::StaticCluster {
-                cluster_id: state.default_cluster,
-            },
+            state.query_strategy,
             self.config.loop_config,
         )
         .map_err(|error| {
@@ -241,44 +241,32 @@ fn build_dfrr_state(
         )
     })?;
 
-    // Build rank index — single cluster (cluster 0) for all nodes.
-    let default_cluster = ClusterId::new(0).map_err(|error| {
+    // Build rank index with real clustering for distance-based rank distributions.
+    let clustered = crate::dfrr::clustering::build_clustered_rank_index(
+        &vectors,
+        config.clustering.cluster_count,
+    )
+    .map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_rank_build"),
-            format!("invalid default cluster id: {error}"),
+            format!("failed to build clustered rank index: {error}"),
         )
     })?;
 
-    let assignments: Vec<ClusterAssignment> = (0..active.len())
-        .filter_map(|i| {
-            let raw = u32::try_from(i).ok()?;
-            let node = NodeId::new(raw).ok()?;
-            Some(ClusterAssignment {
-                node,
-                cluster: default_cluster,
-                distance: 0.0,
-            })
-        })
-        .collect();
-
-    let rank_index = RankIndex::build(&assignments).map_err(|error| {
-        ErrorEnvelope::invariant(
-            ErrorCode::new("vector", "dfrr_rank_build"),
-            format!("failed to build RankIndex: {error}"),
-        )
-    })?;
+    let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
 
     tracing::info!(
         nodes = node_to_id.len(),
         graph_levels = graph.level_count(),
-        "DFRR kernel state initialized"
+        clusters = clustered.effective_cluster_count,
+        "DFRR kernel state initialized with clustering"
     );
 
     Ok(DfrrReadyState {
         graph,
         vectors,
-        rank_index,
-        default_cluster,
+        rank_index: clustered.rank_index,
+        query_strategy,
         node_to_id,
     })
 }
@@ -307,6 +295,9 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
             format!("failed to build empty RankIndex: {error}"),
         )
     })?;
+    let query_strategy = QueryRankStrategy::StaticCluster {
+        cluster_id: default_cluster,
+    };
     Ok(DfrrReadyState {
         graph,
         vectors: Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
@@ -316,7 +307,31 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
             )
         })?,
         rank_index,
-        default_cluster,
+        query_strategy,
         node_to_id: Vec::new(),
     })
+}
+
+/// Map configuration-level [`QueryRankStrategyKind`] to the runtime
+/// [`QueryRankStrategy`], using the default cluster from clustering results.
+const fn resolve_query_strategy(
+    config: &ClusteringConfig,
+    default_cluster: ClusterId,
+) -> QueryRankStrategy {
+    match config.query_strategy {
+        QueryRankStrategyKind::Static => QueryRankStrategy::StaticCluster {
+            cluster_id: default_cluster,
+        },
+        QueryRankStrategyKind::NearestCentroid => QueryRankStrategy::NearestCentroid {
+            fallback_cluster: Some(default_cluster),
+        },
+        QueryRankStrategyKind::NearestCentroidMultiProbe {
+            probe_count,
+            min_cluster_size,
+        } => QueryRankStrategy::NearestCentroidMultiProbe {
+            fallback_cluster: Some(default_cluster),
+            probe_count,
+            min_cluster_size,
+        },
+    }
 }
