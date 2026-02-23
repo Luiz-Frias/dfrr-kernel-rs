@@ -69,6 +69,7 @@ fn p05_m2_13_multi_cluster_frontier_operations() -> TestResult {
         bucket_count: 8,
         pull_size: 2,
         split_threshold: 4,
+        ..FrontierConfig::default()
     };
     let mut frontier = BucketedFrontier::new(config)?;
 
@@ -128,6 +129,7 @@ fn p05_m2_13_stress_split_and_drain() -> TestResult {
         bucket_count: 4,
         pull_size: 10,
         split_threshold: 8,
+        ..FrontierConfig::default()
     };
     let mut frontier = BucketedFrontier::new(config)?;
 

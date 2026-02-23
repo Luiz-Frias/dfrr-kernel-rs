@@ -37,6 +37,16 @@ pub struct FrontierConfig {
     pub pull_size: usize,
     /// Bucket size threshold that triggers `median_split`.
     pub split_threshold: usize,
+    /// Whether to use CDF-quantile adaptive bucket widths (default: true).
+    #[serde(default = "default_true")]
+    pub adaptive_bucket_widths: bool,
+    /// Whether to refine boundaries after first expansion pull (default: true).
+    #[serde(default = "default_true")]
+    pub refine_after_first_pull: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl FrontierConfig {
@@ -67,6 +77,8 @@ impl Default for FrontierConfig {
             bucket_count: 8,
             pull_size: 4,
             split_threshold: 64,
+            adaptive_bucket_widths: true,
+            refine_after_first_pull: true,
         }
     }
 }
@@ -181,6 +193,10 @@ pub struct BucketedFrontier {
     slots: FxHashMap<NodeId, FrontierSlot>,
     /// Monotonic generation counter for slot replacement.
     next_generation: u64,
+    /// Optional adaptive bucket boundaries (ascending rank thresholds).
+    /// When set, `rank_to_bucket` uses `partition_point` binary search
+    /// instead of uniform linear mapping.
+    boundaries: Option<Vec<f32>>,
 }
 
 impl BucketedFrontier {
@@ -200,6 +216,7 @@ impl BucketedFrontier {
             complete: vec![false; bucket_count],
             slots: FxHashMap::default(),
             next_generation: 1,
+            boundaries: None,
         })
     }
 
@@ -660,12 +677,97 @@ impl BucketedFrontier {
         &self.config
     }
 
-    /// Map a rank in `[0.0, 1.0]` to a bucket index.
+    /// Set adaptive bucket boundaries (ascending rank thresholds).
     ///
-    /// Uses `self.buckets.len()` (not `self.config.bucket_count`) so that
-    /// buckets created by `median_split` are reachable by subsequent pushes.
-    fn rank_to_bucket(&self, rank: f32) -> usize {
+    /// When boundaries are set, `rank_to_bucket` uses binary search instead
+    /// of uniform linear mapping. The boundaries slice should have exactly
+    /// `initial_bucket_count - 1` elements.
+    pub fn set_boundaries(&mut self, boundaries: Vec<f32>) {
+        self.boundaries = Some(boundaries);
+    }
+
+    /// Refine bucket boundaries from the actual rank distribution of live entries.
+    ///
+    /// Collects all live entries, computes quantile boundaries from their rank
+    /// distribution, and redistributes entries into the new bucket layout.
+    /// Only effective when there are at least `bucket_count * 2` entries.
+    pub fn refine_boundaries_from_entries(&mut self) {
+        let bucket_count = self.config.bucket_count;
+        if self.slots.len() < bucket_count * 2 {
+            return;
+        }
+
+        // Collect all live ranks.
+        let mut ranks: Vec<f32> = self
+            .slots
+            .values()
+            .map(|slot| slot.rank.into_inner())
+            .collect();
+        ranks.sort_by(f32::total_cmp);
+
+        if ranks.is_empty() {
+            return;
+        }
+
+        // Compute quantile boundaries from observed distribution.
+        let mut new_boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
+        for i in 1..bucket_count {
+            let quantile_idx = i.saturating_mul(ranks.len()) / bucket_count;
+            let clamped_idx = quantile_idx.min(ranks.len().saturating_sub(1));
+            if let Some(&rank_value) = ranks.get(clamped_idx) {
+                new_boundaries.push(rank_value);
+            }
+        }
+
+        self.boundaries = Some(new_boundaries);
+
+        // Rebuild heaps from slots with new bucket assignments.
+        for bucket in &mut self.buckets {
+            bucket.heap.clear();
+            bucket.live_len = 0;
+        }
+
+        // Collect entries before mutating buckets (avoids borrow conflict).
+        let slot_snapshot: Vec<(NodeId, f32, f32, u64)> = self
+            .slots
+            .iter()
+            .map(|(&node, slot)| {
+                (
+                    node,
+                    slot.rank.into_inner(),
+                    slot.raw_distance.into_inner(),
+                    slot.generation,
+                )
+            })
+            .collect();
+
+        for (node, rank, raw_distance, generation) in &slot_snapshot {
+            let new_bucket_idx = self.rank_to_bucket_with_boundaries(*rank);
+            if let Some(slot) = self.slots.get_mut(node) {
+                slot.bucket_idx = new_bucket_idx;
+            }
+            if let Some(bucket) = self.buckets.get_mut(new_bucket_idx) {
+                bucket.push_heap_entry(FrontierHeapEntry::new(
+                    *node,
+                    *rank,
+                    *raw_distance,
+                    *generation,
+                ));
+                bucket.live_len += 1;
+            }
+        }
+    }
+
+    /// Internal helper: compute bucket index respecting boundaries.
+    fn rank_to_bucket_with_boundaries(&self, rank: f32) -> usize {
         let current_count = self.buckets.len();
+        if let Some(ref boundaries) = self.boundaries {
+            let clamped = rank.clamp(0.0, 1.0);
+            let idx = boundaries.partition_point(|&b| b <= clamped);
+            return idx.min(current_count.saturating_sub(1));
+        }
+
+        // Uniform fallback.
         let clamped = rank.clamp(0.0, 1.0);
         #[expect(
             clippy::cast_possible_truncation,
@@ -675,6 +777,15 @@ impl BucketedFrontier {
         )]
         let idx = (clamped * current_count as f32) as usize;
         idx.min(current_count.saturating_sub(1))
+    }
+
+    /// Map a rank in `[0.0, 1.0]` to a bucket index.
+    ///
+    /// When adaptive boundaries are set, uses `partition_point` binary search.
+    /// Otherwise uses `self.buckets.len()` (not `self.config.bucket_count`) so
+    /// that buckets created by `median_split` are reachable by subsequent pushes.
+    fn rank_to_bucket(&self, rank: f32) -> usize {
+        self.rank_to_bucket_with_boundaries(rank)
     }
 }
 
@@ -814,6 +925,7 @@ mod tests {
             bucket_count: 4,
             pull_size: 4,
             split_threshold: 3,
+            ..FrontierConfig::default()
         };
         let mut frontier = BucketedFrontier::new(config).unwrap();
 
@@ -841,6 +953,7 @@ mod tests {
             bucket_count: 1,
             pull_size: 4,
             split_threshold: 1,
+            ..FrontierConfig::default()
         };
         let mut frontier = BucketedFrontier::new(config).unwrap();
 
@@ -917,6 +1030,7 @@ mod tests {
             bucket_count: 4,
             pull_size: 2,
             split_threshold: 16,
+            ..FrontierConfig::default()
         };
         let mut frontier = BucketedFrontier::new(config).unwrap();
 
@@ -937,7 +1051,8 @@ mod tests {
             FrontierConfig {
                 bucket_count: 0,
                 pull_size: 4,
-                split_threshold: 64
+                split_threshold: 64,
+                ..FrontierConfig::default()
             }
             .validate()
             .is_err()
@@ -947,7 +1062,8 @@ mod tests {
             FrontierConfig {
                 bucket_count: 8,
                 pull_size: 0,
-                split_threshold: 64
+                split_threshold: 64,
+                ..FrontierConfig::default()
             }
             .validate()
             .is_err()
@@ -957,7 +1073,8 @@ mod tests {
             FrontierConfig {
                 bucket_count: 8,
                 pull_size: 4,
-                split_threshold: 0
+                split_threshold: 0,
+                ..FrontierConfig::default()
             }
             .validate()
             .is_err()
@@ -983,6 +1100,7 @@ mod tests {
             bucket_count: 3,
             pull_size: 8,
             split_threshold: 3,
+            ..FrontierConfig::default()
         };
         let mut frontier = BucketedFrontier::new(config).unwrap();
 
@@ -1077,6 +1195,7 @@ mod tests {
             bucket_count: 2,
             pull_size: 4,
             split_threshold: 3,
+            ..FrontierConfig::default()
         };
         let mut frontier = BucketedFrontier::new(config).unwrap();
 

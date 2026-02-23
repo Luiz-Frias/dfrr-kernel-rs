@@ -48,6 +48,12 @@ pub struct SnapshotManifest {
     pub graph_crc32: u32,
     /// CRC32 checksum over `vectors.bin`.
     pub vector_crc32: u32,
+    /// Highest level that actually contains at least one node.
+    #[serde(default)]
+    pub max_populated_level: Option<u8>,
+    /// Per-level entrypoints captured during build (serialized as raw `u32` values).
+    #[serde(default)]
+    pub level_entrypoints: Option<Vec<Option<u32>>>,
 }
 
 impl SnapshotManifest {
@@ -288,6 +294,8 @@ fn build_manifest(spec: ManifestSpec) -> Result<SnapshotManifest, SnapshotError>
         vector_bytes: spec.vector_bytes,
         graph_crc32: spec.graph_crc32,
         vector_crc32: spec.vector_crc32,
+        max_populated_level: None,
+        level_entrypoints: None,
     };
     manifest.validate()?;
     Ok(manifest)
@@ -614,6 +622,8 @@ mod tests {
             vector_bytes: 8,
             graph_crc32: 1,
             vector_crc32: 1,
+            max_populated_level: None,
+            level_entrypoints: None,
         };
 
         let root = temp_root();
@@ -645,6 +655,8 @@ mod tests {
             vector_bytes: 3,
             graph_crc32: 1,
             vector_crc32: 1,
+            max_populated_level: None,
+            level_entrypoints: None,
         };
         write_manifest(&root.join(MANIFEST_FILE_NAME), &manifest)?;
         write_file(&root.join(GRAPH_FILE_NAME), &[0_u8, 1_u8, 2_u8])?;

@@ -47,7 +47,10 @@ fn p05_m4_08_pivots_influence_descent() -> TestResult {
     let query = [0.95_f32, 0.05, 0.0];
 
     // Choose pivots for the base level
-    let config = PivotConfig { pivot_count: 3 };
+    let config = PivotConfig {
+        pivot_count: 3,
+        ..PivotConfig::default()
+    };
     let pivots = choose_pivots(&query, &graph, &vectors, 0, config)?;
 
     assert!(!pivots.is_empty(), "should find at least one pivot");
@@ -80,7 +83,10 @@ fn p05_m4_08_pivots_seed_frontier() -> TestResult {
     let (graph, vectors, _) = fixture();
     let query = [0.95_f32, 0.05, 0.0];
 
-    let pivot_config = PivotConfig { pivot_count: 3 };
+    let pivot_config = PivotConfig {
+        pivot_count: 3,
+        ..PivotConfig::default()
+    };
     let pivots = choose_pivots(&query, &graph, &vectors, 0, pivot_config)?;
 
     // Build a rank index
@@ -120,7 +126,10 @@ fn p05_m4_08_pivots_seed_frontier() -> TestResult {
 fn p05_m4_08_pivots_across_levels() -> TestResult {
     let (graph, vectors, config) = fixture();
     let query = [0.5_f32, 0.3, 0.2];
-    let pivot_config = PivotConfig { pivot_count: 4 };
+    let pivot_config = PivotConfig {
+        pivot_count: 4,
+        ..PivotConfig::default()
+    };
 
     // Select pivots at each level
     for level in 0..config.max_levels {

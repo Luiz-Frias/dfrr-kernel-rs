@@ -4,6 +4,8 @@
 mod config;
 #[path = "unit/crate_version.rs"]
 mod crate_version;
+#[path = "unit/dfrr_fixes.rs"]
+mod dfrr_fixes;
 #[path = "unit/errors.rs"]
 mod errors;
 #[path = "unit/graph.rs"]

@@ -918,9 +918,11 @@ fn run_sweep_config(
         },
         pivots: PivotConfig {
             pivot_count: sweep.pivot_count,
+            ..PivotConfig::default()
         },
         max_iterations: sweep.max_iterations,
         ef_search: sweep.ef_search,
+        ..DfrrLoopConfig::default()
     };
 
     let mut exact_acc = AlgoAccumulator::default();
@@ -940,7 +942,8 @@ fn run_sweep_config(
         let t1 = Instant::now();
         let baseline = vector_index
             .search(query, top_k)
-            .map_err(|error| format!("vector baseline search [{}]: {error}", sweep.name))?;
+            .map_err(|error| format!("vector baseline search [{}]: {error}", sweep.name))?
+            .matches;
         let baseline_latency_ms = duration_ms(t1.elapsed());
         let baseline_nodes = vector_matches_to_node_ids(&baseline)?;
         let baseline_recall = recall_at_k(&exact_nodes, &baseline_nodes);
@@ -1040,7 +1043,8 @@ fn run_sweep_config(
         let golden_vector = evaluate_golden_queries(gd, vectors_store, provenance, top_k, |q| {
             let matches = vector_index
                 .search(q, top_k)
-                .map_err(|error| format!("golden vector search: {error}"))?;
+                .map_err(|error| format!("golden vector search: {error}"))?
+                .matches;
             vector_matches_to_node_ids(&matches)
         })?;
 

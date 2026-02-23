@@ -118,6 +118,8 @@ fn graph_from_snapshot(snapshot: &SnapshotFiles) -> Result<FlatGraph, Box<dyn st
     Ok(FlatGraph {
         levels,
         enterpoint: None,
+        max_populated_level: None,
+        level_entrypoints: None,
     })
 }
 

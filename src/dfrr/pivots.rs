@@ -27,6 +27,14 @@ use std::collections::HashSet;
 pub struct PivotConfig {
     /// Maximum number of pivots to select.
     pub pivot_count: usize,
+    /// Multiplier applied to `pivot_count` at base level (level 0).
+    /// Default: 2 (base level gets 2x more pivots than upper levels).
+    #[serde(default = "default_base_multiplier")]
+    pub base_level_pivot_multiplier: usize,
+}
+
+const fn default_base_multiplier() -> usize {
+    2
 }
 
 impl PivotConfig {
@@ -37,13 +45,29 @@ impl PivotConfig {
                 count: self.pivot_count,
             });
         }
+        if self.base_level_pivot_multiplier == 0 {
+            return Err(PivotError::InvalidPivotCount { count: 0 });
+        }
         Ok(())
+    }
+
+    /// Effective pivot count for a given level.
+    #[must_use]
+    pub const fn effective_pivot_count(&self, level: u8) -> usize {
+        if level == 0 {
+            self.pivot_count * self.base_level_pivot_multiplier
+        } else {
+            self.pivot_count
+        }
     }
 }
 
 impl Default for PivotConfig {
     fn default() -> Self {
-        Self { pivot_count: 4 }
+        Self {
+            pivot_count: 4,
+            base_level_pivot_multiplier: 2,
+        }
     }
 }
 
@@ -74,7 +98,9 @@ pub fn choose_pivots(
     let query_norm_sq = query_norm_sq(query);
     let mut scratch = vec![0.0_f32; vectors.dimension()];
 
-    let enterpoint = graph.enterpoint().ok_or(PivotError::NoPivotsAvailable)?;
+    let enterpoint = graph
+        .entrypoint_for_level(level)
+        .ok_or(PivotError::NoPivotsAvailable)?;
     let layer = graph.level(level)?;
 
     let mut candidates: Vec<ScoredPivot> = Vec::with_capacity(config.pivot_count * 2);
@@ -275,7 +301,10 @@ mod tests {
     fn p05_m4_06_pivot_selection_stable() {
         let (graph, vectors, _) = tiny_fixture();
         let query = [0.95_f32, 0.05];
-        let config = PivotConfig { pivot_count: 3 };
+        let config = PivotConfig {
+            pivot_count: 3,
+            ..PivotConfig::default()
+        };
 
         let pivots1 = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
         let pivots2 = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
@@ -289,7 +318,10 @@ mod tests {
         let (graph, vectors, _) = tiny_fixture();
         let query = [0.95_f32, 0.05];
 
-        let config = PivotConfig { pivot_count: 2 };
+        let config = PivotConfig {
+            pivot_count: 2,
+            ..PivotConfig::default()
+        };
         let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
         assert!(
             pivots.len() <= 2,
@@ -297,7 +329,10 @@ mod tests {
         );
 
         // Even with a high count, can't exceed available nodes
-        let config_large = PivotConfig { pivot_count: 100 };
+        let config_large = PivotConfig {
+            pivot_count: 100,
+            ..PivotConfig::default()
+        };
         let pivots_large = choose_pivots(&query, &graph, &vectors, 0, config_large).unwrap();
         assert!(pivots_large.len() <= 100);
     }
@@ -307,7 +342,10 @@ mod tests {
     fn p05_m4_11_invalid_params() {
         let (graph, vectors, _) = tiny_fixture();
         let query = [0.95_f32, 0.05];
-        let config = PivotConfig { pivot_count: 0 };
+        let config = PivotConfig {
+            pivot_count: 0,
+            ..PivotConfig::default()
+        };
 
         let result = choose_pivots(&query, &graph, &vectors, 0, config);
         assert!(matches!(result, Err(PivotError::InvalidPivotCount { .. })));
@@ -319,7 +357,10 @@ mod tests {
         let graph = FlatGraph::new(1, 4).unwrap();
         let vectors = Float32Vectors::from_f32(&Vec::<Vec<f32>>::new()).unwrap();
         let query = [1.0_f32, 0.0];
-        let config = PivotConfig { pivot_count: 3 };
+        let config = PivotConfig {
+            pivot_count: 3,
+            ..PivotConfig::default()
+        };
 
         let result = choose_pivots(&query, &graph, &vectors, 0, config);
         assert!(matches!(result, Err(PivotError::NoPivotsAvailable)));
@@ -330,7 +371,10 @@ mod tests {
     fn p05_m4_01_02_pivots_from_entrypoint_ordered() {
         let (graph, vectors, _) = tiny_fixture();
         let query = [0.95_f32, 0.05];
-        let config = PivotConfig { pivot_count: 4 };
+        let config = PivotConfig {
+            pivot_count: 4,
+            ..PivotConfig::default()
+        };
 
         let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
         assert!(!pivots.is_empty());
@@ -348,7 +392,10 @@ mod tests {
     #[test]
     fn p05_m4_04_select_descent_pivots() {
         let (graph, _, _) = tiny_fixture();
-        let config = PivotConfig { pivot_count: 2 };
+        let config = PivotConfig {
+            pivot_count: 2,
+            ..PivotConfig::default()
+        };
 
         let entries = vec![
             crate::dfrr::frontier::FrontierEntry {
@@ -378,7 +425,10 @@ mod tests {
     #[test]
     fn select_descent_pivots_deduplicates_nodes() {
         let (graph, _, _) = tiny_fixture();
-        let config = PivotConfig { pivot_count: 2 };
+        let config = PivotConfig {
+            pivot_count: 2,
+            ..PivotConfig::default()
+        };
 
         let entries = vec![
             crate::dfrr::frontier::FrontierEntry {
@@ -406,7 +456,10 @@ mod tests {
     #[test]
     fn p05_m4_04_descent_pivots_fallback() {
         let (graph, _, _) = tiny_fixture();
-        let config = PivotConfig { pivot_count: 2 };
+        let config = PivotConfig {
+            pivot_count: 2,
+            ..PivotConfig::default()
+        };
 
         let pivots = select_descent_pivots(&[], &graph, config);
         assert_eq!(pivots.len(), 1);
@@ -418,7 +471,10 @@ mod tests {
     fn p05_m4_10_base_level_pivots() {
         let (graph, vectors, _) = tiny_fixture();
         let query = [0.5_f32, 0.5];
-        let config = PivotConfig { pivot_count: 3 };
+        let config = PivotConfig {
+            pivot_count: 3,
+            ..PivotConfig::default()
+        };
 
         // Base level (0) should work
         let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();

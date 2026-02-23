@@ -639,6 +639,52 @@ pub struct ClusterCdfHandle<'a> {
 }
 
 impl ClusterCdfHandle<'_> {
+    /// Compute quantile boundary distances for the given bucket count.
+    ///
+    /// Returns `bucket_count - 1` boundary values in ascending order. Each
+    /// boundary `i` corresponds to the distance at CDF percentile
+    /// `(i + 1) / bucket_count`. Candidates with rank below boundary 0 go to
+    /// bucket 0, between boundary 0 and 1 go to bucket 1, etc.
+    ///
+    /// Returns an empty vec if the cluster has fewer than 2 nodes or
+    /// `bucket_count` is 0 or 1.
+    #[must_use]
+    pub fn quantile_boundaries(&self, bucket_count: usize) -> Vec<f32> {
+        if bucket_count <= 1 || self.dist.cdf.is_empty() || self.dist.total_nodes < 2 {
+            return Vec::new();
+        }
+
+        let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
+        for i in 1..bucket_count {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "bucket counts are small; f32 precision is sufficient"
+            )]
+            let target_fraction = i as f32 / bucket_count as f32;
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "total_nodes is small; product fits in usize"
+            )]
+            let target_count = (target_fraction * self.dist.total_nodes as f32) as usize;
+
+            // Find the distance in the CDF where cumulative count >= target_count.
+            let boundary = self
+                .dist
+                .cdf
+                .iter()
+                .find(|&&(_, cum)| cum >= target_count)
+                .map_or_else(
+                    || self.dist.cdf.last().map_or(1.0, |&(d, _)| d),
+                    |&(d, _)| d,
+                );
+            boundaries.push(boundary);
+        }
+
+        boundaries
+    }
+
     /// Compute percentile rank via binary search on the pre-resolved CDF.
     ///
     /// Equivalent to [`RankIndex::percentile_rank`] but skips the cluster

@@ -26,7 +26,7 @@ use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{ClusterCdfHandle, ClusterId, QueryRankStrategy, RankIndex};
 use crate::errors::{FrontierError, GraphError, PivotError, RankIndexError, SearchError};
-use crate::graph::FlatGraph;
+use crate::graph::{FlatGraph, LevelGraph};
 use crate::search::SearchResult;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
@@ -48,6 +48,14 @@ pub struct DfrrLoopConfig {
     pub max_iterations: usize,
     /// `ef_search`: beam width for base-level bounded refine.
     pub ef_search: u32,
+    /// Whether to re-seed from enterpoint neighbors when frontier exhausts
+    /// before finding enough candidates (default: true).
+    #[serde(default = "default_exhaustion_guard")]
+    pub enable_exhaustion_guard: bool,
+}
+
+const fn default_exhaustion_guard() -> bool {
+    true
 }
 
 impl Default for DfrrLoopConfig {
@@ -57,6 +65,7 @@ impl Default for DfrrLoopConfig {
             pivots: PivotConfig::default(),
             max_iterations: 256,
             ef_search: 50,
+            enable_exhaustion_guard: true,
         }
     }
 }
@@ -91,6 +100,8 @@ pub struct DfrrSearchMetrics {
     pub total_splits: usize,
     /// Number of graph levels traversed during the search.
     pub levels_traversed: usize,
+    /// Number of times the exhaustion guard re-seeded the frontier.
+    pub re_seeds: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -447,7 +458,7 @@ impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, Be
 impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
     /// Build a fully configured search plan.
     pub fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
-        let level_count = self.graph.level_count();
+        let level_count = self.graph.effective_level_count();
         let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
             SearchError::CapacityOverflow {
                 context: "level count conversion",
@@ -495,7 +506,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
 impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
     /// Execute DFRR search and transition plan into rerank/finalize phase.
     pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
-        let level_count = self.graph.level_count();
+        let level_count = self.graph.effective_level_count();
         let mut pivots = self.pivots;
 
         for level_idx in (0..level_count).rev() {
@@ -654,6 +665,14 @@ fn search_level(
         .cluster_cdf(query_cluster)
         .map_err(rank_index_to_search_error)?;
 
+    // Apply adaptive bucket boundaries if enabled.
+    if config.frontier.adaptive_bucket_widths {
+        let boundaries = cdf_handle.quantile_boundaries(config.frontier.bucket_count);
+        if !boundaries.is_empty() {
+            frontier.set_boundaries(boundaries);
+        }
+    }
+
     // Seed frontier from pivots.
     seed_from_pivots(&mut frontier, pivots, query, vectors, cdf_handle, state)?;
 
@@ -670,7 +689,15 @@ fn search_level(
     )?;
 
     // Select descent pivots for next level.
-    let remaining = frontier.pull_small(config.pivots.pivot_count * 2);
+    // When the next level is base (level 0), use a wider pivot count.
+    let next_level = level.saturating_sub(1);
+    let descent_pivot_count = config.pivots.effective_pivot_count(next_level);
+    let descent_config = PivotConfig {
+        pivot_count: descent_pivot_count,
+        ..config.pivots
+    };
+
+    let remaining = frontier.pull_small(descent_pivot_count * 2);
     let mut descent_entries = remaining;
     for candidate in state.best_results.candidate_views() {
         descent_entries.push(FrontierEntry {
@@ -683,7 +710,7 @@ fn search_level(
     Ok(select_descent_pivots(
         &descent_entries,
         graph,
-        config.pivots,
+        descent_config,
     ))
 }
 
@@ -736,9 +763,20 @@ fn expand_level(
 ) -> Result<(), SearchError> {
     let layer = graph.level(level)?;
     let mut iterations = 0;
+    let mut refined = false;
 
     while !frontier.is_empty() && iterations < config.max_iterations {
         iterations += 1;
+
+        // Refine boundaries after the first expansion pull, if enabled and enough data.
+        if !refined
+            && iterations == 2
+            && config.frontier.adaptive_bucket_widths
+            && config.frontier.refine_after_first_pull
+        {
+            frontier.refine_boundaries_from_entries();
+            refined = true;
+        }
 
         let batch = frontier.pull_small(config.frontier.pull_size);
         if batch.is_empty() {
@@ -754,48 +792,153 @@ fn expand_level(
             "dfrr expansion iteration"
         );
 
-        for entry in &batch {
-            layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
-
-            for &neighbor in &state.neighbor_buf {
-                let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
-                if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
-                    continue;
-                }
-                if let Some(v) = state.visited.get_mut(neighbor_idx) {
-                    *v = true;
-                }
-
-                let distance = cosine_distance(
-                    query,
-                    neighbor,
-                    vectors,
-                    state.query_norm_sq,
-                    &mut state.scratch,
-                )?;
-                state.metrics.expansions += 1;
-
-                let rank = rank_fast(distance, cdf_handle)?;
-                frontier.push_with_rank(neighbor, distance, rank);
-                state.best_results.insert(neighbor, distance);
-            }
-        }
+        expand_batch_neighbors(frontier, layer, vectors, query, &batch, cdf_handle, state)?;
 
         if frontier.too_big() {
             frontier.median_split();
             state.metrics.total_splits += 1;
         }
 
-        if let Some(best_distance) = state.best_results.best_distance() {
-            let best_rank = rank_fast(best_distance, cdf_handle)?;
-            state.metrics.rank_pruned_count += frontier.prune_complete_counted(best_rank);
-        }
+        prune_with_best_rank(frontier, cdf_handle, state)?;
 
         // Track peak bucket utilization.
         let utilization = frontier.bucket_utilization();
         if utilization > state.metrics.peak_bucket_utilization {
             state.metrics.peak_bucket_utilization = utilization;
         }
+    }
+
+    run_exhaustion_guard(
+        frontier, graph, layer, vectors, query, level, cdf_handle, config, state,
+    )?;
+
+    Ok(())
+}
+
+fn expand_batch_neighbors(
+    frontier: &mut BucketedFrontier,
+    layer: &LevelGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    batch: &[FrontierEntry],
+    cdf_handle: ClusterCdfHandle<'_>,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    for entry in batch {
+        layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
+
+        for &neighbor in &state.neighbor_buf {
+            let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
+            if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(v) = state.visited.get_mut(neighbor_idx) {
+                *v = true;
+            }
+
+            let distance = cosine_distance(
+                query,
+                neighbor,
+                vectors,
+                state.query_norm_sq,
+                &mut state.scratch,
+            )?;
+            state.metrics.expansions += 1;
+
+            let rank = rank_fast(distance, cdf_handle)?;
+            frontier.push_with_rank(neighbor, distance, rank);
+            state.best_results.insert(neighbor, distance);
+        }
+    }
+
+    Ok(())
+}
+
+fn prune_with_best_rank(
+    frontier: &mut BucketedFrontier,
+    cdf_handle: ClusterCdfHandle<'_>,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    if let Some(best_distance) = state.best_results.best_distance() {
+        let best_rank = rank_fast(best_distance, cdf_handle)?;
+        state.metrics.rank_pruned_count += frontier.prune_complete_counted(best_rank);
+    }
+
+    Ok(())
+}
+
+fn run_exhaustion_guard(
+    frontier: &mut BucketedFrontier,
+    graph: &FlatGraph,
+    layer: &LevelGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    level: u8,
+    cdf_handle: ClusterCdfHandle<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    if config.enable_exhaustion_guard
+        && frontier.is_empty()
+        && state.best_results.live_count < config.ef_search as usize
+        && let Some(ep) = graph.entrypoint_for_level(level)
+    {
+        let ep_neighbors = layer.active_neighbors(ep)?;
+        let mut seeded = 0_usize;
+        for neighbor in ep_neighbors {
+            let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
+            if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(v) = state.visited.get_mut(neighbor_idx) {
+                *v = true;
+            }
+
+            let distance = cosine_distance(
+                query,
+                neighbor,
+                vectors,
+                state.query_norm_sq,
+                &mut state.scratch,
+            )?;
+            state.metrics.expansions += 1;
+            let rank = rank_fast(distance, cdf_handle)?;
+            frontier.push_with_rank(neighbor, distance, rank);
+            state.best_results.insert(neighbor, distance);
+            seeded += 1;
+        }
+
+        if seeded > 0 {
+            state.metrics.re_seeds += 1;
+            run_secondary_expansion(frontier, layer, vectors, query, cdf_handle, config, state)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_secondary_expansion(
+    frontier: &mut BucketedFrontier,
+    layer: &LevelGraph,
+    vectors: &impl VectorStore,
+    query: &[f32],
+    cdf_handle: ClusterCdfHandle<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    // Run secondary expansion with reduced budget.
+    let secondary_budget = config.max_iterations / 4;
+    let mut secondary_iterations = 0;
+    while !frontier.is_empty() && secondary_iterations < secondary_budget {
+        secondary_iterations += 1;
+        let batch = frontier.pull_small(config.frontier.pull_size);
+        if batch.is_empty() {
+            break;
+        }
+        state.metrics.pulls += 1;
+
+        expand_batch_neighbors(frontier, layer, vectors, query, &batch, cdf_handle, state)?;
+        prune_with_best_rank(frontier, cdf_handle, state)?;
     }
 
     Ok(())

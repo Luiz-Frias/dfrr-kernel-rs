@@ -54,3 +54,6 @@ hnsw_rs = "0.3"
 tempfile = "3"
 trybuild = "1.0.98"
 semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit", version = "0.2.0" }
+semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters", version = "0.2.0" }
+semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain", version = "0.2.0" }
+semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports", version = "0.2.0" }

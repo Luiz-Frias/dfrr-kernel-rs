@@ -272,6 +272,14 @@ pub struct FlatGraph {
     pub levels: Vec<LevelGraph>,
     /// Optional current global enterpoint.
     pub enterpoint: Option<NodeId>,
+    /// Highest level that actually contains at least one node with neighbors.
+    /// `None` for backward compatibility with graphs built before this field was added.
+    #[serde(default)]
+    pub max_populated_level: Option<u8>,
+    /// Per-level best entrypoints captured during build.
+    /// `None` for backward compatibility with graphs built before this field was added.
+    #[serde(default)]
+    pub level_entrypoints: Option<Vec<Option<NodeId>>>,
 }
 
 impl FlatGraph {
@@ -295,6 +303,8 @@ impl FlatGraph {
         Ok(Self {
             levels,
             enterpoint: None,
+            max_populated_level: None,
+            level_entrypoints: None,
         })
     }
 
@@ -361,6 +371,40 @@ impl FlatGraph {
 
         self.enterpoint = Some(enterpoint);
         Ok(())
+    }
+
+    /// Set the max populated level after build.
+    pub const fn set_max_populated_level(&mut self, level: u8) {
+        self.max_populated_level = Some(level);
+    }
+
+    /// Set per-level entrypoints after build.
+    pub fn set_level_entrypoints(&mut self, entrypoints: Vec<Option<NodeId>>) {
+        self.level_entrypoints = Some(entrypoints);
+    }
+
+    /// Effective number of levels to traverse during search.
+    ///
+    /// Uses `max_populated_level + 1` if known, otherwise falls back to
+    /// `levels.len()` for backward compatibility with older graphs.
+    #[must_use]
+    pub fn effective_level_count(&self) -> usize {
+        self.max_populated_level
+            .map_or(self.levels.len(), |l| usize::from(l) + 1)
+    }
+
+    /// Return the best entrypoint for a given level.
+    ///
+    /// If per-level entrypoints were captured during build, returns the
+    /// level-specific one. Otherwise falls back to the global enterpoint.
+    #[must_use]
+    pub fn entrypoint_for_level(&self, level: u8) -> Option<NodeId> {
+        if let Some(ref eps) = self.level_entrypoints
+            && let Some(ep) = eps.get(usize::from(level)).copied().flatten()
+        {
+            return Some(ep);
+        }
+        self.enterpoint
     }
 
     fn max_level(&self) -> u8 {

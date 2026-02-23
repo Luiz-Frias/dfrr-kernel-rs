@@ -184,6 +184,7 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     );
     map.insert("totalSplits".into(), m.total_splits as f64);
     map.insert("levelsTraversed".into(), m.levels_traversed as f64);
+    map.insert("reSeeds".into(), m.re_seeds as f64);
     map
 }
 
@@ -237,12 +238,14 @@ fn build_dfrr_state(
             format!("failed to create FlatGraph: {error}"),
         )
     })?;
-    build_graph(&mut graph, &vectors, config.graph_config).map_err(|error| {
+    let build_result = build_graph(&mut graph, &vectors, config.graph_config).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_graph_build"),
             format!("failed to build DFRR graph: {error}"),
         )
     })?;
+    graph.set_max_populated_level(build_result.max_populated_level());
+    graph.set_level_entrypoints(build_result.level_entrypoints().to_vec());
 
     // Build rank index with real clustering for distance-based rank distributions.
     let clustered = crate::dfrr::clustering::build_clustered_rank_index(

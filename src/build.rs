@@ -15,6 +15,10 @@ pub const DEFAULT_LEVEL_SEED: u64 = 0xD4F6_59DE_0A97_2B4F_u64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildResult {
     node_levels: Vec<u8>,
+    /// Highest level that actually contains at least one node.
+    max_populated_level: u8,
+    /// Per-level entrypoints captured during build (best node per level).
+    level_entrypoints: Vec<Option<NodeId>>,
 }
 
 impl BuildResult {
@@ -36,6 +40,18 @@ impl BuildResult {
     #[must_use]
     pub fn node_levels(&self) -> &[u8] {
         &self.node_levels
+    }
+
+    /// Highest level that contains at least one node.
+    #[must_use]
+    pub const fn max_populated_level(&self) -> u8 {
+        self.max_populated_level
+    }
+
+    /// Per-level entrypoints captured during build.
+    #[must_use]
+    pub fn level_entrypoints(&self) -> &[Option<NodeId>] {
+        &self.level_entrypoints
     }
 }
 
@@ -278,7 +294,14 @@ impl HnswBuilder {
             });
         }
 
-        Ok(BuildResult { node_levels })
+        let max_populated_level = max_level_for(&node_levels);
+        let level_entrypoints = iteration_state.level_entrypoints;
+
+        Ok(BuildResult {
+            node_levels,
+            max_populated_level,
+            level_entrypoints,
+        })
     }
 
     fn insert_node(
@@ -795,6 +818,8 @@ mod tests {
         let mut graph = super::FlatGraph {
             levels: Vec::with_capacity(300),
             enterpoint: None,
+            max_populated_level: None,
+            level_entrypoints: None,
         };
         for _ in 0..300 {
             graph.levels.push(LevelGraph::empty(0, 2)?);
