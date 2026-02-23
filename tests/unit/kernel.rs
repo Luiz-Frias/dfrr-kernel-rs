@@ -83,7 +83,30 @@ fn dfrr_kernel_lazy_init_is_idempotent() -> semantic_code_shared::Result<()> {
 
     let r1 = kernel.search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)?;
     let r2 = kernel.search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)?;
-    assert_eq!(r1, r2, "repeated searches should produce identical results");
+    assert_eq!(
+        r1.matches, r2.matches,
+        "repeated searches should produce identical matches"
+    );
+    assert_eq!(
+        r1.stats.expansions, r2.stats.expansions,
+        "repeated searches should produce identical expansion counts"
+    );
+    assert_eq!(
+        r1.stats.kernel, r2.stats.kernel,
+        "repeated searches should report the same kernel kind"
+    );
+    assert_eq!(
+        r1.stats.extra, r2.stats.extra,
+        "repeated searches should produce identical deterministic metrics"
+    );
+    assert!(
+        r1.stats.kernel_search_duration_ns.is_some(),
+        "kernel_search_duration_ns should be populated"
+    );
+    assert!(
+        r2.stats.kernel_search_duration_ns.is_some(),
+        "kernel_search_duration_ns should be populated"
+    );
     Ok(())
 }
 
