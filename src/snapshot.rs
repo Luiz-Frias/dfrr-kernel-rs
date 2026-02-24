@@ -198,6 +198,7 @@ pub fn write_quantized_snapshot(
     let (node_count, level_count, max_neighbors, graph_payload) = graph_layout_from_flat(graph)?;
     let vector_payload = vectors.snapshot_payload();
     let vector_metadata = vectors.metadata()?;
+    let (max_populated_level, level_entrypoints) = manifest_metadata_from_graph(graph);
 
     let manifest = build_manifest(ManifestSpec {
         node_count,
@@ -210,6 +211,8 @@ pub fn write_quantized_snapshot(
         graph_crc32: crc32(&graph_payload),
         vector_crc32: crc32(vector_payload),
         vector_bytes: vector_metadata.payload_bytes,
+        max_populated_level,
+        level_entrypoints,
     })?;
 
     write_snapshot_files(root.as_ref(), &graph_payload, vector_payload, &manifest)?;
@@ -225,6 +228,7 @@ pub fn write_f32_snapshot(
     let (node_count, level_count, max_neighbors, graph_payload) = graph_layout_from_flat(graph)?;
     let vector_payload = vectors.snapshot_payload();
     let vector_metadata = vectors.metadata()?;
+    let (max_populated_level, level_entrypoints) = manifest_metadata_from_graph(graph);
 
     let manifest = build_manifest(ManifestSpec {
         node_count,
@@ -237,6 +241,8 @@ pub fn write_f32_snapshot(
         graph_crc32: crc32(&graph_payload),
         vector_crc32: crc32(&vector_payload),
         vector_bytes: vector_metadata.payload_bytes,
+        max_populated_level,
+        level_entrypoints,
     })?;
 
     write_snapshot_files(root.as_ref(), &graph_payload, &vector_payload, &manifest)?;
@@ -267,7 +273,7 @@ fn graph_payload_len(payload: &[u8]) -> Result<u64, SnapshotError> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ManifestSpec {
     node_count: u32,
     level_count: u32,
@@ -279,6 +285,18 @@ struct ManifestSpec {
     graph_crc32: u32,
     vector_crc32: u32,
     vector_bytes: u64,
+    max_populated_level: Option<u8>,
+    level_entrypoints: Option<Vec<Option<u32>>>,
+}
+
+fn manifest_metadata_from_graph(graph: &FlatGraph) -> (Option<u8>, Option<Vec<Option<u32>>>) {
+    let level_entrypoints = graph.level_entrypoints.as_ref().map(|entrypoints| {
+        entrypoints
+            .iter()
+            .map(|entrypoint| entrypoint.map(u32::from))
+            .collect()
+    });
+    (graph.max_populated_level, level_entrypoints)
 }
 
 fn build_manifest(spec: ManifestSpec) -> Result<SnapshotManifest, SnapshotError> {
@@ -294,8 +312,8 @@ fn build_manifest(spec: ManifestSpec) -> Result<SnapshotManifest, SnapshotError>
         vector_bytes: spec.vector_bytes,
         graph_crc32: spec.graph_crc32,
         vector_crc32: spec.vector_crc32,
-        max_populated_level: None,
-        level_entrypoints: None,
+        max_populated_level: spec.max_populated_level,
+        level_entrypoints: spec.level_entrypoints,
     };
     manifest.validate()?;
     Ok(manifest)
@@ -622,8 +640,8 @@ mod tests {
             vector_bytes: 8,
             graph_crc32: 1,
             vector_crc32: 1,
-            max_populated_level: None,
-            level_entrypoints: None,
+            max_populated_level: Some(0),
+            level_entrypoints: Some(vec![Some(1)]),
         };
 
         let root = temp_root();
@@ -668,12 +686,46 @@ mod tests {
     }
 
     #[test]
+    fn p03_m4_11_manifest_read_defaults_missing_graph_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_root();
+        let manifest_path = root.join(MANIFEST_FILE_NAME);
+        let legacy_manifest = serde_json::json!({
+            "version": DFRR_SNAPSHOT_VERSION,
+            "dimension": 3,
+            "nodeCount": 2,
+            "maxNeighbors": 4,
+            "levelCount": 1,
+            "vectorCount": 2,
+            "vectorFormat": "sq8",
+            "graphBytes": 32,
+            "vectorBytes": 6,
+            "graphCrc32": 123,
+            "vectorCrc32": 456
+        });
+        write_file(
+            &manifest_path,
+            &serde_json::to_vec_pretty(&legacy_manifest)?,
+        )?;
+
+        let loaded = read_manifest(&manifest_path)?;
+        loaded.validate()?;
+        assert_eq!(loaded.max_populated_level, None);
+        assert_eq!(loaded.level_entrypoints, None);
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn p03_m4_11_snapshot_roundtrip_with_quantized_vectors()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut graph = FlatGraph::new(2, 4)?;
         let node0 = graph.add_node()?;
         let node1 = graph.add_node()?;
         graph.level_mut(0)?.set_neighbor(node0, 0, Some(node1))?;
+        graph.set_max_populated_level(1);
+        graph.set_level_entrypoints(vec![Some(node1), Some(node0)]);
 
         let store = QuantizedVectors::from_f32(&[
             vec![0.1_f32, 0.2_f32, 0.3_f32],
@@ -684,13 +736,62 @@ mod tests {
 
         assert_eq!(manifest.version, DFRR_SNAPSHOT_VERSION);
         assert_eq!(manifest.node_count, 2);
+        assert_eq!(manifest.max_populated_level, Some(1));
+        assert_eq!(
+            manifest.level_entrypoints,
+            Some(vec![Some(node1.as_u32()), Some(node0.as_u32())])
+        );
 
         let snapshot = SnapshotFiles::open(&root)?;
         assert_eq!(snapshot.manifest.graph_bytes, manifest.graph_bytes);
+        assert_eq!(
+            snapshot.manifest.max_populated_level,
+            manifest.max_populated_level
+        );
+        assert_eq!(
+            snapshot.manifest.level_entrypoints,
+            manifest.level_entrypoints
+        );
         assert_eq!(snapshot.graph_as_u32s()?.len(), 2 * 2 * 4);
         assert_eq!(
             snapshot.vector_payload().len(),
             manifest.vector_bytes as usize
+        );
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn p03_m4_12_f32_writer_sets_graph_metadata_in_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut graph = FlatGraph::new(3, 4)?;
+        let node0 = graph.add_node()?;
+        let node1 = graph.add_node()?;
+        graph.set_max_populated_level(2);
+        graph.set_level_entrypoints(vec![Some(node0), None, Some(node1)]);
+
+        let vectors = Float32Vectors::from_f32(&[
+            vec![0.1_f32, 0.2_f32, 0.3_f32],
+            vec![0.4_f32, 0.5_f32, 0.6_f32],
+        ])?;
+
+        let root = temp_root();
+        let manifest = write_f32_snapshot(&root, &graph, &vectors)?;
+        assert_eq!(manifest.max_populated_level, Some(2));
+        assert_eq!(
+            manifest.level_entrypoints,
+            Some(vec![Some(node0.as_u32()), None, Some(node1.as_u32())])
+        );
+
+        let snapshot = SnapshotFiles::open(&root)?;
+        assert_eq!(
+            snapshot.manifest.max_populated_level,
+            manifest.max_populated_level
+        );
+        assert_eq!(
+            snapshot.manifest.level_entrypoints,
+            manifest.level_entrypoints
         );
 
         fs::remove_dir_all(&root)?;
