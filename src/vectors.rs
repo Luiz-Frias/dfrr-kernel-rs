@@ -388,6 +388,218 @@ impl VectorStore for Float32Vectors {
     }
 }
 
+const BINARY_WORD_BITS: usize = u64::BITS as usize;
+
+/// One-bit-per-dimension packed vectors (`u64` words).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinaryVectors {
+    dimension: usize,
+    words_per_vector: usize,
+    data: Vec<u64>,
+}
+
+impl BinaryVectors {
+    /// Build packed binary vectors from dense float vectors.
+    ///
+    /// Components greater than or equal to `0.0` are encoded as `1`,
+    /// all others as `0`.
+    pub fn from_f32_vectors<T>(vectors: &[T]) -> Result<Self, VectorStoreError>
+    where
+        T: AsRef<[f32]>,
+    {
+        let dimension = vectors.first().map_or(0usize, |first| first.as_ref().len());
+        let words_per_vector = words_for_dimension(dimension);
+        let total_words = vectors.len().checked_mul(words_per_vector).ok_or(
+            VectorStoreError::CapacityOverflow {
+                vectors: vectors.len(),
+                dimension,
+            },
+        )?;
+        let mut data = vec![0_u64; total_words];
+
+        for (vector_index, vector) in vectors.iter().enumerate() {
+            let values = vector.as_ref();
+            if values.len() != dimension {
+                return Err(VectorStoreError::VectorLengthMismatch {
+                    expected: dimension,
+                    found: values.len(),
+                });
+            }
+
+            let start = vector_index.checked_mul(words_per_vector).ok_or(
+                VectorStoreError::CapacityOverflow {
+                    vectors: vectors.len(),
+                    dimension,
+                },
+            )?;
+            let end =
+                start
+                    .checked_add(words_per_vector)
+                    .ok_or(VectorStoreError::CapacityOverflow {
+                        vectors: vectors.len(),
+                        dimension,
+                    })?;
+            let row = data
+                .get_mut(start..end)
+                .ok_or(VectorStoreError::CapacityOverflow {
+                    vectors: vectors.len(),
+                    dimension,
+                })?;
+            quantize_query_to_binary(values, row)?;
+        }
+
+        Ok(Self {
+            dimension,
+            words_per_vector,
+            data,
+        })
+    }
+
+    /// Number of packed vectors.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        if self.words_per_vector == 0 {
+            return 0;
+        }
+        self.data.len() / self.words_per_vector
+    }
+
+    /// Returns true when no vectors are stored.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Dimension shared by all vectors.
+    #[must_use]
+    pub const fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    /// Number of `u64` words used per vector row.
+    #[must_use]
+    pub const fn words_per_vector(&self) -> usize {
+        self.words_per_vector
+    }
+
+    /// Borrow one packed row by node id.
+    pub fn binary_slice(&self, node: NodeId) -> Result<&[u64], VectorStoreError> {
+        let row = self.word_row_range(node)?;
+        self.data
+            .get(row)
+            .ok_or(VectorStoreError::InvalidNodeIndex {
+                node: node.as_u32(),
+                vector_count: self.len_u32()?,
+            })
+    }
+
+    /// Compute Hamming distance between a stored row and a packed binary query.
+    pub fn hamming_distance(
+        &self,
+        node: NodeId,
+        query_binary: &[u64],
+    ) -> Result<usize, VectorStoreError> {
+        if query_binary.len() != self.words_per_vector {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: self.words_per_vector,
+                found: query_binary.len(),
+            });
+        }
+
+        let stored = self.binary_slice(node)?;
+        let last_word_mask = self.last_word_mask();
+        let mut distance = 0usize;
+
+        for (word_index, (&left, &right)) in stored.iter().zip(query_binary.iter()).enumerate() {
+            let xor = if word_index + 1 == self.words_per_vector {
+                (left ^ right) & last_word_mask
+            } else {
+                left ^ right
+            };
+            distance += xor.count_ones() as usize;
+        }
+
+        Ok(distance)
+    }
+
+    fn len_u32(&self) -> Result<u32, VectorStoreError> {
+        self.len()
+            .try_into()
+            .map_err(|_| VectorStoreError::VectorCountConversionOverflow { value: self.len() })
+    }
+
+    fn validate_node(&self, node: NodeId) -> Result<usize, VectorStoreError> {
+        let node_index = node.try_to_usize()?;
+        if node_index >= self.len() {
+            return Err(VectorStoreError::InvalidNodeIndex {
+                node: node.as_u32(),
+                vector_count: self.len_u32()?,
+            });
+        }
+        Ok(node_index)
+    }
+
+    fn word_row_range(&self, node: NodeId) -> Result<Range<usize>, VectorStoreError> {
+        let node_index = self.validate_node(node)?;
+        let start = node_index.checked_mul(self.words_per_vector).ok_or(
+            VectorStoreError::IndexArithmeticOverflow {
+                node: node.as_u32(),
+                dimension: self.dimension,
+            },
+        )?;
+        let end = start.checked_add(self.words_per_vector).ok_or(
+            VectorStoreError::IndexArithmeticOverflow {
+                node: node.as_u32(),
+                dimension: self.dimension,
+            },
+        )?;
+        Ok(start..end)
+    }
+
+    const fn last_word_mask(&self) -> u64 {
+        let remainder = self.dimension % BINARY_WORD_BITS;
+        if remainder == 0 {
+            u64::MAX
+        } else {
+            (1_u64 << remainder) - 1
+        }
+    }
+}
+
+/// Quantize a float query into packed binary words.
+///
+/// Components greater than or equal to `0.0` are encoded as `1`,
+/// all others as `0`.
+pub fn quantize_query_to_binary(query: &[f32], output: &mut [u64]) -> Result<(), VectorStoreError> {
+    let expected_words = words_for_dimension(query.len());
+    if output.len() != expected_words {
+        return Err(VectorStoreError::VectorLengthMismatch {
+            expected: expected_words,
+            found: output.len(),
+        });
+    }
+
+    output.fill(0);
+
+    for (dimension, value) in query.iter().copied().enumerate() {
+        if value >= 0.0 {
+            let word = dimension / BINARY_WORD_BITS;
+            let bit = dimension % BINARY_WORD_BITS;
+            let found = output.len();
+            let slot = output
+                .get_mut(word)
+                .ok_or(VectorStoreError::VectorLengthMismatch {
+                    expected: expected_words,
+                    found,
+                })?;
+            *slot |= 1_u64 << bit;
+        }
+    }
+
+    Ok(())
+}
+
 fn quantize_scalar_vector(
     values: &[f32],
     params: &QuantizationParams,
@@ -403,5 +615,190 @@ fn dequantize_vector(raw: &[u8], scales: &[f32], zeros: &[f32], output: &mut [f3
         .zip(zeros.iter().copied())
     {
         *value = f32::from(byte).mul_add(scale, zero);
+    }
+}
+
+const fn words_for_dimension(dimension: usize) -> usize {
+    if dimension == 0 {
+        0
+    } else {
+        ((dimension - 1) / BINARY_WORD_BITS) + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinaryVectors, VectorStoreError, quantize_query_to_binary};
+    use crate::types::NodeId;
+
+    fn node(raw: u32) -> NodeId {
+        match NodeId::new(raw) {
+            Ok(node) => node,
+            Err(error) => panic!("invalid test node id {raw}: {error}"),
+        }
+    }
+
+    #[test]
+    fn binary_vectors_packs_bits_across_words() {
+        let vector = (0..70)
+            .map(|index| {
+                if matches!(index, 0 | 1 | 63 | 64 | 69) {
+                    1.0
+                } else {
+                    -1.0
+                }
+            })
+            .collect::<Vec<_>>();
+        let vectors = BinaryVectors::from_f32_vectors(&[vector]);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors.dimension(), 70);
+        assert_eq!(vectors.words_per_vector(), 2);
+
+        let slice = vectors.binary_slice(node(0));
+        assert!(slice.is_ok());
+        let slice = match slice {
+            Ok(slice) => slice,
+            Err(_) => return,
+        };
+        assert_eq!(slice.len(), 2);
+
+        let expected_word_0 = (1_u64 << 0) | (1_u64 << 1) | (1_u64 << 63);
+        let expected_word_1 = (1_u64 << 0) | (1_u64 << 5);
+        assert_eq!(slice[0], expected_word_0);
+        assert_eq!(slice[1], expected_word_1);
+    }
+
+    #[test]
+    fn hamming_distance_matches_expected_bit_differences() {
+        let data = vec![
+            vec![1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
+            vec![-1.0, -1.0, 1.0, 1.0, -1.0, 1.0],
+        ];
+        let vectors = BinaryVectors::from_f32_vectors(&data);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+
+        let mut query_binary = vec![0_u64; vectors.words_per_vector()];
+        let quantized =
+            quantize_query_to_binary(&[1.0, 1.0, -1.0, -1.0, 1.0, -1.0], &mut query_binary);
+        assert!(quantized.is_ok());
+
+        let d0 = vectors.hamming_distance(node(0), &query_binary);
+        assert!(d0.is_ok());
+        let d1 = vectors.hamming_distance(node(1), &query_binary);
+        assert!(d1.is_ok());
+
+        assert_eq!(d0, Ok(2));
+        assert_eq!(d1, Ok(6));
+    }
+
+    #[test]
+    fn hamming_identical_returns_zero() {
+        let data = vec![vec![1.0, -1.0, 0.0, 2.0, -3.0, 0.0]];
+        let vectors = BinaryVectors::from_f32_vectors(&data);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+
+        let mut query_binary = vec![0_u64; vectors.words_per_vector()];
+        let quantized = quantize_query_to_binary(&data[0], &mut query_binary);
+        assert!(quantized.is_ok());
+
+        let distance = vectors.hamming_distance(node(0), &query_binary);
+        assert_eq!(distance, Ok(0));
+    }
+
+    #[test]
+    fn hamming_opposite_returns_dimension() {
+        let vectors = BinaryVectors::from_f32_vectors(&[vec![1.0, 1.0, 1.0, 1.0]]);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+        let mut query_binary = vec![0_u64; vectors.words_per_vector()];
+        let quantized = quantize_query_to_binary(&[-1.0, -1.0, -1.0, -1.0], &mut query_binary);
+        assert!(quantized.is_ok());
+
+        let distance = vectors.hamming_distance(node(0), &query_binary);
+        assert_eq!(distance, Ok(4));
+    }
+
+    #[test]
+    fn query_quantization_roundtrip_matches_stored_bits() {
+        let source = [vec![1.0, 0.0, -1.0, 2.0, -4.0, 0.0, 3.0, -2.0]];
+        let vectors = BinaryVectors::from_f32_vectors(&source);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+        let stored = vectors.binary_slice(node(0));
+        assert!(stored.is_ok());
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(_) => return,
+        };
+
+        let mut query_binary = vec![0_u64; vectors.words_per_vector()];
+        let quantized = quantize_query_to_binary(&source[0], &mut query_binary);
+        assert!(quantized.is_ok());
+        assert_eq!(stored, query_binary.as_slice());
+        assert_eq!(vectors.hamming_distance(node(0), &query_binary), Ok(0));
+    }
+
+    #[test]
+    fn binary_slice_invalid_index_returns_error() {
+        let vectors = BinaryVectors::from_f32_vectors(&[vec![1.0, -1.0, 0.0, 2.0]]);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+        let error = vectors.binary_slice(node(1));
+        assert_eq!(
+            error,
+            Err(VectorStoreError::InvalidNodeIndex {
+                node: 1,
+                vector_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn quantize_query_to_binary_validates_output_length() {
+        let mut output = [0_u64; 1];
+        let result = quantize_query_to_binary(&[1.0; 65], &mut output);
+        assert_eq!(
+            result,
+            Err(VectorStoreError::VectorLengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn empty_store_builds_empty_binary_vectors() {
+        let vectors = BinaryVectors::from_f32_vectors::<Vec<f32>>(&[]);
+        assert!(vectors.is_ok());
+        let vectors = match vectors {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+        assert_eq!(vectors.len(), 0);
+        assert_eq!(vectors.dimension(), 0);
+        assert_eq!(vectors.words_per_vector(), 0);
     }
 }

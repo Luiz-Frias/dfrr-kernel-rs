@@ -75,8 +75,8 @@ pub use snapshot::{
 };
 pub use types::{NodeId, NodeIdError};
 pub use vectors::{
-    Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore, VectorStoreFormat,
-    VectorStoreMetadata,
+    BinaryVectors, Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore,
+    VectorStoreFormat, VectorStoreMetadata, quantize_query_to_binary,
 };
 
 /// Returns the `dfrr_hnsw` crate version.

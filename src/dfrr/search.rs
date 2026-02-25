@@ -25,11 +25,13 @@ use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{ClusterCdfHandle, ClusterId, QueryRankStrategy, RankIndex};
-use crate::errors::{FrontierError, GraphError, PivotError, RankIndexError, SearchError};
+use crate::errors::{
+    FrontierError, GraphError, PivotError, RankIndexError, SearchError, VectorStoreError,
+};
 use crate::graph::{FlatGraph, LevelGraph};
 use crate::search::SearchResult;
 use crate::types::NodeId;
-use crate::vectors::VectorStore;
+use crate::vectors::{BinaryVectors, VectorStore, quantize_query_to_binary};
 use ordered_float::OrderedFloat;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
@@ -38,7 +40,7 @@ use std::marker::PhantomData;
 use tracing::{instrument, trace};
 
 /// Configuration for the DFRR search loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DfrrLoopConfig {
     /// Frontier bucket configuration.
     pub frontier: FrontierConfig,
@@ -52,6 +54,13 @@ pub struct DfrrLoopConfig {
     /// before finding enough candidates (default: true).
     #[serde(default = "default_exhaustion_guard")]
     pub enable_exhaustion_guard: bool,
+    /// Optional BQ1 Hamming-distance threshold ratio in `[0, 1]`.
+    ///
+    /// When set, the search pre-binarizes the query and can skip candidates
+    /// whose binary Hamming distance exceeds this ratio of query dimensions.
+    /// The path is active only when binary vectors are provided at call-site.
+    #[serde(default)]
+    pub bq1_threshold: Option<f32>,
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -66,6 +75,7 @@ impl Default for DfrrLoopConfig {
             max_iterations: 256,
             ef_search: 50,
             enable_exhaustion_guard: true,
+            bq1_threshold: None,
         }
     }
 }
@@ -102,6 +112,8 @@ pub struct DfrrSearchMetrics {
     pub levels_traversed: usize,
     /// Number of times the exhaustion guard re-seeded the frontier.
     pub re_seeds: usize,
+    /// Number of candidates skipped by the BQ1 Hamming prefilter.
+    pub hamming_skipped: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -119,6 +131,8 @@ pub fn c1_borrowing_trigger_passed(materialization_pct: f64, allocation_pct: f64
         || allocation_pct >= C1_ALLOCATION_TRIGGER_PCT
 }
 
+const BINARY_WORD_BITS: usize = u64::BITS as usize;
+
 /// Mutable search state shared across levels.
 struct SearchState {
     visited: Vec<bool>,
@@ -126,6 +140,8 @@ struct SearchState {
     metrics: DfrrSearchMetrics,
     scratch: Vec<f32>,
     query_norm_sq: f32,
+    query_binary: Vec<u64>,
+    bq1_max_hamming: Option<u32>,
     /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
     neighbor_buf: Vec<NodeId>,
 }
@@ -341,6 +357,7 @@ pub struct ReadyToRerank;
 pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
     graph: &'a FlatGraph,
     vectors: &'a V,
+    binary_vectors: Option<&'a BinaryVectors>,
     query: &'a [f32],
     top_k: usize,
     rank_index: &'a RankIndex,
@@ -356,6 +373,7 @@ pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
 pub struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
     graph: &'a FlatGraph,
     vectors: &'a V,
+    binary_vectors: Option<&'a BinaryVectors>,
     query: &'a [f32],
     top_k: usize,
     rank_index: &'a RankIndex,
@@ -371,6 +389,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
     pub fn new(
         graph: &'a FlatGraph,
         vectors: &'a V,
+        binary_vectors: Option<&'a BinaryVectors>,
         query: &'a [f32],
         top_k: usize,
         rank_index: &'a RankIndex,
@@ -407,6 +426,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         Ok(Self {
             graph,
             vectors,
+            binary_vectors,
             query,
             top_k,
             rank_index,
@@ -431,6 +451,7 @@ impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, 
         Ok(SearchPlanBuilder {
             graph: self.graph,
             vectors: self.vectors,
+            binary_vectors: self.binary_vectors,
             query: self.query,
             top_k: self.top_k,
             rank_index: self.rank_index,
@@ -450,6 +471,7 @@ impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, Be
         SearchPlanBuilder {
             graph: self.graph,
             vectors: self.vectors,
+            binary_vectors: self.binary_vectors,
             query: self.query,
             top_k: self.top_k,
             rank_index: self.rank_index,
@@ -482,12 +504,26 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         )
         .map_err(pivot_to_search_error)?;
 
+        let (query_binary, bq1_max_hamming) =
+            if let Some(threshold) = self.config.bq1_threshold.filter(|value| value.is_finite()) {
+                let query_word_count = bq1_query_word_count(self.query.len(), self.binary_vectors)?;
+                let mut query_binary = vec![0_u64; query_word_count];
+                quantize_query_to_binary(self.query, &mut query_binary)
+                    .map_err(map_bq1_quantize_error)?;
+                let max_hamming = compute_max_hamming(threshold, self.query.len())?;
+                (query_binary, Some(max_hamming))
+            } else {
+                (Vec::new(), None)
+            };
+
         let state = SearchState {
             visited: vec![false; self.vectors.len()],
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
             scratch: vec![0.0_f32; self.vectors.dimension()],
             query_norm_sq: self.query_norm_sq,
+            query_binary,
+            bq1_max_hamming,
             neighbor_buf: Vec::with_capacity(
                 self.graph
                     .level(0)
@@ -498,6 +534,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         Ok(DfrrSearchPlan {
             graph: self.graph,
             vectors: self.vectors,
+            binary_vectors: self.binary_vectors,
             query: self.query,
             top_k: self.top_k,
             rank_index: self.rank_index,
@@ -535,6 +572,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             pivots = search_level(
                 self.graph,
                 self.vectors,
+                self.binary_vectors,
                 self.query,
                 &pivots,
                 level,
@@ -550,6 +588,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
         Ok(DfrrSearchPlan {
             graph: self.graph,
             vectors: self.vectors,
+            binary_vectors: self.binary_vectors,
             query: self.query,
             top_k: self.top_k,
             rank_index: self.rank_index,
@@ -586,6 +625,7 @@ pub fn dfrr_search(
     dfrr_search_with_strategy(
         graph,
         vectors,
+        None,
         query,
         top_k,
         rank_index,
@@ -611,11 +651,13 @@ pub fn dfrr_search(
         dfrr.peak_bucket_util = tracing::field::Empty,
         dfrr.splits = tracing::field::Empty,
         dfrr.levels = tracing::field::Empty,
+        dfrr.hamming_skipped = tracing::field::Empty,
     )
 )]
 pub fn dfrr_search_with_strategy(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
+    binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
     top_k: usize,
     rank_index: &RankIndex,
@@ -633,6 +675,7 @@ pub fn dfrr_search_with_strategy(
     let plan = SearchPlanBuilder::new(
         graph,
         vectors,
+        binary_vectors,
         query,
         top_k,
         rank_index,
@@ -656,6 +699,7 @@ pub fn dfrr_search_with_strategy(
     );
     span.record("dfrr.splits", result.metrics.total_splits);
     span.record("dfrr.levels", result.metrics.levels_traversed);
+    span.record("dfrr.hamming_skipped", result.metrics.hamming_skipped);
 
     Ok(result)
 }
@@ -664,6 +708,7 @@ pub fn dfrr_search_with_strategy(
 fn search_level(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
+    binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
     pivots: &[NodeId],
     level: u8,
@@ -699,6 +744,7 @@ fn search_level(
         &mut frontier,
         graph,
         vectors,
+        binary_vectors,
         query,
         level,
         cdf_handle,
@@ -773,6 +819,7 @@ fn expand_level(
     frontier: &mut BucketedFrontier,
     graph: &FlatGraph,
     vectors: &impl VectorStore,
+    binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
     level: u8,
     cdf_handle: ClusterCdfHandle<'_>,
@@ -810,7 +857,16 @@ fn expand_level(
             "dfrr expansion iteration"
         );
 
-        expand_batch_neighbors(frontier, layer, vectors, query, &batch, cdf_handle, state)?;
+        expand_batch_neighbors(
+            frontier,
+            layer,
+            vectors,
+            binary_vectors,
+            query,
+            &batch,
+            cdf_handle,
+            state,
+        )?;
 
         if frontier.too_big() {
             frontier.median_split();
@@ -827,7 +883,16 @@ fn expand_level(
     }
 
     run_exhaustion_guard(
-        frontier, graph, layer, vectors, query, level, cdf_handle, config, state,
+        frontier,
+        graph,
+        layer,
+        vectors,
+        binary_vectors,
+        query,
+        level,
+        cdf_handle,
+        config,
+        state,
     )?;
 
     Ok(())
@@ -837,6 +902,7 @@ fn expand_batch_neighbors(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
     vectors: &impl VectorStore,
+    binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
     batch: &[FrontierEntry],
     cdf_handle: ClusterCdfHandle<'_>,
@@ -844,14 +910,17 @@ fn expand_batch_neighbors(
 ) -> Result<(), SearchError> {
     for entry in batch {
         layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
-
-        for &neighbor in &state.neighbor_buf {
+        let neighbors = std::mem::take(&mut state.neighbor_buf);
+        for neighbor in neighbors.iter().copied() {
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
             if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
                 continue;
             }
             if let Some(v) = state.visited.get_mut(neighbor_idx) {
                 *v = true;
+            }
+            if hamming_skip(binary_vectors, neighbor, state)? {
+                continue;
             }
 
             let distance = cosine_distance(
@@ -867,6 +936,8 @@ fn expand_batch_neighbors(
             frontier.push_with_rank(neighbor, distance, rank);
             state.best_results.insert(neighbor, distance);
         }
+        state.neighbor_buf = neighbors;
+        state.neighbor_buf.clear();
     }
 
     Ok(())
@@ -893,6 +964,7 @@ fn run_exhaustion_guard(
     graph: &FlatGraph,
     layer: &LevelGraph,
     vectors: &impl VectorStore,
+    binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
     level: u8,
     cdf_handle: ClusterCdfHandle<'_>,
@@ -914,6 +986,9 @@ fn run_exhaustion_guard(
             if let Some(v) = state.visited.get_mut(neighbor_idx) {
                 *v = true;
             }
+            if hamming_skip(binary_vectors, neighbor, state)? {
+                continue;
+            }
 
             let distance = cosine_distance(
                 query,
@@ -931,7 +1006,16 @@ fn run_exhaustion_guard(
 
         if seeded > 0 {
             state.metrics.re_seeds += 1;
-            run_secondary_expansion(frontier, layer, vectors, query, cdf_handle, config, state)?;
+            run_secondary_expansion(
+                frontier,
+                layer,
+                vectors,
+                binary_vectors,
+                query,
+                cdf_handle,
+                config,
+                state,
+            )?;
         }
     }
 
@@ -942,6 +1026,7 @@ fn run_secondary_expansion(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
     vectors: &impl VectorStore,
+    binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
     cdf_handle: ClusterCdfHandle<'_>,
     config: &DfrrLoopConfig,
@@ -958,11 +1043,104 @@ fn run_secondary_expansion(
         }
         state.metrics.pulls += 1;
 
-        expand_batch_neighbors(frontier, layer, vectors, query, &batch, cdf_handle, state)?;
+        expand_batch_neighbors(
+            frontier,
+            layer,
+            vectors,
+            binary_vectors,
+            query,
+            &batch,
+            cdf_handle,
+            state,
+        )?;
         prune_with_best_rank(frontier, cdf_handle, state)?;
     }
 
     Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "ceil(threshold * dim) is clamped to [0, dim] and dim is validated as u32"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "bounded_threshold is clamped to [0,1], so computed value is never negative"
+)]
+fn compute_max_hamming(threshold: f32, dimension: usize) -> Result<u32, SearchError> {
+    let dimension_u32 = u32::try_from(dimension).map_err(|_| SearchError::CapacityOverflow {
+        context: "bq1 dimension conversion",
+        value: dimension,
+    })?;
+    let bounded_threshold = threshold.clamp(0.0, 1.0);
+    let max_hamming = (f64::from(bounded_threshold) * f64::from(dimension_u32)).ceil() as u32;
+    Ok(max_hamming.min(dimension_u32))
+}
+
+const fn bq1_query_word_count(
+    query_dimension: usize,
+    binary_vectors: Option<&BinaryVectors>,
+) -> Result<usize, SearchError> {
+    if let Some(binary_vectors) = binary_vectors {
+        if binary_vectors.dimension() != query_dimension {
+            return Err(SearchError::DimensionMismatch {
+                expected: binary_vectors.dimension(),
+                found: query_dimension,
+            });
+        }
+        return Ok(binary_vectors.words_per_vector());
+    }
+
+    if query_dimension == 0 {
+        return Ok(0);
+    }
+    Ok(((query_dimension - 1) / BINARY_WORD_BITS) + 1)
+}
+
+const fn map_bq1_quantize_error(error: VectorStoreError) -> SearchError {
+    match error {
+        VectorStoreError::CapacityOverflow { vectors, dimension } => {
+            SearchError::CapacityOverflow {
+                context: "bq1 query quantization",
+                value: vectors.saturating_mul(dimension),
+            }
+        },
+        VectorStoreError::VectorCountConversionOverflow { value }
+        | VectorStoreError::DimensionConversionOverflow { value } => {
+            SearchError::CapacityOverflow {
+                context: "bq1 query quantization conversion",
+                value,
+            }
+        },
+        other => SearchError::VectorStore(other),
+    }
+}
+
+fn hamming_skip(
+    binary_vectors: Option<&BinaryVectors>,
+    node: NodeId,
+    state: &mut SearchState,
+) -> Result<bool, SearchError> {
+    let Some(max_hamming) = state.bq1_max_hamming else {
+        return Ok(false);
+    };
+    let Some(binary_vectors) = binary_vectors else {
+        return Ok(false);
+    };
+    if state.query_binary.is_empty() {
+        return Ok(false);
+    }
+
+    let max_hamming = usize::try_from(max_hamming).map_err(|_| SearchError::CapacityOverflow {
+        context: "bq1 max hamming conversion",
+        value: state.query_binary.len(),
+    })?;
+    let hamming = binary_vectors.hamming_distance(node, &state.query_binary)?;
+    if hamming > max_hamming {
+        state.metrics.hamming_skipped += 1;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Convert best candidates to final `DfrrSearchResult`.
@@ -1226,6 +1404,7 @@ mod tests {
         assert_eq!(config.pivots.pivot_count, 4);
         assert_eq!(config.max_iterations, 256);
         assert_eq!(config.ef_search, 50);
+        assert_eq!(config.bq1_threshold, None);
     }
 
     #[test]
@@ -1386,9 +1565,17 @@ mod tests {
         let strategy = QueryRankStrategy::StaticCluster { cluster_id: c0 };
         let config = DfrrLoopConfig::default();
 
-        let builder =
-            SearchPlanBuilder::new(&graph, &vectors, &query, 2, &rank_index, strategy, config)
-                .unwrap_or_else(|error| panic!("builder creation failed: {error:?}"));
+        let builder = SearchPlanBuilder::new(
+            &graph,
+            &vectors,
+            None,
+            &query,
+            2,
+            &rank_index,
+            strategy,
+            config,
+        )
+        .unwrap_or_else(|error| panic!("builder creation failed: {error:?}"));
 
         let builder = builder
             .resolve_query_cluster()
@@ -1438,6 +1625,65 @@ mod tests {
             m.peak_bucket_utilization >= 0.0 && m.peak_bucket_utilization <= 1.0,
             "bucket utilization should be a ratio in [0,1], got {}",
             m.peak_bucket_utilization
+        );
+        assert_eq!(
+            m.hamming_skipped, 0,
+            "without bq1 threshold, no candidates should be skipped by Hamming prefilter"
+        );
+    }
+
+    #[test]
+    fn bq1_prefilter_tracks_hamming_skips() {
+        let source = [
+            vec![1.0_f32, 1.0],
+            vec![-1.0, -1.0],
+            vec![1.0, -1.0],
+            vec![-1.0, 1.0],
+        ];
+        let vectors = Float32Vectors::from_f32(&source).unwrap_or_else(|e| panic!("vectors: {e}"));
+        let binary_vectors =
+            BinaryVectors::from_f32_vectors(&source).unwrap_or_else(|e| panic!("binary: {e}"));
+
+        let graph_config = DfrrConfig {
+            max_neighbors: 4,
+            ef_construction: 16,
+            ef_search: 8,
+            max_levels: 4,
+        };
+        let mut graph = FlatGraph::new(graph_config.max_levels, graph_config.max_neighbors)
+            .unwrap_or_else(|e| panic!("graph: {e}"));
+        build_graph(&mut graph, &vectors, graph_config).unwrap_or_else(|e| panic!("build: {e}"));
+
+        let c0 = make_cluster(0);
+        let assignments: Vec<ClusterAssignment> = (0..4_u32)
+            .map(|raw| ClusterAssignment {
+                node: make_node(raw),
+                cluster: c0,
+                distance: 0.0,
+            })
+            .collect();
+        let rank_index =
+            RankIndex::build(&assignments).unwrap_or_else(|e| panic!("rank index: {e}"));
+
+        let loop_config = DfrrLoopConfig {
+            bq1_threshold: Some(0.0),
+            ..DfrrLoopConfig::default()
+        };
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            Some(&binary_vectors),
+            &[1.0_f32, 1.0],
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            loop_config,
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        assert!(
+            result.metrics.hamming_skipped > 0,
+            "expected BQ1 prefilter to skip at least one candidate"
         );
     }
 

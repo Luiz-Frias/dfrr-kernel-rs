@@ -225,6 +225,7 @@ fn clustered_rank_index_enables_pruning() {
     let result = dfrr_search_with_strategy(
         &graph,
         &vectors,
+        None,
         query,
         5,
         &rank_index,

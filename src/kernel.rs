@@ -9,7 +9,8 @@ use crate::config::{ClusteringConfig, DfrrConfig, QueryRankStrategyKind};
 use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
-use crate::vectors::Float32Vectors;
+use crate::types::NodeId;
+use crate::vectors::{BinaryVectors, Float32Vectors, StoredVectorSlice, VectorStore};
 use semantic_code_shared::{ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
     KernelSearchStats, VectorIndex, VectorKernel, VectorKernelKind, VectorMatch,
@@ -34,6 +35,7 @@ pub struct DfrrKernelConfig {
 struct DfrrReadyState {
     graph: FlatGraph,
     vectors: Float32Vectors,
+    binary_vectors: BinaryVectors,
     rank_index: RankIndex,
     /// Resolved query-aware routing strategy built from config at init time.
     query_strategy: QueryRankStrategy,
@@ -112,6 +114,7 @@ impl VectorKernel for DfrrKernel {
         let result = dfrr_search_with_strategy(
             &state.graph,
             &state.vectors,
+            Some(&state.binary_vectors),
             query,
             limit,
             &state.rank_index,
@@ -185,6 +188,7 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("totalSplits".into(), m.total_splits as f64);
     map.insert("levelsTraversed".into(), m.levels_traversed as f64);
     map.insert("reSeeds".into(), m.re_seeds as f64);
+    map.insert("hammingSkipped".into(), m.hamming_skipped as f64);
     map
 }
 
@@ -226,6 +230,7 @@ fn build_dfrr_state(
             format!("failed to build Float32Vectors: {error}"),
         )
     })?;
+    let binary_vectors = build_binary_vectors(&vectors)?;
 
     // Build the DFRR graph.
     let mut graph = FlatGraph::new(
@@ -271,6 +276,7 @@ fn build_dfrr_state(
     Ok(DfrrReadyState {
         graph,
         vectors,
+        binary_vectors,
         rank_index: clustered.rank_index,
         query_strategy,
         node_to_id,
@@ -304,14 +310,17 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
     let query_strategy = QueryRankStrategy::StaticCluster {
         cluster_id: default_cluster,
     };
+    let vectors = Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
+        ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_vector_build"),
+            format!("failed to build empty Float32Vectors: {error}"),
+        )
+    })?;
+    let binary_vectors = build_binary_vectors(&vectors)?;
     Ok(DfrrReadyState {
         graph,
-        vectors: Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
-            ErrorEnvelope::invariant(
-                ErrorCode::new("vector", "dfrr_vector_build"),
-                format!("failed to build empty Float32Vectors: {error}"),
-            )
-        })?,
+        vectors,
+        binary_vectors,
         rank_index,
         query_strategy,
         node_to_id: Vec::new(),
@@ -340,4 +349,42 @@ const fn resolve_query_strategy(
             min_cluster_size,
         },
     }
+}
+
+fn build_binary_vectors(vectors: &Float32Vectors) -> Result<BinaryVectors, ErrorEnvelope> {
+    let mut rows: Vec<&[f32]> = Vec::with_capacity(vectors.len());
+    for index in 0..vectors.len() {
+        let node = NodeId::try_from_usize(index).map_err(|error| {
+            ErrorEnvelope::invariant(
+                ErrorCode::new("vector", "dfrr_binary_vector_rows"),
+                format!("failed to convert row index {index} to NodeId: {error}"),
+            )
+        })?;
+
+        let row = vectors.vector_slice(node).map_err(|error| {
+            ErrorEnvelope::invariant(
+                ErrorCode::new("vector", "dfrr_binary_vector_rows"),
+                format!(
+                    "failed to read Float32Vectors row {}: {error}",
+                    node.as_u32()
+                ),
+            )
+        })?;
+        match row {
+            StoredVectorSlice::F32(values) => rows.push(values),
+            StoredVectorSlice::U8(_) => {
+                return Err(ErrorEnvelope::invariant(
+                    ErrorCode::new("vector", "dfrr_binary_vector_rows"),
+                    "Float32Vectors unexpectedly returned quantized row payload",
+                ));
+            },
+        }
+    }
+
+    BinaryVectors::from_f32_vectors(rows.as_slice()).map_err(|error| {
+        ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_binary_vector_build"),
+            format!("failed to build BinaryVectors: {error}"),
+        )
+    })
 }
