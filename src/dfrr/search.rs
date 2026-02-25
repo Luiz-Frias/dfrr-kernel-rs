@@ -200,8 +200,6 @@ struct BestCandidates {
     by_node: FxHashMap<NodeId, OrderedFloat<f32>>,
     /// Number of live (non-stale) entries in the heap.
     live_count: usize,
-    /// Best distance seen so far, tracked on insert for O(1) access.
-    best: Option<OrderedFloat<f32>>,
     /// Materialized sorted snapshot, invalidated on insert.
     sorted_cache: Vec<CandidateKey>,
     /// Whether `sorted_cache` is up-to-date.
@@ -215,10 +213,18 @@ impl BestCandidates {
             heap: BinaryHeap::with_capacity(max_size.saturating_add(1)),
             by_node: FxHashMap::with_capacity_and_hasher(max_size, FxBuildHasher),
             live_count: 0,
-            best: None,
             sorted_cache: Vec::with_capacity(max_size),
             cache_valid: false,
         }
+    }
+
+    /// Reset all state, preserving heap capacity for reuse.
+    fn clear(&mut self) {
+        self.heap.clear();
+        self.by_node.clear();
+        self.live_count = 0;
+        self.sorted_cache.clear();
+        self.cache_valid = false;
     }
 
     fn insert(&mut self, node: NodeId, distance: f32) {
@@ -238,13 +244,6 @@ impl BestCandidates {
         self.heap.push(CandidateKey::new(node, distance));
         self.live_count += 1;
         self.cache_valid = false;
-
-        // Track best distance.
-        match self.best {
-            Some(current_best) if dist_ord < current_best => self.best = Some(dist_ord),
-            None => self.best = Some(dist_ord),
-            _ => {},
-        }
 
         // Evict worst entries when over capacity.
         while self.live_count > self.max_size {
@@ -272,8 +271,16 @@ impl BestCandidates {
         None
     }
 
-    fn best_distance(&self) -> Option<f32> {
-        self.best.map(OrderedFloat::into_inner)
+    /// The distance threshold for admitting new candidates into the top-k.
+    ///
+    /// Returns `None` if the heap isn't full yet (accept everything).
+    /// Returns the worst (max) live distance when full — candidates farther
+    /// than this threshold cannot enter the top-k.
+    fn admission_threshold(&self) -> Option<f32> {
+        if self.live_count < self.max_size {
+            return None;
+        }
+        self.by_node.values().max().map(|v| v.into_inner())
     }
 
     /// Materialize sorted candidates (distance asc, then node asc).
@@ -514,6 +521,17 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
                 context: "level index conversion",
                 value: level_idx,
             })?;
+            // Reset visited set per level — prevents upper-level traversal
+            // from permanently blocking base-level candidate evaluation.
+            self.state.visited.fill(false);
+
+            // Only accumulate candidates at the base level (level 0).
+            // Upper-level candidates are coarse-proximity and evict true
+            // top-k results via the bounded heap.
+            if level_idx == 0 {
+                self.state.best_results.clear();
+            }
+
             pivots = search_level(
                 self.graph,
                 self.vectors,
@@ -859,9 +877,12 @@ fn prune_with_best_rank(
     cdf_handle: ClusterCdfHandle<'_>,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    if let Some(best_distance) = state.best_results.best_distance() {
-        let best_rank = rank_fast(best_distance, cdf_handle)?;
-        state.metrics.rank_pruned_count += frontier.prune_complete_counted(best_rank);
+    // Only prune when top-k is full. Use the worst distance in top-k
+    // (admission threshold) — not the best distance. Buckets whose
+    // closest candidate exceeds this threshold cannot contribute to top-k.
+    if let Some(threshold) = state.best_results.admission_threshold() {
+        let threshold_rank = rank_fast(threshold, cdf_handle)?;
+        state.metrics.rank_pruned_count += frontier.prune_complete_counted(threshold_rank);
     }
 
     Ok(())
@@ -966,17 +987,19 @@ fn finalize_results(
     }
 }
 
-/// Fast percentile rank via a pre-resolved CDF handle (no `HashMap` lookup).
+/// Raw-distance ranking: bypass CDF percentile mapping and use cosine distance
+/// directly as the rank value.
 ///
-/// Resolves the cluster distribution once per graph level via
-/// [`RankIndex::cluster_cdf`], then passes the handle here for each candidate.
-/// This amortizes the `HashMap` lookup across all rank computations within a level.
-fn rank_fast(distance: f32, cdf_handle: ClusterCdfHandle<'_>) -> Result<f32, SearchError> {
-    cdf_handle
-        .percentile_rank(distance)
-        .ok_or(SearchError::InvalidQueryVector {
+/// For out-of-distribution queries, the CDF percentile mapping distorts
+/// distances through a non-representative distribution. Using raw distance
+/// provides a consistent, monotonic ranking that works for all query types.
+const fn rank_fast(distance: f32, _cdf_handle: ClusterCdfHandle<'_>) -> Result<f32, SearchError> {
+    if !distance.is_finite() {
+        return Err(SearchError::InvalidQueryVector {
             reason: "non-finite distance in rank computation",
-        })
+        });
+    }
+    Ok(distance)
 }
 
 const fn rank_index_to_search_error(error: RankIndexError) -> SearchError {

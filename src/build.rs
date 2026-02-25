@@ -693,15 +693,26 @@ fn distance(rows: &[Vec<f32>], left: NodeId, right: NodeId) -> Result<f32, Build
         value: right_index,
     })?;
 
-    let mut total = 0.0;
     if left_row.len() != right_row.len() {
-        return Ok(total);
+        return Ok(1.0);
     }
-    for (left_value, right_value) in left_row.iter().zip(right_row.iter()) {
-        let delta = left_value - right_value;
-        total += delta * delta;
+
+    // Cosine distance: 1 - (dot / (||left|| * ||right||)).
+    // Matches the search-time metric for consistent graph topology.
+    let mut dot = 0.0_f32;
+    let mut left_norm_sq = 0.0_f32;
+    let mut right_norm_sq = 0.0_f32;
+    for (l, r) in left_row.iter().zip(right_row.iter()) {
+        dot += l * r;
+        left_norm_sq += l * l;
+        right_norm_sq += r * r;
     }
-    Ok(total)
+    let denom = (left_norm_sq * right_norm_sq).sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return Ok(1.0);
+    }
+    let cosine = (dot / denom).clamp(-1.0, 1.0);
+    Ok(1.0 - cosine)
 }
 
 #[cfg(test)]

@@ -84,9 +84,9 @@ impl Default for DfrrConfig {
 #[serde(rename_all = "camelCase")]
 pub enum QueryRankStrategyKind {
     /// Use a fixed cluster for the entire query (legacy behavior).
+    #[default]
     Static,
     /// Resolve cluster per-query using nearest preconfigured centroid.
-    #[default]
     NearestCentroid,
     /// Probe multiple nearest centroids, preferring sufficiently populated clusters.
     NearestCentroidMultiProbe {

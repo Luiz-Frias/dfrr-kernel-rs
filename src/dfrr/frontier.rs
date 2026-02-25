@@ -721,6 +721,10 @@ impl BucketedFrontier {
 
         self.boundaries = Some(new_boundaries);
 
+        // Reset complete flags — old completions refer to the pre-refinement
+        // bucket layout and are invalid after redistribution.
+        self.complete.fill(false);
+
         // Rebuild heaps from slots with new bucket assignments.
         for bucket in &mut self.buckets {
             bucket.heap.clear();

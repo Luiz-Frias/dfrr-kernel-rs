@@ -114,7 +114,7 @@ pub fn choose_pivots(
     });
     seen.insert(enterpoint);
 
-    // Expand through enterpoint's neighbors at this level.
+    // 1-hop: expand through enterpoint's neighbors at this level.
     let neighbors = layer.active_neighbors(enterpoint)?;
     for neighbor in neighbors {
         if seen.contains(&neighbor) {
@@ -126,6 +126,26 @@ pub fn choose_pivots(
             node: neighbor,
             distance: d,
         });
+    }
+
+    // 2-hop: expand through each 1-hop neighbor's neighbors.
+    // Widens the candidate pool from ~17 to ~289, giving much better
+    // pivot selection for queries far from the enterpoint.
+    let first_hop: Vec<NodeId> = candidates.iter().map(|c| c.node).collect();
+    for &hop_node in &first_hop {
+        if let Ok(hop_neighbors) = layer.active_neighbors(hop_node) {
+            for neighbor in hop_neighbors {
+                if seen.contains(&neighbor) {
+                    continue;
+                }
+                seen.insert(neighbor);
+                let d = cosine_distance(query, neighbor, vectors, query_norm_sq, &mut scratch)?;
+                candidates.push(ScoredPivot {
+                    node: neighbor,
+                    distance: d,
+                });
+            }
+        }
     }
 
     // Sort: distance ascending, then node id ascending (deterministic).
