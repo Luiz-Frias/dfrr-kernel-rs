@@ -271,6 +271,9 @@ struct BestCandidates {
     sorted_cache: Vec<CandidateKey>,
     /// Whether `sorted_cache` is up-to-date.
     cache_valid: bool,
+    /// Cached worst live distance for O(1) admission threshold lookups.
+    /// `None` means the cache is invalid and must be recomputed on next access.
+    cached_worst: Option<OrderedFloat<f32>>,
 }
 
 impl BestCandidates {
@@ -282,6 +285,7 @@ impl BestCandidates {
             live_count: 0,
             sorted_cache: Vec::with_capacity(max_size),
             cache_valid: false,
+            cached_worst: None,
         }
     }
 
@@ -292,6 +296,7 @@ impl BestCandidates {
         self.live_count = 0;
         self.sorted_cache.clear();
         self.cache_valid = false;
+        self.cached_worst = None;
     }
 
     fn insert(&mut self, node: NodeId, distance: f32) {
@@ -305,12 +310,28 @@ impl BestCandidates {
             // Existing entry is worse — mark it stale by updating the map.
             // The old heap entry will be skipped during eviction/snapshot.
             self.live_count = self.live_count.saturating_sub(1);
+            // If the replaced entry was the cached worst, invalidate.
+            if self.cached_worst == Some(existing) {
+                self.cached_worst = None;
+            }
         }
 
         self.by_node.insert(node, dist_ord);
         self.heap.push(CandidateKey::new(node, distance));
         self.live_count += 1;
         self.cache_valid = false;
+
+        // Update cached worst if heap is not yet full.
+        if self.live_count <= self.max_size {
+            match self.cached_worst {
+                Some(worst) if dist_ord > worst => self.cached_worst = Some(dist_ord),
+                None => {
+                    // Recompute worst from the map since cache was invalidated.
+                    self.cached_worst = self.by_node.values().max().copied();
+                },
+                _ => {},
+            }
+        }
 
         // Evict worst entries when over capacity.
         while self.live_count > self.max_size {
@@ -331,6 +352,7 @@ impl BestCandidates {
                 self.by_node.remove(&candidate.node);
                 self.live_count = self.live_count.saturating_sub(1);
                 self.cache_valid = false;
+                self.cached_worst = None;
                 return Some(candidate);
             }
             // Stale entry — discard and continue.
@@ -343,11 +365,19 @@ impl BestCandidates {
     /// Returns `None` if the heap isn't full yet (accept everything).
     /// Returns the worst (max) live distance when full — candidates farther
     /// than this threshold cannot enter the top-k.
-    fn admission_threshold(&self) -> Option<f32> {
+    ///
+    /// Uses a cached worst-distance value when available (O(1) hit).
+    /// Recomputes from `by_node` on cache miss and stores the result.
+    fn admission_threshold(&mut self) -> Option<f32> {
         if self.live_count < self.max_size {
             return None;
         }
-        self.by_node.values().max().map(|v| v.into_inner())
+        if let Some(cached) = self.cached_worst {
+            return Some(cached.into_inner());
+        }
+        let worst = self.by_node.values().max().copied();
+        self.cached_worst = worst;
+        worst.map(OrderedFloat::into_inner)
     }
 
     /// Materialize sorted candidates (distance asc, then node asc).
