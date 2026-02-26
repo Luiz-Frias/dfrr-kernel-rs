@@ -222,15 +222,15 @@ fn build_dfrr_state(
         .iter()
         .map(|record| record.vector.as_slice())
         .collect();
-    let node_to_id: Vec<Box<str>> = active.iter().map(|record| record.id.clone()).collect();
+    let mut node_to_id: Vec<Box<str>> = active.iter().map(|record| record.id.clone()).collect();
 
-    let vectors = Float32Vectors::from_f32(vector_slices.as_slice()).map_err(|error| {
+    let mut vectors = Float32Vectors::from_f32(vector_slices.as_slice()).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_vector_build"),
             format!("failed to build Float32Vectors: {error}"),
         )
     })?;
-    let binary_vectors = build_binary_vectors(&vectors)?;
+    let mut binary_vectors = build_binary_vectors(&vectors)?;
 
     // Build the DFRR graph.
     let mut graph = FlatGraph::new(
@@ -251,6 +251,20 @@ fn build_dfrr_state(
     })?;
     graph.set_max_populated_level(build_result.max_populated_level());
     graph.set_level_entrypoints(build_result.level_entrypoints().to_vec());
+
+    // Apply Reverse Cuthill-McKee reordering for cache-friendly graph traversal.
+    crate::reorder::reorder_graph(
+        &mut graph,
+        &mut vectors,
+        &mut binary_vectors,
+        &mut node_to_id,
+    )
+    .map_err(|error| {
+        ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_graph_reorder"),
+            format!("failed to apply RCM graph reordering: {error}"),
+        )
+    })?;
 
     // Build rank index with real clustering for distance-based rank distributions.
     let clustered = crate::dfrr::clustering::build_clustered_rank_index(
