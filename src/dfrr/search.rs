@@ -133,9 +133,60 @@ pub fn c1_borrowing_trigger_passed(materialization_pct: f64, allocation_pct: f64
 
 const BINARY_WORD_BITS: usize = u64::BITS as usize;
 
+// ---------------------------------------------------------------------------
+// Bit-parallel visited set
+// ---------------------------------------------------------------------------
+
+/// Compact bitset for tracking visited nodes during graph traversal.
+///
+/// Uses one bit per node (packed into `u64` words) instead of one byte,
+/// giving an 8× memory reduction that keeps the visited set in L1/L2 cache
+/// for larger graphs. The `test_and_set` primitive merges the check + mark
+/// into a single word access, eliminating the double-lookup pattern.
+struct BitVec {
+    words: Vec<u64>,
+    /// Number of logical bits (for bounds checks).
+    len: usize,
+}
+
+impl BitVec {
+    /// Allocate a bitset of `len` bits, all initially unset.
+    fn new(len: usize) -> Self {
+        let word_count = len.div_ceil(64);
+        Self {
+            words: vec![0_u64; word_count],
+            len,
+        }
+    }
+
+    /// Clear all bits to zero (equivalent to `Vec<bool>::fill(false)`).
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    /// Check and set a bit in one operation.
+    ///
+    /// Returns `true` if the bit was **already set** (node already visited).
+    /// Out-of-bounds indices return `true` (safe default: treat as visited).
+    fn test_and_set(&mut self, idx: usize) -> bool {
+        if idx >= self.len {
+            return true;
+        }
+        let word_idx = idx / 64;
+        let bit_mask = 1_u64 << (idx % 64);
+        self.words.get_mut(word_idx).is_none_or(|word| {
+            let was_set = (*word & bit_mask) != 0;
+            *word |= bit_mask;
+            was_set
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+
 /// Mutable search state shared across levels.
 struct SearchState {
-    visited: Vec<bool>,
+    visited: BitVec,
     best_results: BestCandidates,
     metrics: DfrrSearchMetrics,
     scratch: Vec<f32>,
@@ -517,7 +568,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             };
 
         let state = SearchState {
-            visited: vec![false; self.vectors.len()],
+            visited: BitVec::new(self.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
             scratch: vec![0.0_f32; self.vectors.dimension()],
@@ -560,7 +611,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             })?;
             // Reset visited set per level — prevents upper-level traversal
             // from permanently blocking base-level candidate evaluation.
-            self.state.visited.fill(false);
+            self.state.visited.clear();
 
             // Only accumulate candidates at the base level (level 0).
             // Upper-level candidates are coarse-proximity and evict true
@@ -803,11 +854,7 @@ fn seed_from_pivots(
         let rank = rank_fast(distance, cdf_handle)?;
         frontier.push_with_rank(pivot, distance, rank);
 
-        let was_visited = state.visited.get(pivot_idx).copied().unwrap_or(false);
-        if !was_visited {
-            if let Some(v) = state.visited.get_mut(pivot_idx) {
-                *v = true;
-            }
+        if !state.visited.test_and_set(pivot_idx) {
             state.best_results.insert(pivot, distance);
         }
     }
@@ -924,11 +971,8 @@ fn expand_batch_neighbors(
             }
 
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
-            if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
+            if state.visited.test_and_set(neighbor_idx) {
                 continue;
-            }
-            if let Some(v) = state.visited.get_mut(neighbor_idx) {
-                *v = true;
             }
             if hamming_skip(binary_vectors, neighbor, state)? {
                 continue;
@@ -991,11 +1035,8 @@ fn run_exhaustion_guard(
         let mut seeded = 0_usize;
         for neighbor in ep_neighbors {
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
-            if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
+            if state.visited.test_and_set(neighbor_idx) {
                 continue;
-            }
-            if let Some(v) = state.visited.get_mut(neighbor_idx) {
-                *v = true;
             }
             if hamming_skip(binary_vectors, neighbor, state)? {
                 continue;
