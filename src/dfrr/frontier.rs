@@ -362,6 +362,17 @@ impl BucketedFrontier {
             .map(|entry| entry.rank.into_inner())
     }
 
+    /// Peek at the smallest live entry in a bucket (full entry, not just rank).
+    ///
+    /// Discards stale heads first, then returns a copy of the current head.
+    fn peek_smallest_live_entry(&mut self, bucket_idx: usize) -> Option<FrontierHeapEntry> {
+        self.discard_stale_heads(bucket_idx);
+        self.buckets
+            .get(bucket_idx)
+            .and_then(FrontierBucket::peek_heap_entry)
+            .copied()
+    }
+
     fn clear_bucket(&mut self, bucket_idx: usize) {
         loop {
             let popped = self
@@ -435,31 +446,70 @@ impl BucketedFrontier {
         }
     }
 
-    /// Pull up to `k` candidates from the lowest non-empty, non-complete bucket.
+    /// Pull up to `k` candidates with the globally best rank across all
+    /// active buckets.
     ///
-    /// Returns candidates ordered by rank (best first). If `k` is 0, uses the
-    /// configured `pull_size`.
+    /// Uses a k-way merge via loser tree to always select the globally
+    /// best-ranked candidate regardless of which bucket it resides in.
+    /// Returns candidates ordered by rank (best first). If `k` is 0, uses
+    /// the configured `pull_size`.
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
-        let mut pulled = Vec::with_capacity(pull_count);
 
+        // Collect heads from all active (non-complete, non-empty) buckets.
+        let mut streams: Vec<(usize, FrontierHeapEntry)> = Vec::new();
         for idx in 0..self.buckets.len() {
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
             let is_empty = self.buckets.get(idx).is_none_or(FrontierBucket::is_empty);
             if is_complete || is_empty {
                 continue;
             }
+            if let Some(head) = self.peek_smallest_live_entry(idx) {
+                streams.push((idx, head));
+            }
+        }
 
+        if streams.is_empty() {
+            return Vec::new();
+        }
+
+        // Single active bucket: skip loser tree overhead.
+        if let [(bucket_idx, _)] = streams.as_slice() {
+            let bucket_idx = *bucket_idx;
+            let mut pulled = Vec::with_capacity(pull_count);
             for _ in 0..pull_count {
-                let entry = self.pop_smallest_live(idx);
-                if let Some(entry) = entry {
+                if let Some(entry) = self.pop_smallest_live(bucket_idx) {
                     pulled.push(entry);
                 } else {
                     break;
                 }
             }
+            self.compact_bucket_if_needed(bucket_idx);
+            return pulled;
+        }
+
+        // K-way merge via loser tree.
+        let mut tree = LoserTree::new(streams);
+        let mut pulled = Vec::with_capacity(pull_count);
+
+        while pulled.len() < pull_count {
+            let Some((stream_idx, _)) = tree.winner() else {
+                break;
+            };
+            let bucket_idx = tree.bucket_index(stream_idx);
+
+            if let Some(entry) = self.pop_smallest_live(bucket_idx) {
+                pulled.push(entry);
+            }
+
+            // Advance: peek next live entry from the same bucket.
+            let next_head = self.peek_smallest_live_entry(bucket_idx);
+            tree.advance(stream_idx, next_head);
+        }
+
+        // Compact buckets that accumulated stale entries during the merge.
+        for idx in 0..self.buckets.len() {
             self.compact_bucket_if_needed(idx);
-            break;
         }
 
         pulled
@@ -790,6 +840,138 @@ impl BucketedFrontier {
     /// that buckets created by `median_split` are reachable by subsequent pushes.
     fn rank_to_bucket(&self, rank: f32) -> usize {
         self.rank_to_bucket_with_boundaries(rank)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loser tree for k-way merge
+// ---------------------------------------------------------------------------
+
+/// Loser tree for k-way merge of frontier bucket heads.
+///
+/// A tournament tree where internal nodes store the "loser" (second-best)
+/// of each comparison. The overall winner (global minimum rank) is tracked
+/// at `tree[0]`. Supports O(log k) advance after each pop.
+///
+/// # Layout
+///
+/// - `tree[0]` = overall winner stream index
+/// - `tree[1..k]` = loser stream indices at internal nodes
+/// - Conceptual leaf `i` is at position `i + k` in the binary tree;
+///   its first parent is `(i + k) / 2`.
+struct LoserTree {
+    /// Internal nodes. `tree[0]` is the winner; `tree[1..k]` are losers.
+    /// `usize::MAX` = sentinel (no player yet, used during initialization).
+    tree: Vec<usize>,
+    /// Current head entry from each stream. `None` = exhausted.
+    heads: Vec<Option<FrontierHeapEntry>>,
+    /// Maps stream index → bucket index in `BucketedFrontier`.
+    bucket_indices: Vec<usize>,
+    /// Number of streams.
+    k: usize,
+}
+
+impl LoserTree {
+    /// Build a loser tree from active stream heads.
+    ///
+    /// `streams` is a vec of `(bucket_idx, head_entry)` pairs.
+    fn new(streams: Vec<(usize, FrontierHeapEntry)>) -> Self {
+        let k = streams.len();
+        debug_assert!(k > 0, "LoserTree requires at least one stream");
+
+        let mut heads = Vec::with_capacity(k);
+        let mut bucket_indices = Vec::with_capacity(k);
+
+        for (bucket_idx, entry) in streams {
+            heads.push(Some(entry));
+            bucket_indices.push(bucket_idx);
+        }
+
+        let mut lt = Self {
+            tree: vec![usize::MAX; k],
+            heads,
+            bucket_indices,
+            k,
+        };
+
+        // Build bottom-up: insert each stream into the tree.
+        for i in 0..k {
+            lt.replay(i);
+        }
+
+        lt
+    }
+
+    /// Peek at the overall winner (globally smallest entry).
+    fn winner(&self) -> Option<(usize, &FrontierHeapEntry)> {
+        let stream_idx = self.tree.first().copied().unwrap_or(usize::MAX);
+        if stream_idx >= self.k {
+            return None;
+        }
+        self.heads
+            .get(stream_idx)
+            .and_then(Option::as_ref)
+            .map(|e| (stream_idx, e))
+    }
+
+    /// Get the bucket index for a given stream.
+    fn bucket_index(&self, stream_idx: usize) -> usize {
+        self.bucket_indices.get(stream_idx).copied().unwrap_or(0)
+    }
+
+    /// Replace a stream's head with a new entry (or `None` if exhausted)
+    /// and replay the tree to restore the loser-tree invariant.
+    fn advance(&mut self, stream_idx: usize, new_head: Option<FrontierHeapEntry>) {
+        if let Some(h) = self.heads.get_mut(stream_idx) {
+            *h = new_head;
+        }
+        self.replay(stream_idx);
+    }
+
+    /// Replay from a leaf position up to the root, maintaining the
+    /// loser-tree invariant at each internal node.
+    fn replay(&mut self, mut contender: usize) {
+        let mut pos = usize::midpoint(contender, self.k);
+
+        while pos > 0 {
+            let stored = self.tree.get(pos).copied().unwrap_or(usize::MAX);
+
+            if stored == usize::MAX {
+                // No opponent yet — contender waits here (initialization).
+                if let Some(slot) = self.tree.get_mut(pos) {
+                    *slot = contender;
+                }
+                return;
+            }
+
+            if self.head_is_worse(contender, stored) {
+                // Contender loses — becomes the new loser at this node.
+                // The previous loser continues up as the new contender.
+                if let Some(slot) = self.tree.get_mut(pos) {
+                    std::mem::swap(slot, &mut contender);
+                }
+            }
+            // Else: contender wins, stored loser stays, contender continues up.
+
+            pos /= 2;
+        }
+
+        // Contender reached position 0 — overall winner.
+        if let Some(slot) = self.tree.get_mut(0) {
+            *slot = contender;
+        }
+    }
+
+    /// Check if stream `a`'s head is worse (higher rank) than stream `b`'s.
+    /// Exhausted streams (`None`) always lose.
+    fn head_is_worse(&self, a: usize, b: usize) -> bool {
+        let ha = self.heads.get(a).and_then(Option::as_ref);
+        let hb = self.heads.get(b).and_then(Option::as_ref);
+        match (ha, hb) {
+            (None, _) => true,
+            (_, None) => false,
+            (Some(ea), Some(eb)) => ea > eb,
+        }
     }
 }
 
@@ -1126,11 +1308,23 @@ mod tests {
         assert_eq!(sizes.get(1).copied().unwrap_or(0), 0);
         assert_eq!(sizes.get(2).copied().unwrap_or(0), 3);
 
+        // K-way merge pulls globally: both bucket 0 and bucket 2 are
+        // active, so all 6 entries come out in one pull sorted by rank.
         let first_pull = frontier.pull_small(8);
-        assert_eq!(first_pull.len(), 3);
+        assert_eq!(first_pull.len(), 6);
+        let ranks: Vec<f32> = first_pull.iter().map(|e| e.rank).collect();
+        let mut sorted_ranks = ranks.clone();
+        sorted_ranks.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(
+            ranks, sorted_ranks,
+            "entries must be globally sorted by rank"
+        );
         let second_pull = frontier.pull_small(8);
-        assert_eq!(second_pull.len(), 3);
-        assert_eq!(second_pull.first().map(|e| e.node), Some(make_node(3)));
+        assert_eq!(
+            second_pull.len(),
+            0,
+            "all entries were drained in first pull"
+        );
     }
 
     // Prune complete: buckets with min_rank > threshold get marked complete;
@@ -1236,5 +1430,161 @@ mod tests {
             "entry with rank 0.95 should land in the newly created bucket, \
              but bucket sizes are {sizes:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Loser tree unit tests
+    // -----------------------------------------------------------------------
+
+    fn heap_entry(rank: f32, node_id: u32) -> FrontierHeapEntry {
+        FrontierHeapEntry::new(make_node(node_id), rank, rank, 1)
+    }
+
+    #[test]
+    fn loser_tree_winner_is_global_minimum() {
+        let streams = vec![
+            (0, heap_entry(0.50, 10)),
+            (1, heap_entry(0.10, 20)),
+            (2, heap_entry(0.30, 30)),
+        ];
+        let tree = LoserTree::new(streams);
+        let (idx, entry) = tree.winner().unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(entry.node, make_node(20));
+    }
+
+    #[test]
+    fn loser_tree_advance_picks_next_best() {
+        let streams = vec![
+            (0, heap_entry(0.50, 10)),
+            (1, heap_entry(0.10, 20)),
+            (2, heap_entry(0.30, 30)),
+        ];
+        let mut tree = LoserTree::new(streams);
+
+        // Pop winner (stream 1, rank 0.10).
+        let (winner_idx, _) = tree.winner().unwrap();
+        assert_eq!(winner_idx, 1);
+
+        // Advance stream 1 with a new entry (rank 0.60, worse than all others).
+        tree.advance(1, Some(heap_entry(0.60, 21)));
+
+        // New winner should be stream 2 (rank 0.30).
+        let (new_winner, entry) = tree.winner().unwrap();
+        assert_eq!(new_winner, 2);
+        assert_eq!(entry.rank.into_inner(), 0.30);
+    }
+
+    #[test]
+    fn loser_tree_exhausted_stream_loses() {
+        let streams = vec![(0, heap_entry(0.50, 10)), (1, heap_entry(0.10, 20))];
+        let mut tree = LoserTree::new(streams);
+
+        // Exhaust stream 1.
+        tree.advance(1, None);
+
+        // Stream 0 should be the winner now.
+        let (idx, entry) = tree.winner().unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(entry.rank.into_inner(), 0.50);
+    }
+
+    #[test]
+    fn loser_tree_all_exhausted_returns_none() {
+        let streams = vec![(0, heap_entry(0.50, 10)), (1, heap_entry(0.10, 20))];
+        let mut tree = LoserTree::new(streams);
+        tree.advance(0, None);
+        tree.advance(1, None);
+        assert!(tree.winner().is_none());
+    }
+
+    #[test]
+    fn loser_tree_single_stream() {
+        let streams = vec![(5, heap_entry(0.25, 42))];
+        let tree = LoserTree::new(streams);
+        let (idx, entry) = tree.winner().unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(tree.bucket_index(idx), 5);
+        assert_eq!(entry.node, make_node(42));
+    }
+
+    // -----------------------------------------------------------------------
+    // K-way merge pull_small integration tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn pull_small_k_way_merge_returns_globally_sorted() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 4,
+            pull_size: 8,
+            split_threshold: 64,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        // Push entries across different buckets.
+        frontier.push_with_rank(make_node(10), 0.1, 0.05); // bucket 0
+        frontier.push_with_rank(make_node(20), 0.2, 0.30); // bucket 1
+        frontier.push_with_rank(make_node(30), 0.3, 0.02); // bucket 0 (better rank)
+        frontier.push_with_rank(make_node(40), 0.4, 0.55); // bucket 2
+        frontier.push_with_rank(make_node(50), 0.5, 0.80); // bucket 3
+
+        // Pull all entries — should come out in ascending rank order.
+        let pulled = frontier.pull_small(5);
+        assert_eq!(pulled.len(), 5);
+
+        let ranks: Vec<f32> = pulled.iter().map(|e| e.rank).collect();
+        let mut sorted_ranks = ranks.clone();
+        sorted_ranks.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(
+            ranks, sorted_ranks,
+            "pull_small must return globally sorted entries"
+        );
+    }
+
+    #[test]
+    fn pull_small_k_way_merge_from_multiple_buckets() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 4,
+            pull_size: 4,
+            split_threshold: 64,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        // Put one entry in bucket 0 (rank 0.10) and one in bucket 1 (rank 0.05).
+        // Bucket 1's entry has a BETTER rank than bucket 0's.
+        frontier.push_with_rank(make_node(1), 0.5, 0.10); // bucket 0
+        frontier.push_with_rank(make_node(2), 0.3, 0.26); // bucket 1
+
+        let pulled = frontier.pull_small(2);
+        assert_eq!(pulled.len(), 2);
+
+        // Global merge should pick bucket 0 first (rank 0.10 < 0.26).
+        assert_eq!(pulled[0].node, make_node(1));
+        assert_eq!(pulled[1].node, make_node(2));
+    }
+
+    #[test]
+    fn pull_small_handles_bucket_exhaustion_mid_pull() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 4,
+            pull_size: 8,
+            split_threshold: 64,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        // Bucket 0: 1 entry. Bucket 1: 2 entries.
+        frontier.push_with_rank(make_node(1), 0.1, 0.01); // bucket 0
+        frontier.push_with_rank(make_node(2), 0.2, 0.30); // bucket 1
+        frontier.push_with_rank(make_node(3), 0.3, 0.35); // bucket 1
+
+        // Pull 3: bucket 0 exhausts after 1, remaining 2 from bucket 1.
+        let pulled = frontier.pull_small(3);
+        assert_eq!(pulled.len(), 3);
+
+        let nodes: Vec<u32> = pulled.iter().map(|e| e.node.as_u32()).collect();
+        assert_eq!(nodes[0], 1, "globally best (rank 0.01) comes first");
     }
 }

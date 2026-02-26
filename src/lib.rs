@@ -30,6 +30,8 @@ pub mod index_state;
 pub mod kernel;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;
+/// Reverse Cuthill-McKee graph reordering for cache-friendly traversal.
+pub mod reorder;
 /// Baseline search API for phase 04.
 pub mod search;
 /// Snapshot manifest skeleton types.
@@ -62,6 +64,7 @@ pub use graph::{FlatGraph, LevelGraph};
 pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};
 pub use kernel::{DfrrKernel, DfrrKernelConfig};
 pub use mmap::{MmapBytes, MmapGraph};
+pub use reorder::reorder_graph;
 pub use search::{
     DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult,
     SearchResultWithStats, SearchSignalCode, SearchSignalSeverity, SearchState, SearchTraceMetrics,

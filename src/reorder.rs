@@ -1,0 +1,471 @@
+//! Reverse Cuthill-McKee (RCM) graph reordering for cache-friendly traversal.
+//!
+//! Graph traversal in HNSW-style algorithms follows neighbor pointers that
+//! scatter randomly across memory. RCM reorders node IDs so that graph
+//! neighbors are physically adjacent, converting random DRAM accesses into
+//! sequential patterns that the hardware prefetcher can predict.
+//!
+//! # Algorithm
+//!
+//! 1. Find a peripheral node (minimum degree on the base layer).
+//! 2. BFS from that node, sorting unvisited neighbors by ascending degree
+//!    (with deterministic tie-breaking by `NodeId`).
+//! 3. Reverse the BFS ordering to produce the RCM permutation.
+//! 4. Apply the permutation to all node-indexed structures.
+//!
+//! # When to apply
+//!
+//! Call [`reorder_graph`] **after** graph construction and **before** the
+//! rank index is built, so clustering sees the reordered vectors.
+
+use std::collections::VecDeque;
+
+use crate::errors::{BuildError, GraphError, VectorStoreError};
+use crate::graph::{EMPTY_NEIGHBOR, FlatGraph, LevelGraph};
+use crate::types::NodeId;
+use crate::vectors::{BinaryVectors, Float32Vectors, VectorStore};
+use tracing::instrument;
+
+/// Compute the Reverse Cuthill-McKee ordering on the given level.
+///
+/// Returns `perm` where `perm[new_id] = old_id`.
+fn rcm_ordering(level: &LevelGraph) -> Result<Vec<usize>, GraphError> {
+    let n = level.node_count();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Find peripheral node: minimum degree with deterministic tie-break.
+    let mut start_node = 0_usize;
+    let mut min_degree = usize::MAX;
+    for i in 0..n {
+        let node = NodeId::try_from_usize(i)?;
+        let deg = level.degree(node)?;
+        if deg < min_degree || (deg == min_degree && i < start_node) {
+            min_degree = deg;
+            start_node = i;
+        }
+    }
+
+    // BFS with degree-sorted neighbor expansion.
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut queue = VecDeque::with_capacity(n);
+
+    // We may have disconnected components, so loop until all nodes are covered.
+    let mut seed = start_node;
+    loop {
+        if visited.get(seed).copied().unwrap_or(true) {
+            // Find next unvisited node (if any).
+            match visited.iter().position(|&v| !v) {
+                Some(next) => seed = next,
+                None => break,
+            }
+        }
+
+        if let Some(v) = visited.get_mut(seed) {
+            *v = true;
+        }
+        queue.push_back(seed);
+        order.push(seed);
+
+        while let Some(current) = queue.pop_front() {
+            let current_node = NodeId::try_from_usize(current)?;
+            let neighbors = level.active_neighbors(current_node)?;
+
+            // Collect unvisited neighbors with their degrees.
+            let mut unvisited_neighbors: Vec<(usize, usize)> = Vec::new();
+            for neighbor in &neighbors {
+                let idx = neighbor.try_to_usize()?;
+                if idx < n && !visited.get(idx).copied().unwrap_or(true) {
+                    let deg = level.degree(*neighbor)?;
+                    unvisited_neighbors.push((idx, deg));
+                }
+            }
+
+            // Sort by ascending degree, then ascending node index (deterministic).
+            unvisited_neighbors.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            for (idx, _deg) in unvisited_neighbors {
+                if !visited.get(idx).copied().unwrap_or(true) {
+                    if let Some(v) = visited.get_mut(idx) {
+                        *v = true;
+                    }
+                    queue.push_back(idx);
+                    order.push(idx);
+                }
+            }
+        }
+
+        // Check if all nodes are visited.
+        match visited.iter().position(|&v| !v) {
+            Some(next) => seed = next,
+            None => break,
+        }
+    }
+
+    // Reverse to get RCM ordering.
+    order.reverse();
+
+    Ok(order)
+}
+
+/// Build the inverse permutation: `inv[old_id] = new_id`.
+fn inverse_permutation(perm: &[usize]) -> Vec<usize> {
+    let mut inv = vec![0_usize; perm.len()];
+    for (new_id, &old_id) in perm.iter().enumerate() {
+        if let Some(slot) = inv.get_mut(old_id) {
+            *slot = new_id;
+        }
+    }
+    inv
+}
+
+/// Reorder a single level's adjacency buffer according to the permutation.
+///
+/// Both row order and neighbor values are remapped.
+fn reorder_level(level: &mut LevelGraph, perm: &[usize], inv: &[usize]) -> Result<(), GraphError> {
+    let n = level.node_count();
+    let max_n = level.max_neighbors() as usize;
+    if n == 0 || max_n == 0 {
+        return Ok(());
+    }
+
+    let mut new_adj = vec![EMPTY_NEIGHBOR; n * max_n];
+
+    for new_id in 0..n {
+        let old_id = perm.get(new_id).copied().unwrap_or(new_id);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "node indices are bounded by graph node_count which fits u32"
+        )]
+        let old_start = old_id
+            .checked_mul(max_n)
+            .ok_or(GraphError::IndexArithmeticOverflow {
+                node: old_id as u32,
+                slot: 0,
+                max_neighbors: max_n as u32,
+            })?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "node indices are bounded by graph node_count which fits u32"
+        )]
+        let new_start = new_id
+            .checked_mul(max_n)
+            .ok_or(GraphError::IndexArithmeticOverflow {
+                node: new_id as u32,
+                slot: 0,
+                max_neighbors: max_n as u32,
+            })?;
+
+        for slot in 0..max_n {
+            let old_neighbor = level
+                .adjacency
+                .get(old_start + slot)
+                .copied()
+                .unwrap_or(EMPTY_NEIGHBOR);
+            if old_neighbor == EMPTY_NEIGHBOR {
+                if let Some(dest) = new_adj.get_mut(new_start + slot) {
+                    *dest = EMPTY_NEIGHBOR;
+                }
+            } else {
+                let old_idx = old_neighbor as usize;
+                let new_neighbor = inv.get(old_idx).copied().unwrap_or(old_idx);
+                let remapped = u32::try_from(new_neighbor).map_err(|_| {
+                    GraphError::NodeCountConversionOverflow {
+                        value: new_neighbor,
+                    }
+                })?;
+                if let Some(dest) = new_adj.get_mut(new_start + slot) {
+                    *dest = remapped;
+                }
+            }
+        }
+    }
+
+    level.adjacency = new_adj;
+    Ok(())
+}
+
+/// Reorder `Float32Vectors` rows according to the permutation.
+fn reorder_f32_vectors(
+    vectors: &Float32Vectors,
+    perm: &[usize],
+) -> Result<Float32Vectors, VectorStoreError> {
+    let n = vectors.len();
+    let dim = vectors.dimension();
+    if n == 0 || dim == 0 {
+        return Float32Vectors::from_f32::<&[f32]>(&[]);
+    }
+
+    let src = vectors.flat_buffer();
+    let mut new_buf = vec![0.0_f32; n * dim];
+
+    for new_id in 0..n {
+        let old_id = perm.get(new_id).copied().unwrap_or(new_id);
+        let src_start = old_id * dim;
+        let dst_start = new_id * dim;
+        if let (Some(src_slice), Some(dst_slice)) = (
+            src.get(src_start..src_start + dim),
+            new_buf.get_mut(dst_start..dst_start + dim),
+        ) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+
+    Float32Vectors::from_flat(dim, new_buf)
+}
+
+/// Reorder `BinaryVectors` rows according to the permutation.
+fn reorder_binary_vectors(
+    binary: &BinaryVectors,
+    perm: &[usize],
+) -> Result<BinaryVectors, VectorStoreError> {
+    let n = binary.len();
+    let wpv = binary.words_per_vector();
+    if n == 0 || wpv == 0 {
+        return Ok(BinaryVectors::empty());
+    }
+
+    let src = binary.flat_data();
+    let mut new_buf = vec![0_u64; n * wpv];
+
+    for new_id in 0..n {
+        let old_id = perm.get(new_id).copied().unwrap_or(new_id);
+        let src_start = old_id * wpv;
+        let dst_start = new_id * wpv;
+        if let (Some(src_slice), Some(dst_slice)) = (
+            src.get(src_start..src_start + wpv),
+            new_buf.get_mut(dst_start..dst_start + wpv),
+        ) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+
+    BinaryVectors::from_flat(binary.dimension(), wpv, new_buf)
+}
+
+/// Apply Reverse Cuthill-McKee reordering to all node-indexed structures.
+///
+/// This function reorders:
+/// - Graph adjacency (all levels): both row order and neighbor values
+/// - Float32 vectors: row order matches new node IDs
+/// - Binary vectors: row order matches new node IDs
+/// - Node-to-ID mapping: row order matches new node IDs
+/// - Graph entrypoints: remapped to new node IDs
+///
+/// Call this **after** graph construction and **before** rank index building.
+#[instrument(
+    name = "kernel.dfrr.reorder_graph",
+    skip_all,
+    fields(node_count = tracing::field::Empty)
+)]
+pub fn reorder_graph(
+    graph: &mut FlatGraph,
+    vectors: &mut Float32Vectors,
+    binary_vectors: &mut BinaryVectors,
+    node_to_id: &mut Vec<Box<str>>,
+) -> Result<(), BuildError> {
+    let base_level = graph.level(0).map_err(BuildError::Graph)?;
+    let n = base_level.node_count();
+    let span = tracing::Span::current();
+    span.record("node_count", n);
+
+    if n <= 1 {
+        return Ok(());
+    }
+
+    // 1. Compute RCM ordering on base layer.
+    let perm = rcm_ordering(base_level).map_err(BuildError::Graph)?;
+    debug_assert_eq!(perm.len(), n, "RCM permutation must cover all nodes");
+
+    let inv = inverse_permutation(&perm);
+
+    // 2. Reorder graph adjacency for every level.
+    for level in &mut graph.levels {
+        reorder_level(level, &perm, &inv).map_err(BuildError::Graph)?;
+    }
+
+    // 3. Remap entrypoints.
+    if let Some(ep) = graph.enterpoint {
+        let old_idx = ep.as_u32() as usize;
+        let new_idx = inv.get(old_idx).copied().unwrap_or(old_idx);
+        graph.enterpoint = Some(NodeId::try_from_usize(new_idx).map_err(BuildError::NodeId)?);
+    }
+    if let Some(ref mut eps) = graph.level_entrypoints {
+        for ep in eps.iter_mut() {
+            if let Some(old_ep) = *ep {
+                let old_idx = old_ep.as_u32() as usize;
+                let new_idx = inv.get(old_idx).copied().unwrap_or(old_idx);
+                *ep = Some(NodeId::try_from_usize(new_idx).map_err(BuildError::NodeId)?);
+            }
+        }
+    }
+
+    // 4. Reorder vectors.
+    *vectors = reorder_f32_vectors(vectors, &perm).map_err(BuildError::VectorStore)?;
+
+    // 5. Reorder binary vectors.
+    *binary_vectors =
+        reorder_binary_vectors(binary_vectors, &perm).map_err(BuildError::VectorStore)?;
+
+    // 6. Reorder node-to-ID mapping.
+    let old_node_to_id = std::mem::take(node_to_id);
+    *node_to_id = Vec::with_capacity(n);
+    for new_id in 0..n {
+        let old_id = perm.get(new_id).copied().unwrap_or(new_id);
+        let id = old_node_to_id.get(old_id).cloned().unwrap_or_default();
+        node_to_id.push(id);
+    }
+
+    tracing::info!(node_count = n, "applied RCM graph reordering");
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::build_graph;
+    use crate::config::DfrrConfig;
+
+    fn make_test_vectors(n: usize, dim: usize) -> Float32Vectors {
+        let mut rng_seed = 42_u64;
+        let data: Vec<Vec<f32>> = (0..n)
+            .map(|_| {
+                (0..dim)
+                    .map(|_| {
+                        rng_seed = rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (rng_seed as f32) / (u64::MAX as f32) * 2.0 - 1.0
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = data.iter().map(|v| v.as_slice()).collect();
+        Float32Vectors::from_f32(refs.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn rcm_ordering_is_valid_permutation() {
+        let vectors = make_test_vectors(50, 32);
+        let config = DfrrConfig::default();
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors).unwrap();
+        build_graph(&mut graph, &vectors, config).unwrap();
+
+        let base = graph.level(0).unwrap();
+        let perm = rcm_ordering(base).unwrap();
+
+        assert_eq!(perm.len(), 50);
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        let expected: Vec<usize> = (0..50).collect();
+        assert_eq!(
+            sorted, expected,
+            "permutation must contain each index exactly once"
+        );
+    }
+
+    #[test]
+    fn reorder_preserves_graph_degrees() {
+        let vectors = make_test_vectors(30, 16);
+        let config = DfrrConfig::default();
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors).unwrap();
+        build_graph(&mut graph, &vectors, config).unwrap();
+
+        // Capture degrees before reorder.
+        let base = graph.level(0).unwrap();
+        let n = base.node_count();
+        let degrees_before: Vec<usize> = (0..n)
+            .map(|i| base.degree(NodeId::try_from_usize(i).unwrap()).unwrap())
+            .collect();
+
+        let perm = rcm_ordering(base).unwrap();
+        let inv = inverse_permutation(&perm);
+
+        // Apply reorder to graph only.
+        for level in &mut graph.levels {
+            reorder_level(level, &perm, &inv).unwrap();
+        }
+
+        // Check that the degree multiset is preserved.
+        let base_after = graph.level(0).unwrap();
+        let mut degrees_after: Vec<usize> = (0..n)
+            .map(|i| {
+                base_after
+                    .degree(NodeId::try_from_usize(i).unwrap())
+                    .unwrap()
+            })
+            .collect();
+
+        let mut degrees_before_sorted = degrees_before;
+        degrees_before_sorted.sort_unstable();
+        degrees_after.sort_unstable();
+        assert_eq!(
+            degrees_before_sorted, degrees_after,
+            "degree multiset must be preserved"
+        );
+    }
+
+    #[test]
+    fn reorder_graph_full_roundtrip() {
+        let mut vectors = make_test_vectors(20, 8);
+        let config = DfrrConfig::default();
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors).unwrap();
+        let result = build_graph(&mut graph, &vectors, config).unwrap();
+        graph.set_max_populated_level(result.max_populated_level());
+        graph.set_level_entrypoints(result.level_entrypoints().to_vec());
+
+        // Build proper binary vectors from the Float32Vectors.
+        let slices: Vec<&[f32]> = (0..vectors.len())
+            .filter_map(|i| {
+                let node = NodeId::try_from_usize(i).ok()?;
+                match vectors.vector_slice(node) {
+                    Ok(crate::vectors::StoredVectorSlice::F32(s)) => Some(s),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut binary = BinaryVectors::from_f32_vectors(slices.as_slice()).unwrap();
+
+        let mut node_to_id: Vec<Box<str>> = (0..20)
+            .map(|i| format!("node_{i}").into_boxed_str())
+            .collect();
+
+        // Apply reorder.
+        reorder_graph(&mut graph, &mut vectors, &mut binary, &mut node_to_id).unwrap();
+
+        // Basic sanity: node count preserved.
+        assert_eq!(graph.level(0).unwrap().node_count(), 20);
+        assert_eq!(vectors.len(), 20);
+        assert_eq!(binary.len(), 20);
+        assert_eq!(node_to_id.len(), 20);
+
+        // Entrypoint is valid.
+        if let Some(ep) = graph.enterpoint() {
+            assert!(ep.as_u32() < 20);
+        }
+    }
+
+    #[test]
+    fn empty_graph_reorder_is_noop() {
+        let mut vectors = Float32Vectors::from_f32::<&[f32]>(&[]).unwrap();
+        let mut binary = BinaryVectors::empty();
+        let mut graph = FlatGraph::new(4, 16).unwrap();
+        let mut node_to_id: Vec<Box<str>> = Vec::new();
+
+        // Should not error on empty graph.
+        reorder_graph(&mut graph, &mut vectors, &mut binary, &mut node_to_id).unwrap();
+    }
+
+    #[test]
+    fn single_node_reorder_is_noop() {
+        let mut vectors = make_test_vectors(1, 8);
+        let mut binary = BinaryVectors::empty();
+        let mut graph = FlatGraph::new(4, 16).unwrap();
+        graph.add_node().unwrap();
+        let mut node_to_id: Vec<Box<str>> = vec!["only_node".into()];
+
+        reorder_graph(&mut graph, &mut vectors, &mut binary, &mut node_to_id).unwrap();
+        assert_eq!(node_to_id.first().map(|s| s.as_ref()), Some("only_node"));
+    }
+}

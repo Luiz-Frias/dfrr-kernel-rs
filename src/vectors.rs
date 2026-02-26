@@ -326,6 +326,31 @@ impl Float32Vectors {
         payload
     }
 
+    /// Borrow the contiguous flat buffer of all vectors (dimension × count f32 values).
+    #[must_use]
+    pub fn flat_buffer(&self) -> &[f32] {
+        &self.vectors
+    }
+
+    /// Construct from a pre-built flat buffer and known dimension.
+    ///
+    /// Returns an error when the buffer length is not a clean multiple of `dimension`.
+    pub fn from_flat(dimension: usize, vectors: Vec<f32>) -> Result<Self, VectorStoreError> {
+        if dimension == 0 {
+            return Ok(Self {
+                dimension: 0,
+                vectors: Vec::new(),
+            });
+        }
+        if !vectors.len().is_multiple_of(dimension) {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: dimension,
+                found: vectors.len() % dimension,
+            });
+        }
+        Ok(Self { dimension, vectors })
+    }
+
     fn vector_slice_f32(&self, node: NodeId) -> Result<&[f32], VectorStoreError> {
         let node_index = self.validate_node(node)?;
         let start = node_index.checked_mul(self.dimension).ok_or(
@@ -475,6 +500,50 @@ impl BinaryVectors {
             quantize_query_to_binary(values, row)?;
         }
 
+        Ok(Self {
+            dimension,
+            words_per_vector,
+            data,
+        })
+    }
+
+    /// Create an empty `BinaryVectors` with no stored data.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            dimension: 0,
+            words_per_vector: 0,
+            data: Vec::new(),
+        }
+    }
+
+    /// Borrow the contiguous flat buffer of all packed words.
+    #[must_use]
+    pub fn flat_data(&self) -> &[u64] {
+        &self.data
+    }
+
+    /// Construct from a pre-built flat buffer with known dimension and words-per-vector.
+    ///
+    /// Returns an error when the buffer length is not a clean multiple of `words_per_vector`.
+    pub fn from_flat(
+        dimension: usize,
+        words_per_vector: usize,
+        data: Vec<u64>,
+    ) -> Result<Self, VectorStoreError> {
+        if words_per_vector == 0 {
+            return Ok(Self {
+                dimension,
+                words_per_vector: 0,
+                data: Vec::new(),
+            });
+        }
+        if !data.len().is_multiple_of(words_per_vector) {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: words_per_vector,
+                found: data.len() % words_per_vector,
+            });
+        }
         Ok(Self {
             dimension,
             words_per_vector,
