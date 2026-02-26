@@ -56,6 +56,16 @@ pub trait VectorStore {
     fn vector_slice(&self, node: NodeId) -> Result<StoredVectorSlice<'_>, VectorStoreError>;
     /// Dequantize into the provided output buffer for scoring and distance paths.
     fn dequantize_into(&self, node: NodeId, output: &mut [f32]) -> Result<(), VectorStoreError>;
+
+    /// Issue a software prefetch hint for the vector data of `node`.
+    ///
+    /// Default implementation is a no-op. Concrete stores with contiguous memory
+    /// layouts can override this to prefetch the first cache line of the node's
+    /// vector, hiding DRAM latency during graph traversal.
+    fn prefetch_node(&self, _node: NodeId) {
+        // No-op by default — stores that cannot compute a stable pointer
+        // (e.g., compressed or disk-backed) should not override this.
+    }
 }
 
 /// Quantized storage (`u8` payload) with per-dimension scale/zero metadata.
@@ -385,6 +395,22 @@ impl VectorStore for Float32Vectors {
         let raw = self.vector_slice_f32(node)?;
         output.copy_from_slice(raw);
         Ok(())
+    }
+
+    fn prefetch_node(&self, node: NodeId) {
+        let node_index = node.as_u32() as usize;
+        if node_index >= self.len() || self.dimension == 0 {
+            return;
+        }
+        // Prefetch the first cache line of this node's vector data.
+        // The full vector spans dim × 4 bytes (e.g., 384 × 4 = 1,536 bytes),
+        // but prefetching the first 64-byte cache line is enough to trigger the
+        // hardware's sequential prefetcher for the rest.
+        let byte_offset = node_index.wrapping_mul(self.dimension);
+        if let Some(element) = self.vectors.get(byte_offset) {
+            let ptr: *const u8 = std::ptr::from_ref(element).cast::<u8>();
+            crate::dfrr::prefetch::prefetch_read_data(ptr);
+        }
     }
 }
 

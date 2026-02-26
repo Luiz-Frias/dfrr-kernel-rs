@@ -908,10 +908,21 @@ fn expand_batch_neighbors(
     cdf_handle: ClusterCdfHandle<'_>,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
+    use crate::dfrr::prefetch::PREFETCH_AHEAD;
+
     for entry in batch {
         layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
         let neighbors = std::mem::take(&mut state.neighbor_buf);
-        for neighbor in neighbors.iter().copied() {
+        for (i, neighbor) in neighbors.iter().copied().enumerate() {
+            // Prefetch vector data for a neighbor PREFETCH_AHEAD positions ahead.
+            // This hides DRAM latency (~100 ns) by issuing the memory load before
+            // the distance computation needs the data. The prefetch is a no-op for
+            // out-of-bounds or already-visited nodes (the cost of a wasted prefetch
+            // is negligible compared to one cache miss saved).
+            if let Some(&future_neighbor) = neighbors.get(i + PREFETCH_AHEAD) {
+                vectors.prefetch_node(future_neighbor);
+            }
+
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
             if state.visited.get(neighbor_idx).copied().unwrap_or(true) {
                 continue;

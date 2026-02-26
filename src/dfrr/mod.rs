@@ -15,6 +15,8 @@ pub(crate) mod distance;
 pub mod frontier;
 /// Pivot selection for DFRR search descent.
 pub mod pivots;
+/// Software prefetch hints for graph traversal cache optimization.
+pub(crate) mod prefetch;
 /// Per-cluster rank computation for distribution-invariant scoring.
 pub mod rank;
 /// Core DFRR search loop with rank-based frontier.
