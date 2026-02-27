@@ -78,6 +78,77 @@ impl DfrrKernel {
         Self::new(DfrrKernelConfig::default())
     }
 
+    /// Search with an explicit per-call loop config override.
+    ///
+    /// Used by calibration to probe different BQ1 thresholds without
+    /// reconstructing the kernel. The `DfrrReadyState` (graph, vectors,
+    /// rank index) is shared — only the search parameters change.
+    pub fn search_with_loop_config(
+        &self,
+        index: &VectorIndex,
+        query: &[f32],
+        limit: usize,
+        loop_config: DfrrLoopConfig,
+    ) -> semantic_code_shared::Result<VectorSearchOutput> {
+        let state = self.ensure_ready(index)?;
+        let search_start = std::time::Instant::now();
+        let result = dfrr_search_with_strategy(
+            &state.graph,
+            &state.vectors,
+            Some(&state.binary_vectors),
+            query,
+            limit,
+            &state.rank_index,
+            state.query_strategy,
+            loop_config,
+        )
+        .map_err(|error| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_search"),
+                format!("DFRR search failed: {error}"),
+                semantic_code_shared::ErrorClass::NonRetriable,
+            )
+        })?;
+        let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
+        let expansions = u64::try_from(result.expansions).map_err(|_| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_expansions_overflow"),
+                "DFRR expansion count overflowed u64",
+                semantic_code_shared::ErrorClass::NonRetriable,
+            )
+            .with_metadata("expansions", result.expansions.to_string())
+        })?;
+
+        let matches = result
+            .results
+            .iter()
+            .filter_map(|sr| {
+                let idx = sr.node.as_u32() as usize;
+                let id = state.node_to_id.get(idx)?;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
+                )]
+                Some(VectorMatch {
+                    id: id.clone(),
+                    score: sr.score as f32,
+                })
+            })
+            .collect();
+
+        let extra = build_extra_metrics(&result.metrics);
+
+        Ok(VectorSearchOutput {
+            matches,
+            stats: KernelSearchStats {
+                expansions: Some(expansions),
+                kernel: VectorKernelKind::Dfrr,
+                extra,
+                kernel_search_duration_ns,
+            },
+        })
+    }
+
     /// Ensure the DFRR state is initialized from the given `VectorIndex`.
     fn ensure_ready(&self, index: &VectorIndex) -> Result<&DfrrReadyState, ErrorEnvelope> {
         self.state
@@ -88,6 +159,27 @@ impl DfrrKernel {
 impl VectorKernel for DfrrKernel {
     fn kind(&self) -> VectorKernelKind {
         VectorKernelKind::Dfrr
+    }
+
+    fn search_with_config_override(
+        &self,
+        index: &VectorIndex,
+        query: &[f32],
+        limit: usize,
+        backend: VectorSearchBackend,
+        config_json: Option<&str>,
+    ) -> semantic_code_shared::Result<VectorSearchOutput> {
+        let Some(json) = config_json else {
+            return self.search(index, query, limit, backend);
+        };
+        let loop_config: DfrrLoopConfig = serde_json::from_str(json).map_err(|error| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_config_parse"),
+                format!("failed to parse DfrrLoopConfig override: {error}"),
+                semantic_code_shared::ErrorClass::NonRetriable,
+            )
+        })?;
+        self.search_with_loop_config(index, query, limit, loop_config)
     }
 
     #[instrument(
