@@ -433,9 +433,35 @@ pub struct ReadyToSearch;
 #[doc(hidden)]
 pub struct ReadyToRerank;
 
+mod sealed_phase {
+    pub trait Sealed {}
+    pub trait ClusterState: Sealed {}
+    pub trait BeamState: Sealed {}
+    pub trait PlanPhase: Sealed {}
+}
+
+impl sealed_phase::Sealed for QueryClusterUnset {}
+impl sealed_phase::Sealed for QueryClusterSet {}
+impl sealed_phase::Sealed for BeamWidthUnset {}
+impl sealed_phase::Sealed for BeamWidthSet {}
+impl sealed_phase::Sealed for ReadyToSearch {}
+impl sealed_phase::Sealed for ReadyToRerank {}
+
+impl sealed_phase::ClusterState for QueryClusterUnset {}
+impl sealed_phase::ClusterState for QueryClusterSet {}
+impl sealed_phase::BeamState for BeamWidthUnset {}
+impl sealed_phase::BeamState for BeamWidthSet {}
+impl sealed_phase::PlanPhase for ReadyToSearch {}
+impl sealed_phase::PlanPhase for ReadyToRerank {}
+
 /// Internal DFRR typestate builder for C1 compile-time transition checks.
 #[doc(hidden)]
-pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
+pub struct SearchPlanBuilder<
+    'a,
+    V: VectorStore,
+    ClusterState: sealed_phase::ClusterState,
+    BeamState: sealed_phase::BeamState,
+> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     binary_vectors: Option<&'a BinaryVectors>,
@@ -451,7 +477,7 @@ pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
 
 /// Internal DFRR typestate search plan.
 #[doc(hidden)]
-pub struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
+pub struct DfrrSearchPlan<'a, V: VectorStore, Phase: sealed_phase::PlanPhase> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     binary_vectors: Option<&'a BinaryVectors>,
@@ -520,7 +546,9 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
     }
 }
 
-impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamState> {
+impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
+    SearchPlanBuilder<'a, V, QueryClusterUnset, BeamState>
+{
     /// Resolve query cluster according to the selected rank strategy.
     pub fn resolve_query_cluster(
         self,
@@ -545,7 +573,9 @@ impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, 
     }
 }
 
-impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, BeamWidthUnset> {
+impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
+    SearchPlanBuilder<'a, V, ClusterState, BeamWidthUnset>
+{
     /// Compute and lock beam width for this search plan.
     pub fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
         let beam_width = (self.config.ef_search as usize).max(self.top_k);

@@ -7,4 +7,6 @@ fn typestate_transitions_enforced_at_compile_time() {
     tests.compile_fail("tests/ui/typestate_fail_build_before_cluster.rs");
     tests.compile_fail("tests/ui/typestate_fail_finalize_before_search.rs");
     tests.compile_fail("tests/ui/typestate_fail_run_after_rerank.rs");
+    tests.compile_fail("tests/ui/typestate_fail_external_cluster_state.rs");
+    tests.compile_fail("tests/ui/typestate_fail_external_plan_phase.rs");
 }

@@ -1,0 +1,16 @@
+error[E0277]: the trait bound `ExternalPhase: semantic_code_dfrr_hnsw::dfrr::search::sealed_phase::PlanPhase` is not satisfied
+ --> tests/ui/typestate_fail_external_plan_phase.rs:8:38
+  |
+8 | fn invalid<'a, V: VectorStore>(plan: DfrrSearchPlan<'a, V, ExternalPhase>) {
+  |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `semantic_code_dfrr_hnsw::dfrr::search::sealed_phase::PlanPhase` is not implemented for `ExternalPhase`
+ --> tests/ui/typestate_fail_external_plan_phase.rs:6:1
+  |
+6 | struct ExternalPhase;
+  | ^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `semantic_code_dfrr_hnsw::dfrr::search::DfrrSearchPlan`
+ --> src/dfrr/search.rs
+  |
+  | pub struct DfrrSearchPlan<'a, V: VectorStore, Phase: sealed_phase::PlanPhase> {
+  |                                                      ^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `DfrrSearchPlan`

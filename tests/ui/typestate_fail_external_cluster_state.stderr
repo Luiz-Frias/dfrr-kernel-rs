@@ -1,0 +1,19 @@
+error[E0277]: the trait bound `ExternalCluster: semantic_code_dfrr_hnsw::dfrr::search::sealed_phase::ClusterState` is not satisfied
+ --> tests/ui/typestate_fail_external_cluster_state.rs:8:41
+  |
+8 | fn invalid<'a, V: VectorStore>(builder: SearchPlanBuilder<'a, V, ExternalCluster, BeamWidthSet>) {
+  |                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `semantic_code_dfrr_hnsw::dfrr::search::sealed_phase::ClusterState` is not implemented for `ExternalCluster`
+ --> tests/ui/typestate_fail_external_cluster_state.rs:6:1
+  |
+6 | struct ExternalCluster;
+  | ^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `semantic_code_dfrr_hnsw::dfrr::search::SearchPlanBuilder`
+ --> src/dfrr/search.rs
+  |
+  | pub struct SearchPlanBuilder<
+  |            ----------------- required by a bound in this struct
+...
+  |     ClusterState: sealed_phase::ClusterState,
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `SearchPlanBuilder`
