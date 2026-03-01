@@ -21,6 +21,7 @@
 //! 3. **Refine at base level** with bounded beam.
 //! 4. Return top-k results.
 
+use crate::config::EfSearch;
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
@@ -36,8 +37,96 @@ use ordered_float::OrderedFloat;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use std::collections::BinaryHeap;
+use std::fmt;
 use std::marker::PhantomData;
 use tracing::{instrument, trace};
+
+/// Newtype for max expansion iterations per level (`>= 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "usize", into = "usize")]
+pub struct MaxIterations(usize);
+
+impl MaxIterations {
+    /// Default max iterations.
+    pub const DEFAULT: Self = Self(256);
+
+    /// Construct without validation (for const/default paths).
+    #[must_use]
+    pub const fn new_unchecked(value: usize) -> Self {
+        Self(value)
+    }
+
+    /// Borrow inner scalar value.
+    #[must_use]
+    pub const fn value(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for MaxIterations {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<usize> for MaxIterations {
+    type Error = String;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        if value == 0 {
+            return Err("max_iterations must be >= 1".to_owned());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<MaxIterations> for usize {
+    fn from(value: MaxIterations) -> Self {
+        value.value()
+    }
+}
+
+impl fmt::Display for MaxIterations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Newtype for BQ1 threshold ratios (`0.0..=1.0`, finite).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f32", into = "f32")]
+pub struct Bq1Threshold(f32);
+
+impl Bq1Threshold {
+    /// Borrow inner scalar value.
+    #[must_use]
+    pub const fn value(self) -> f32 {
+        self.0
+    }
+}
+
+impl TryFrom<f32> for Bq1Threshold {
+    type Error = String;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err("bq1_threshold must be finite and in [0.0, 1.0]".to_owned());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<Bq1Threshold> for f32 {
+    fn from(value: Bq1Threshold) -> Self {
+        value.value()
+    }
+}
+
+impl fmt::Display for Bq1Threshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// Configuration for the DFRR search loop.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -47,9 +136,9 @@ pub struct DfrrLoopConfig {
     /// Pivot selection configuration.
     pub pivots: PivotConfig,
     /// Maximum number of expansion iterations per level.
-    pub max_iterations: usize,
+    pub max_iterations: MaxIterations,
     /// `ef_search`: beam width for base-level bounded refine.
-    pub ef_search: u32,
+    pub ef_search: EfSearch,
     /// Whether to re-seed from enterpoint neighbors when frontier exhausts
     /// before finding enough candidates (default: true).
     #[serde(default = "default_exhaustion_guard")]
@@ -60,7 +149,7 @@ pub struct DfrrLoopConfig {
     /// whose binary Hamming distance exceeds this ratio of query dimensions.
     /// The path is active only when binary vectors are provided at call-site.
     #[serde(default)]
-    pub bq1_threshold: Option<f32>,
+    pub bq1_threshold: Option<Bq1Threshold>,
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -72,8 +161,8 @@ impl Default for DfrrLoopConfig {
         Self {
             frontier: FrontierConfig::default(),
             pivots: PivotConfig::default(),
-            max_iterations: 256,
-            ef_search: 50,
+            max_iterations: MaxIterations::DEFAULT,
+            ef_search: EfSearch::DEFAULT,
             enable_exhaustion_guard: true,
             bq1_threshold: None,
         }
@@ -238,17 +327,12 @@ trait CandidateViewLending {
     fn candidate_views(&mut self) -> Self::Iter<'_>;
 }
 
-/// Iterator backing for `BestCandidates` lending views over a sorted snapshot.
-struct BestCandidateIter<'a> {
-    inner: std::slice::Iter<'a, CandidateKey>,
-}
+/// Opaque lending iterator over sorted best candidates (TAIT).
+type BestCandidateIter<'a> = impl Iterator<Item = CandidateView<'a>> + 'a;
 
-impl<'a> Iterator for BestCandidateIter<'a> {
-    type Item = CandidateView<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|key| CandidateView { key })
-    }
+#[define_opaque(BestCandidateIter)]
+fn best_candidate_iter(snapshot: &[CandidateKey]) -> BestCandidateIter<'_> {
+    snapshot.iter().map(|key| CandidateView { key })
 }
 
 /// Bounded, deduplicated candidate store.
@@ -408,9 +492,7 @@ impl CandidateViewLending for BestCandidates {
 
     fn candidate_views(&mut self) -> Self::Iter<'_> {
         self.sorted_snapshot();
-        BestCandidateIter {
-            inner: self.sorted_cache.iter(),
-        }
+        best_candidate_iter(self.sorted_cache.as_slice())
     }
 }
 
@@ -433,9 +515,35 @@ pub struct ReadyToSearch;
 #[doc(hidden)]
 pub struct ReadyToRerank;
 
+mod sealed_phase {
+    pub trait Sealed {}
+    pub trait ClusterState: Sealed {}
+    pub trait BeamState: Sealed {}
+    pub trait PlanPhase: Sealed {}
+}
+
+impl sealed_phase::Sealed for QueryClusterUnset {}
+impl sealed_phase::Sealed for QueryClusterSet {}
+impl sealed_phase::Sealed for BeamWidthUnset {}
+impl sealed_phase::Sealed for BeamWidthSet {}
+impl sealed_phase::Sealed for ReadyToSearch {}
+impl sealed_phase::Sealed for ReadyToRerank {}
+
+impl sealed_phase::ClusterState for QueryClusterUnset {}
+impl sealed_phase::ClusterState for QueryClusterSet {}
+impl sealed_phase::BeamState for BeamWidthUnset {}
+impl sealed_phase::BeamState for BeamWidthSet {}
+impl sealed_phase::PlanPhase for ReadyToSearch {}
+impl sealed_phase::PlanPhase for ReadyToRerank {}
+
 /// Internal DFRR typestate builder for C1 compile-time transition checks.
 #[doc(hidden)]
-pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
+pub struct SearchPlanBuilder<
+    'a,
+    V: VectorStore,
+    ClusterState: sealed_phase::ClusterState,
+    BeamState: sealed_phase::BeamState,
+> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     binary_vectors: Option<&'a BinaryVectors>,
@@ -451,7 +559,7 @@ pub struct SearchPlanBuilder<'a, V: VectorStore, ClusterState, BeamState> {
 
 /// Internal DFRR typestate search plan.
 #[doc(hidden)]
-pub struct DfrrSearchPlan<'a, V: VectorStore, Phase> {
+pub struct DfrrSearchPlan<'a, V: VectorStore, Phase: sealed_phase::PlanPhase> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     binary_vectors: Option<&'a BinaryVectors>,
@@ -520,7 +628,9 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
     }
 }
 
-impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamState> {
+impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
+    SearchPlanBuilder<'a, V, QueryClusterUnset, BeamState>
+{
     /// Resolve query cluster according to the selected rank strategy.
     pub fn resolve_query_cluster(
         self,
@@ -545,10 +655,12 @@ impl<'a, V: VectorStore, BeamState> SearchPlanBuilder<'a, V, QueryClusterUnset, 
     }
 }
 
-impl<'a, V: VectorStore, ClusterState> SearchPlanBuilder<'a, V, ClusterState, BeamWidthUnset> {
+impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
+    SearchPlanBuilder<'a, V, ClusterState, BeamWidthUnset>
+{
     /// Compute and lock beam width for this search plan.
     pub fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
-        let beam_width = (self.config.ef_search as usize).max(self.top_k);
+        let beam_width = self.config.ef_search.as_usize().max(self.top_k);
         SearchPlanBuilder {
             graph: self.graph,
             vectors: self.vectors,
@@ -585,17 +697,16 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         )
         .map_err(pivot_to_search_error)?;
 
-        let (query_binary, bq1_max_hamming) =
-            if let Some(threshold) = self.config.bq1_threshold.filter(|value| value.is_finite()) {
-                let query_word_count = bq1_query_word_count(self.query.len(), self.binary_vectors)?;
-                let mut query_binary = vec![0_u64; query_word_count];
-                quantize_query_to_binary(self.query, &mut query_binary)
-                    .map_err(map_bq1_quantize_error)?;
-                let max_hamming = compute_max_hamming(threshold, self.query.len())?;
-                (query_binary, Some(max_hamming))
-            } else {
-                (Vec::new(), None)
-            };
+        let (query_binary, bq1_max_hamming) = if let Some(threshold) = self.config.bq1_threshold {
+            let query_word_count = bq1_query_word_count(self.query.len(), self.binary_vectors)?;
+            let mut query_binary = vec![0_u64; query_word_count];
+            quantize_query_to_binary(self.query, &mut query_binary)
+                .map_err(map_bq1_quantize_error)?;
+            let max_hamming = compute_max_hamming(threshold.value(), self.query.len())?;
+            (query_binary, Some(max_hamming))
+        } else {
+            (Vec::new(), None)
+        };
 
         let state = SearchState {
             visited: BitVec::new(self.vectors.len()),
@@ -800,7 +911,7 @@ fn search_level(
 ) -> Result<Vec<NodeId>, SearchError> {
     let mut frontier =
         BucketedFrontier::new(config.frontier).map_err(|_| SearchError::InvalidEfSearch {
-            value: config.ef_search,
+            value: config.ef_search.value(),
         })?;
 
     // Resolve CDF handle once per level — amortizes the HashMap lookup across
@@ -907,7 +1018,7 @@ fn expand_level(
     let mut iterations = 0;
     let mut refined = false;
 
-    while !frontier.is_empty() && iterations < config.max_iterations {
+    while !frontier.is_empty() && iterations < config.max_iterations.value() {
         iterations += 1;
 
         // Refine boundaries after the first expansion pull, if enabled and enough data.
@@ -1058,7 +1169,7 @@ fn run_exhaustion_guard(
 ) -> Result<(), SearchError> {
     if config.enable_exhaustion_guard
         && frontier.is_empty()
-        && state.best_results.live_count < config.ef_search as usize
+        && state.best_results.live_count < config.ef_search.as_usize()
         && let Some(ep) = graph.entrypoint_for_level(level)
     {
         let ep_neighbors = layer.active_neighbors(ep)?;
@@ -1115,7 +1226,7 @@ fn run_secondary_expansion(
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     // Run secondary expansion with reduced budget.
-    let secondary_budget = config.max_iterations / 4;
+    let secondary_budget = config.max_iterations.value() / 4;
     let mut secondary_iterations = 0;
     while !frontier.is_empty() && secondary_iterations < secondary_budget {
         secondary_iterations += 1;
@@ -1440,7 +1551,7 @@ mod tests {
         let (graph, vectors, _, rank_index, c0) = tiny_fixture();
         let query = [0.95_f32, 0.05];
         let config = DfrrLoopConfig {
-            max_iterations: 1,
+            max_iterations: MaxIterations::new_unchecked(1),
             ..DfrrLoopConfig::default()
         };
 
@@ -1484,8 +1595,8 @@ mod tests {
         let config = DfrrLoopConfig::default();
         assert_eq!(config.frontier.bucket_count, 8);
         assert_eq!(config.pivots.pivot_count, 4);
-        assert_eq!(config.max_iterations, 256);
-        assert_eq!(config.ef_search, 50);
+        assert_eq!(config.max_iterations.value(), 256);
+        assert_eq!(config.ef_search.value(), 50);
         assert_eq!(config.bq1_threshold, None);
     }
 
@@ -1748,7 +1859,7 @@ mod tests {
             RankIndex::build(&assignments).unwrap_or_else(|e| panic!("rank index: {e}"));
 
         let loop_config = DfrrLoopConfig {
-            bq1_threshold: Some(0.0),
+            bq1_threshold: Some(Bq1Threshold::try_from(0.0).unwrap_or_else(|e| panic!("{e}"))),
             ..DfrrLoopConfig::default()
         };
         let result = dfrr_search_with_strategy(

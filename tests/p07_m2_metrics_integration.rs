@@ -2,7 +2,7 @@
 
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchMetrics, FlatGraph,
-    Float32Vectors, NodeId, RankIndex, VectorStore, build_graph, dfrr_search,
+    Float32Vectors, MaxIterations, NodeId, RankIndex, VectorStore, build_graph, dfrr_search,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -127,11 +127,11 @@ fn p07_m2_13_metrics_always_populated() -> TestResult {
     let configs = vec![
         DfrrLoopConfig::default(),
         DfrrLoopConfig {
-            max_iterations: 1,
+            max_iterations: MaxIterations::new_unchecked(1),
             ..DfrrLoopConfig::default()
         },
         DfrrLoopConfig {
-            max_iterations: 100,
+            max_iterations: MaxIterations::new_unchecked(100),
             ..DfrrLoopConfig::default()
         },
     ];

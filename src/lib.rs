@@ -12,7 +12,7 @@
 //! boundaries first. Search/build/snapshot algorithms are added in later
 //! milestones.
 
-#![feature(once_cell_try)]
+#![feature(const_trait_impl, once_cell_try, type_alias_impl_trait)]
 
 /// HNSW insertion/build helpers.
 pub mod build;
@@ -42,7 +42,7 @@ pub mod types;
 pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
-pub use config::{ClusteringConfig, DfrrConfig, QueryRankStrategyKind};
+pub use config::{ClusterCount, ClusteringConfig, DfrrConfig, EfSearch, QueryRankStrategyKind};
 pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
     build_stride_centroids,
@@ -53,8 +53,9 @@ pub use dfrr::rank::{
     ClusterAssignment, ClusterId, QueryCentroid, QueryRankStrategy, RankIndex, resolve_cluster,
 };
 pub use dfrr::search::{
-    C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT, DfrrLoopConfig, DfrrSearchMetrics,
-    DfrrSearchResult, c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
+    Bq1Threshold, C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT, DfrrLoopConfig,
+    DfrrSearchMetrics, DfrrSearchResult, MaxIterations, c1_borrowing_trigger_passed, dfrr_search,
+    dfrr_search_with_strategy,
 };
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,

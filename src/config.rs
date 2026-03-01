@@ -2,12 +2,148 @@
 
 use crate::errors::DfrrConfigError;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 const DEFAULT_MAX_NEIGHBORS: u32 = 16;
 const DEFAULT_EF_CONSTRUCTION: u32 = 200;
 const DEFAULT_EF_SEARCH: u32 = 50;
 const DEFAULT_MAX_LEVELS: u8 = 16;
 const DEFAULT_CLUSTER_COUNT: usize = 8;
+
+/// Const-evaluable invariant surface for config newtypes.
+pub const trait ConstInvariant {
+    /// Returns true when the value satisfies its semantic invariant.
+    fn invariant_valid(self) -> bool;
+}
+
+/// Newtype for search beam width (`ef_search`), validated as `>= 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct EfSearch(u32);
+
+impl EfSearch {
+    /// Default search beam width.
+    pub const DEFAULT: Self = Self(DEFAULT_EF_SEARCH);
+
+    /// Construct without validation (for const/default paths).
+    #[must_use]
+    pub const fn new_unchecked(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Borrow inner scalar value.
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+
+    /// Borrow inner value as `usize` for sizing logic.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Default for EfSearch {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u32> for EfSearch {
+    type Error = String;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if value == 0 {
+            return Err("ef_search must be >= 1".to_owned());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<EfSearch> for u32 {
+    fn from(value: EfSearch) -> Self {
+        value.value()
+    }
+}
+
+impl fmt::Display for EfSearch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl const ConstInvariant for EfSearch {
+    fn invariant_valid(self) -> bool {
+        self.value() >= 1
+    }
+}
+
+/// Newtype for clustering count, validated as `>= 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "usize", into = "usize")]
+pub struct ClusterCount(usize);
+
+impl ClusterCount {
+    /// Default clustering count.
+    pub const DEFAULT: Self = Self(DEFAULT_CLUSTER_COUNT);
+
+    /// Construct without validation (for const/default paths).
+    #[must_use]
+    pub const fn new_unchecked(value: usize) -> Self {
+        Self(value)
+    }
+
+    /// Borrow inner scalar value.
+    #[must_use]
+    pub const fn value(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for ClusterCount {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<usize> for ClusterCount {
+    type Error = String;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        if value == 0 {
+            return Err("cluster_count must be >= 1".to_owned());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<ClusterCount> for usize {
+    fn from(value: ClusterCount) -> Self {
+        value.value()
+    }
+}
+
+impl fmt::Display for ClusterCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl const ConstInvariant for ClusterCount {
+    fn invariant_valid(self) -> bool {
+        self.value() >= 1
+    }
+}
+
+const _: () = {
+    assert!(<EfSearch as ConstInvariant>::invariant_valid(
+        EfSearch::DEFAULT
+    ));
+    assert!(<ClusterCount as ConstInvariant>::invariant_valid(
+        ClusterCount::DEFAULT
+    ));
+};
 
 /// Tunables for DFRR/HNSW graph build and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +242,7 @@ pub enum QueryRankStrategyKind {
 #[serde(rename_all = "camelCase")]
 pub struct ClusteringConfig {
     /// Number of clusters to create (clamped to vector count if larger).
-    pub cluster_count: usize,
+    pub cluster_count: ClusterCount,
     /// Strategy for resolving query clusters at search time.
     pub query_strategy: QueryRankStrategyKind,
 }
@@ -114,7 +250,7 @@ pub struct ClusteringConfig {
 impl Default for ClusteringConfig {
     fn default() -> Self {
         Self {
-            cluster_count: DEFAULT_CLUSTER_COUNT,
+            cluster_count: ClusterCount::DEFAULT,
             query_strategy: QueryRankStrategyKind::default(),
         }
     }

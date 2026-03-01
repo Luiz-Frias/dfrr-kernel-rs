@@ -9,6 +9,10 @@ publish = false
 repository = "https://github.com/Luiz-Frias/dfrr-kernel-rs"
 description = "DFRR/HNSW search kernel for semantic code search"
 
+[features]
+default = []
+loom-tests = []
+
 [lints.rust]
 warnings = "deny"
 unsafe_code = "deny"
@@ -53,7 +57,36 @@ tracing = "0.1"
 hnsw_rs = "0.3"
 tempfile = "3"
 trybuild = "1.0.98"
+loom = "0.7"
 semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit", version = "0.2.0" }
 semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters", version = "0.2.0" }
 semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain", version = "0.2.0" }
 semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports", version = "0.2.0" }
+
+# =============================================================================
+# PROFILES
+# =============================================================================
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
+strip = false
+
+# PGO (Profile-Guided Optimization) profiles
+# Used when building via the SCA PGO pipeline (DFRR is compiled into sca).
+# Also usable for standalone DFRR benchmarks via dfrr_bench_compare.
+
+[profile.release-pgo-generate]
+inherits = "release"
+strip = false
+lto = "thin"
+
+[profile.release-pgo-use]
+inherits = "release"
+lto = "fat"
+strip = true

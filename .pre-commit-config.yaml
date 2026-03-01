@@ -199,6 +199,37 @@ repos:
         files: \.(rs|toml)$
         pass_filenames: false
 
+      - id: cargo-trybuild
+        name: cargo trybuild (typestate)
+        entry: cargo test --test typestate_trybuild
+        language: system
+        stages: [pre-push]
+        files: \.(rs|toml)$
+        pass_filenames: false
+        require_serial: true
+
+      - id: cargo-miri
+        name: cargo miri (smoke)
+        entry: >-
+          bash -c 'cargo +nightly-2026-03-01 miri setup >/dev/null &&
+          cargo +nightly-2026-03-01 miri test --test miri_smoke'
+        language: system
+        stages: [pre-push]
+        files: \.(rs|toml)$
+        pass_filenames: false
+        require_serial: true
+
+      - id: cargo-loom
+        name: cargo loom (index-state model)
+        entry: >-
+          bash -c 'LOOM_MAX_PREEMPTIONS="${LOOM_MAX_PREEMPTIONS:-2}"
+          cargo test --features loom-tests --test loom_index_state_progress -- --nocapture'
+        language: system
+        stages: [pre-push]
+        files: \.(rs|toml)$
+        pass_filenames: false
+        require_serial: true
+
   - repo: https://github.com/aRustyDev/pre-commit-hooks
     rev: v0.3.1
     hooks:
