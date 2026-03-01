@@ -211,8 +211,8 @@ repos:
       - id: cargo-miri
         name: cargo miri (smoke)
         entry: >-
-          bash -c 'cargo +nightly-2026-02-01 miri setup >/dev/null &&
-          cargo +nightly-2026-02-01 miri test --test miri_smoke'
+          bash -c 'cargo +nightly-2026-03-01 miri setup >/dev/null &&
+          cargo +nightly-2026-03-01 miri test --test miri_smoke'
         language: system
         stages: [pre-push]
         files: \.(rs|toml)$
