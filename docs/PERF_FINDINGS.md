@@ -161,3 +161,44 @@ Observed 1M-point projection from 100k sample:
 - Linear extrapolation: ~42 minutes.
 - Superlinear trend in this dataset suggests practical range could be slower (multiple hours at worst without optimizations).
 - This is why indexing profile is the principal lever before tuning query knobs.
+
+## Profile-Guided Optimization (PGO)
+
+DFRR benefits from PGO through SCA's build pipeline — no separate DFRR PGO
+script is needed.
+
+### How it works
+
+SCA consumes DFRR as a library dependency via `[patch]`. When SCA's PGO
+pipeline (`just build-pgo`) instruments the binary with `-Cprofile-generate`,
+all DFRR code compiled into the binary is instrumented alongside SCA. The
+training workload exercises DFRR's hot paths (HNSW graph traversal, distance
+computation, neighbor selection) through SCA's index and search operations.
+
+After training, `llvm-profdata` merges the profile data and the final
+`-Cprofile-use` build applies optimizations across the full dependency tree,
+including DFRR.
+
+### PGO Cargo profiles
+
+PGO profiles were added to DFRR's `Cargo.toml` for consistency with SCA:
+
+| Profile | LTO | Strip | Purpose |
+|---|---|---|---|
+| `release-pgo-generate` | thin | no | Instrumented build (needs symbols) |
+| `release-pgo-use` | fat | yes | Optimized build with profile data |
+
+These profiles are used when SCA patches DFRR into its workspace build. They
+also allow standalone DFRR benchmarks to be PGO-optimized if needed.
+
+### Expected benefit
+
+PGO typically yields 10–20% throughput improvement on tight loops. For DFRR,
+the primary beneficiaries are:
+
+- **Distance computation** — called millions of times during graph construction
+  and search. PGO enables aggressive inlining and branch prediction.
+- **Graph traversal** — `search_level` neighbor iteration patterns become
+  predictable to the CPU branch predictor with profile data.
+- **Candidate selection** — heap operations in frontier maintenance benefit
+  from optimized comparison inlining.
