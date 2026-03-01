@@ -7,7 +7,7 @@
 //! - deterministic ordering is by distance then `NodeId`
 //! - deleted nodes are ignored and filtered from final output
 
-use crate::config::DfrrConfig;
+use crate::config::{DfrrConfig, EfSearch};
 use crate::errors::{GraphError, SearchError};
 use crate::graph::FlatGraph;
 use crate::types::NodeId;
@@ -349,7 +349,7 @@ impl SearchPolicy {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DfrrSearchConfig {
     /// Beam width for base-layer search and visited expansion.
-    pub ef_search: u32,
+    pub ef_search: EfSearch,
     /// Search policy for retries and optional rerank.
     pub policy: SearchPolicy,
 }
@@ -358,7 +358,7 @@ impl DfrrSearchConfig {
     /// New configuration with explicit search width.
     pub const fn new(ef_search: u32) -> Self {
         Self {
-            ef_search,
+            ef_search: EfSearch::new_unchecked(ef_search),
             policy: SearchPolicy::balanced(),
         }
     }
@@ -366,7 +366,7 @@ impl DfrrSearchConfig {
     /// Build from a global config, keeping the search width only.
     pub const fn from_dfrr_config(config: DfrrConfig) -> Self {
         Self {
-            ef_search: config.ef_search,
+            ef_search: EfSearch::new_unchecked(config.ef_search),
             policy: SearchPolicy::balanced(),
         }
     }
@@ -380,9 +380,9 @@ impl DfrrSearchConfig {
 
     /// Ensure `ef_search` is safe and non-zero.
     pub const fn validate(self) -> Result<(), SearchError> {
-        if self.ef_search == 0 {
+        if self.ef_search.value() == 0 {
             return Err(SearchError::InvalidEfSearch {
-                value: self.ef_search,
+                value: self.ef_search.value(),
             });
         }
         if self.policy.max_attempts == 0 {
@@ -594,7 +594,7 @@ fn signature_key(
     vectors.len().hash(&mut hasher);
     vectors.dimension().hash(&mut hasher);
     top_k.hash(&mut hasher);
-    config.ef_search.hash(&mut hasher);
+    config.ef_search.value().hash(&mut hasher);
     (config.policy.mode as u8).hash(&mut hasher);
     config.policy.max_attempts.hash(&mut hasher);
     config.policy.tiny_exact_rerank_neighbors.hash(&mut hasher);
@@ -842,7 +842,7 @@ fn search_core(
         scratch: scratch.as_mut_slice(),
         expansions: 0,
     };
-    let mut current_ef = config.ef_search;
+    let mut current_ef = config.ef_search.value();
     let mut attempt: u8 = 0;
     let mut results = Vec::new();
     let policy = config.policy;

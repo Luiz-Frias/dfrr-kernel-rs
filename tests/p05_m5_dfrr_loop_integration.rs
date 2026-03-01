@@ -2,8 +2,8 @@
 
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
-    Float32Vectors, NodeId, RankIndex, SnapshotFiles, VectorStore, build_graph, dfrr_search,
-    search, write_f32_snapshot,
+    Float32Vectors, MaxIterations, NodeId, RankIndex, SnapshotFiles, VectorStore, build_graph,
+    dfrr_search, search, write_f32_snapshot,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,7 +183,7 @@ fn p05_m5_12_rank_pruning_tracks_expansions() -> TestResult {
 
     // Run with very low max_iterations to force early stop
     let limited_config = DfrrLoopConfig {
-        max_iterations: 1,
+        max_iterations: MaxIterations::new_unchecked(1),
         ..DfrrLoopConfig::default()
     };
     let limited_result = dfrr_search(&graph, &vectors, &query, 4, &rank_index, c0, limited_config)?;
