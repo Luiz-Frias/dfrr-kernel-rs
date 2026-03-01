@@ -40,3 +40,12 @@ Use this log to record outcomes of **new** stable or experimental patterns.
 - Evidence (tests, benchmarks, qualitative notes): Added unit tests for write/read roundtrip, checksum mismatch, and auto-upgrade; integration tests for v1 upgrade, mmap length mismatch, and fixture bundle load; `just pc-full` passed with Milvus up.
 - Decision (keep, revert, gate, revisit): Keep.
 - Notes (include tooling friction like lints/formatters): Switched from long hex hash strings to CRC32 metadata to satisfy repository secret-scanning hooks while still meeting the CRC/hash integrity requirement.
+
+- Date: 2026-03-01
+- Pattern / feature: Blocking proof lanes for typestate kernel (`trybuild` + `miri` + `loom`) in local pre-push path
+- Context / module: `justfile`, `.pre-commit-config.yaml`, `tests/miri_smoke.rs`, `tests/loom_index_state_progress.rs`, `Cargo.toml`
+- Hypothesis (expected benefit): Keep typestate/sealing correctness and publication-order safety continuously enforced before push with deterministic local commands.
+- Outcome (worked / didn’t / partially): Worked.
+- Evidence (tests, benchmarks, qualitative notes): `just proof` passes; `just pc-full` passes with `cargo-trybuild`, `cargo-miri`, and `cargo-loom` hooks enabled.
+- Decision (keep, revert, gate, revisit): Keep; revisit only if lane runtime materially impacts developer flow.
+- Notes (include tooling friction like lints/formatters): Miri smoke fixture needed API-aligned constructors and graph-level count parity with `DfrrConfig::max_levels`.
