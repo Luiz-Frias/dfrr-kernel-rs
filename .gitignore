@@ -10,6 +10,10 @@ perf.data.old
 flamegraph.svg
 *.profraw
 *.profdata
+
+# PGO profiling directories
+target/pgo-profiles/
+
 *.gcda
 *.gcno
 lcov.info
