@@ -37,8 +37,8 @@ missing_panics_doc = "allow"
 
 [dependencies]
 # TODO: switch to crates.io versions after publishing (e.g. "0.2")
-semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared", version = "0.2.0" }
-semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector", version = "0.2.0" }
+semantic-code-shared = { path = "../claude-sca/crates/shared", version = "0.2.0" }
+semantic-code-vector = { path = "../claude-sca/crates/vector", version = "0.2.0" }
 memmap2 = "0.9"
 ordered-float = { version = "4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -53,7 +53,34 @@ tracing = "0.1"
 hnsw_rs = "0.3"
 tempfile = "3"
 trybuild = "1.0.98"
-semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit", version = "0.2.0" }
-semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters", version = "0.2.0" }
-semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain", version = "0.2.0" }
-semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports", version = "0.2.0" }
+semantic-code-testkit = { path = "../claude-sca/crates/testkit", version = "0.2.0" }
+semantic-code-adapters = { path = "../claude-sca/crates/adapters", version = "0.2.0" }
+semantic-code-domain = { path = "../claude-sca/crates/domain", version = "0.2.0" }
+semantic-code-ports = { path = "../claude-sca/crates/ports", version = "0.2.0" }
+
+# =============================================================================
+# PROFILES
+# =============================================================================
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
+strip = false
+
+# PGO (Profile-Guided Optimization) profiles
+# Used when building via the SCA PGO pipeline (DFRR is compiled into sca).
+# Also usable for standalone DFRR benchmarks via dfrr_bench_compare.
+
+[profile.release-pgo-generate]
+inherits = "release"
+strip = false
+lto = "thin"
+
+[profile.release-pgo-use]
+inherits = "release"
+lto = "fat"
