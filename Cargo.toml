@@ -84,3 +84,4 @@ lto = "thin"
 [profile.release-pgo-use]
 inherits = "release"
 lto = "fat"
+strip = true

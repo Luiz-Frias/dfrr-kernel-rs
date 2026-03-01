@@ -188,8 +188,9 @@ PGO profiles were added to DFRR's `Cargo.toml` for consistency with SCA:
 | `release-pgo-generate` | thin | no | Instrumented build (needs symbols) |
 | `release-pgo-use` | fat | yes | Optimized build with profile data |
 
-These profiles are used when SCA patches DFRR into its workspace build. They
-also allow standalone DFRR benchmarks to be PGO-optimized if needed.
+When SCA patches DFRR into its workspace, SCA's own profile definitions take
+effect. DFRR's matching profiles ensure consistent settings if DFRR is built
+standalone (e.g., for benchmarks).
 
 ### Expected benefit
 
