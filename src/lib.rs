@@ -12,7 +12,7 @@
 //! boundaries first. Search/build/snapshot algorithms are added in later
 //! milestones.
 
-#![feature(once_cell_try)]
+#![feature(const_trait_impl, once_cell_try, type_alias_impl_trait)]
 
 /// HNSW insertion/build helpers.
 pub mod build;

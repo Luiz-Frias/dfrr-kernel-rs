@@ -327,17 +327,12 @@ trait CandidateViewLending {
     fn candidate_views(&mut self) -> Self::Iter<'_>;
 }
 
-/// Iterator backing for `BestCandidates` lending views over a sorted snapshot.
-struct BestCandidateIter<'a> {
-    inner: std::slice::Iter<'a, CandidateKey>,
-}
+/// Opaque lending iterator over sorted best candidates (TAIT).
+type BestCandidateIter<'a> = impl Iterator<Item = CandidateView<'a>> + 'a;
 
-impl<'a> Iterator for BestCandidateIter<'a> {
-    type Item = CandidateView<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|key| CandidateView { key })
-    }
+#[define_opaque(BestCandidateIter)]
+fn best_candidate_iter(snapshot: &[CandidateKey]) -> BestCandidateIter<'_> {
+    snapshot.iter().map(|key| CandidateView { key })
 }
 
 /// Bounded, deduplicated candidate store.
@@ -497,9 +492,7 @@ impl CandidateViewLending for BestCandidates {
 
     fn candidate_views(&mut self) -> Self::Iter<'_> {
         self.sorted_snapshot();
-        BestCandidateIter {
-            inner: self.sorted_cache.iter(),
-        }
+        best_candidate_iter(self.sorted_cache.as_slice())
     }
 }
 

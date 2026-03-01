@@ -10,6 +10,12 @@ const DEFAULT_EF_SEARCH: u32 = 50;
 const DEFAULT_MAX_LEVELS: u8 = 16;
 const DEFAULT_CLUSTER_COUNT: usize = 8;
 
+/// Const-evaluable invariant surface for config newtypes.
+pub const trait ConstInvariant {
+    /// Returns true when the value satisfies its semantic invariant.
+    fn invariant_valid(self) -> bool;
+}
+
 /// Newtype for search beam width (`ef_search`), validated as `>= 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
@@ -67,6 +73,12 @@ impl fmt::Display for EfSearch {
     }
 }
 
+impl const ConstInvariant for EfSearch {
+    fn invariant_valid(self) -> bool {
+        self.value() >= 1
+    }
+}
+
 /// Newtype for clustering count, validated as `>= 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "usize", into = "usize")]
@@ -117,6 +129,21 @@ impl fmt::Display for ClusterCount {
         write!(f, "{}", self.0)
     }
 }
+
+impl const ConstInvariant for ClusterCount {
+    fn invariant_valid(self) -> bool {
+        self.value() >= 1
+    }
+}
+
+const _: () = {
+    assert!(<EfSearch as ConstInvariant>::invariant_valid(
+        EfSearch::DEFAULT
+    ));
+    assert!(<ClusterCount as ConstInvariant>::invariant_valid(
+        ClusterCount::DEFAULT
+    ));
+};
 
 /// Tunables for DFRR/HNSW graph build and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
