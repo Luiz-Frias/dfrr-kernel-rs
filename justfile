@@ -18,7 +18,7 @@ default:
 check: fmt-check clippy test-unit
     @echo "✓ All quality checks passed"
 
-check-all: check test-all deny audit
+check-all: check test-all proof deny audit
     @echo "✓ All pre-push checks passed"
 
 fmt:
@@ -63,6 +63,26 @@ test-all:
     @echo "→ Running all tests..."
     cargo nextest run --lib --tests --benches
     cargo test --doc
+
+test-trybuild:
+    @echo "→ Running trybuild proof lane..."
+    cargo test --test typestate_trybuild
+
+miri-setup:
+    @echo "→ Setting up miri for nightly-2026-02-01..."
+    cargo +nightly-2026-02-01 miri setup
+
+test-miri: miri-setup
+    @echo "→ Running miri proof lane..."
+    cargo +nightly-2026-02-01 miri test --test miri_smoke
+
+test-loom:
+    @echo "→ Running loom proof lane..."
+    LOOM_MAX_PREEMPTIONS=${LOOM_MAX_PREEMPTIONS:-2} \
+        cargo test --features loom-tests --test loom_index_state_progress -- --nocapture
+
+proof: test-trybuild test-miri test-loom
+    @echo "✓ All proof lanes passed"
 
 # =============================================================================
 # SECURITY & DEPENDENCIES
