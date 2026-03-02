@@ -2,7 +2,7 @@
 name = "semantic-code-dfrr-hnsw"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.96.0"
 authors = ["Luiz Frias <luizf35@gmail.com>"]
 license = "BUSL-1.1"
 publish = false

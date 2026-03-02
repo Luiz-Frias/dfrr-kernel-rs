@@ -16,7 +16,7 @@ _.file = ".env"
 run = "sccache --start-server 2>/dev/null || true"
 
 [tools]
-rust = "nightly-2026-02-01"
+rust = "nightly-2026-03-01"
 just = "latest"
 "github:j178/prek" = "latest"
 sccache = "latest"
