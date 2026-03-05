@@ -3,17 +3,17 @@
 //! On macOS, distance computations use `cblas_sdot` for dot products.
 //! On other platforms, equivalent scalar Rust loops are used.
 #![cfg_attr(
-    all(target_os = "macos", feature = "accelerate"),
+    all(target_os = "macos", feature = "accelerate", not(miri)),
     expect(
         unsafe_code,
         reason = "Accelerate framework BLAS bindings require FFI calls with validated inputs"
     )
 )]
 
-#[cfg(all(target_os = "macos", feature = "accelerate"))]
+#[cfg(all(target_os = "macos", feature = "accelerate", not(miri)))]
 use libc::c_int;
 
-#[cfg(all(target_os = "macos", feature = "accelerate"))]
+#[cfg(all(target_os = "macos", feature = "accelerate", not(miri)))]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
     fn cblas_sdot(n: c_int, x: *const f32, inc_x: c_int, y: *const f32, inc_y: c_int) -> f32;
@@ -31,7 +31,7 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
 
-    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    #[cfg(all(target_os = "macos", feature = "accelerate", not(miri)))]
     {
         if let Ok(n) = c_int::try_from(len) {
             // SAFETY:
