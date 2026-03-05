@@ -2509,6 +2509,7 @@ version = "0.2.0"
 dependencies = [
  "crc32fast",
  "hnsw_rs",
+ "libc",
  "memmap2",
  "rayon",
  "semantic-code-shared",
