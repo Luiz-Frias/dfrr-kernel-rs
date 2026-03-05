@@ -14,6 +14,8 @@
 
 #![feature(const_trait_impl, once_cell_try, type_alias_impl_trait)]
 
+/// Safe wrappers over Apple Accelerate BLAS primitives for distance computation.
+mod accelerate;
 /// HNSW insertion/build helpers.
 pub mod build;
 /// DFRR kernel configuration types.

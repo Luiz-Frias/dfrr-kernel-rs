@@ -1088,17 +1088,18 @@ fn cosine_distance_to_node(
 ) -> Result<f64, SearchError> {
     vectors.dequantize_into(node, scratch)?;
 
-    let mut numerator = 0.0_f64;
-    let mut denominator = 0.0_f64;
-    for (query_value, stored_value) in query.iter().copied().zip(scratch.iter().copied()) {
-        if !stored_value.is_finite() {
+    // Validate stored values (separate from math for Accelerate compatibility).
+    for &v in scratch.iter() {
+        if !v.is_finite() {
             return Err(SearchError::InvalidQueryVector {
                 reason: "stored vector contains non-finite value",
             });
         }
-        numerator += f64::from(query_value) * f64::from(stored_value);
-        denominator += f64::from(stored_value) * f64::from(stored_value);
     }
+
+    // Accelerated f32 dot product + sum-of-squares, cast to f64 for final cosine.
+    let numerator = f64::from(crate::accelerate::dot_f32(query, scratch));
+    let denominator = f64::from(crate::accelerate::sum_squares_f32(scratch));
 
     if denominator <= 0.0 {
         return Ok(1.0);

@@ -1,0 +1,101 @@
+//! Safe wrappers over Accelerate BLAS primitives with scalar fallbacks.
+//!
+//! On macOS, distance computations use `cblas_sdot` for dot products.
+//! On other platforms, equivalent scalar Rust loops are used.
+#![cfg_attr(
+    all(target_os = "macos", feature = "accelerate"),
+    expect(
+        unsafe_code,
+        reason = "Accelerate framework BLAS bindings require FFI calls with validated inputs"
+    )
+)]
+
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
+use libc::c_int;
+
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn cblas_sdot(n: c_int, x: *const f32, inc_x: c_int, y: *const f32, inc_y: c_int) -> f32;
+}
+
+/// Compute the dot product of two contiguous `f32` slices.
+///
+/// Uses `cblas_sdot` on macOS when the `accelerate` feature is enabled (default),
+/// scalar fallback otherwise. Disable with `--no-default-features` for A/B benchmarking.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "dot_f32: length mismatch");
+    let len = a.len().min(b.len());
+    if len == 0 {
+        return 0.0;
+    }
+
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    {
+        if let Ok(n) = c_int::try_from(len) {
+            // SAFETY:
+            // - Both slices are valid, contiguous f32 data.
+            // - `n` fits in c_int, stride=1, both pointers are in-bounds for `n` elements.
+            // - Pointers originate from valid Rust slices and remain alive for this call.
+            return unsafe { cblas_sdot(n, a.as_ptr(), 1, b.as_ptr(), 1) };
+        }
+    }
+
+    dot_f32_scalar(a, b, len)
+}
+
+/// Compute the sum of squares of a contiguous `f32` slice.
+///
+/// Equivalent to `dot_f32(a, a)`.
+#[inline]
+pub fn sum_squares_f32(a: &[f32]) -> f32 {
+    dot_f32(a, a)
+}
+
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32], len: usize) -> f32 {
+    let mut acc = 0.0_f32;
+    for i in 0..len {
+        if let (Some(&av), Some(&bv)) = (a.get(i), b.get(i)) {
+            acc += av * bv;
+        }
+    }
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dot_f32, sum_squares_f32};
+
+    #[test]
+    fn dot_f32_basic() {
+        let a = vec![1.0, 2.0, 3.0];
+        let b = vec![4.0, 5.0, 6.0];
+        let result = dot_f32(&a, &b);
+        assert!((result - 32.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dot_f32_empty() {
+        assert_eq!(dot_f32(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn sum_squares_basic() {
+        let a = vec![3.0, 4.0];
+        assert!((sum_squares_f32(&a) - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dot_f32_dim384_matches_scalar() {
+        let a: Vec<f32> = (0..384).map(|i| (i as f32) * 0.01).collect();
+        let b: Vec<f32> = (0..384).map(|i| (383 - i) as f32 * 0.01).collect();
+        let scalar: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        let accel = dot_f32(&a, &b);
+        assert!(
+            (accel - scalar).abs() < 0.01,
+            "scalar={scalar}, accel={accel}"
+        );
+    }
+}

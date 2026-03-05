@@ -27,12 +27,8 @@ pub(super) fn cosine_distance_from_components(
     query_norm_sq: f32,
     vector: &[f32],
 ) -> f32 {
-    let mut dot = 0.0_f32;
-    let mut vec_norm_sq = 0.0_f32;
-    for (q_val, v_val) in query.iter().zip(vector.iter()) {
-        dot += q_val * v_val;
-        vec_norm_sq += v_val * v_val;
-    }
+    let dot = crate::accelerate::dot_f32(query, vector);
+    let vec_norm_sq = crate::accelerate::sum_squares_f32(vector);
 
     if vec_norm_sq <= 0.0 {
         return 1.0;

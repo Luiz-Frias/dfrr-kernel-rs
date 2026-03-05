@@ -2435,6 +2435,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "hnsw_rs",
+ "libc",
  "loom",
  "memmap2",
  "ordered-float",
@@ -2509,6 +2510,7 @@ dependencies = [
  "crc32fast",
  "hnsw_rs",
  "memmap2",
+ "rayon",
  "semantic-code-shared",
  "serde",
  "serde_json",
