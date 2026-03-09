@@ -150,6 +150,14 @@ pub struct DfrrLoopConfig {
     /// The path is active only when binary vectors are provided at call-site.
     #[serde(default)]
     pub bq1_threshold: Option<Bq1Threshold>,
+    /// Number of early BQ1 candidates to sample without skipping so the query
+    /// can learn a local admission cutoff (default: 0 = disabled).
+    #[serde(default)]
+    pub bq1_percentile_assist_sample_count: usize,
+    /// Percentile-rank target used to mark sampled candidates as "good" for
+    /// learning a query-local BQ1 cutoff (default: disabled).
+    #[serde(default)]
+    pub bq1_percentile_assist_target_rank: Option<Bq1Threshold>,
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -165,6 +173,8 @@ impl Default for DfrrLoopConfig {
             ef_search: EfSearch::DEFAULT,
             enable_exhaustion_guard: true,
             bq1_threshold: None,
+            bq1_percentile_assist_sample_count: 0,
+            bq1_percentile_assist_target_rank: None,
         }
     }
 }
@@ -203,6 +213,16 @@ pub struct DfrrSearchMetrics {
     pub re_seeds: usize,
     /// Number of candidates skipped by the BQ1 Hamming prefilter.
     pub hamming_skipped: usize,
+    /// Number of candidates considered by the BQ1 Hamming prefilter.
+    pub hamming_considered: usize,
+    /// Number of candidates admitted by the BQ1 Hamming prefilter.
+    pub hamming_kept: usize,
+    /// Number of early BQ1 candidates sampled for percentile-assisted cutoff learning.
+    pub bq1_percentile_sampled: usize,
+    /// Number of sampled candidates whose exact-distance percentile met the target rank.
+    pub bq1_percentile_good_samples: usize,
+    /// Number of times the percentile assist tightened a learned upward cutoff.
+    pub bq1_percentile_cutoff_updates: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -281,7 +301,11 @@ struct SearchState {
     scratch: Vec<f32>,
     query_norm_sq: f32,
     query_binary: Vec<u64>,
+    bq1_base_max_hamming: Option<u32>,
     bq1_max_hamming: Option<u32>,
+    bq1_percentile_assist_sample_count: usize,
+    bq1_percentile_assist_target_rank: Option<f32>,
+    bq1_percentile_sampled: usize,
     /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
     neighbor_buf: Vec<NodeId>,
 }
@@ -715,7 +739,14 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             scratch: vec![0.0_f32; self.vectors.dimension()],
             query_norm_sq: self.query_norm_sq,
             query_binary,
+            bq1_base_max_hamming: bq1_max_hamming,
             bq1_max_hamming,
+            bq1_percentile_assist_sample_count: self.config.bq1_percentile_assist_sample_count,
+            bq1_percentile_assist_target_rank: self
+                .config
+                .bq1_percentile_assist_target_rank
+                .map(Bq1Threshold::value),
+            bq1_percentile_sampled: 0,
             neighbor_buf: Vec::with_capacity(
                 self.graph
                     .level(0)
@@ -1115,7 +1146,8 @@ fn expand_batch_neighbors(
             if state.visited.test_and_set(neighbor_idx) {
                 continue;
             }
-            if hamming_skip(binary_vectors, neighbor, state)? {
+            let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
+            if should_skip_bq1(bq1_hamming, state)? {
                 continue;
             }
 
@@ -1127,6 +1159,7 @@ fn expand_batch_neighbors(
                 &mut state.scratch,
             )?;
             state.metrics.expansions += 1;
+            record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
 
             let rank = rank_fast(distance, cdf_handle)?;
             frontier.push_with_rank(neighbor, distance, rank);
@@ -1179,7 +1212,8 @@ fn run_exhaustion_guard(
             if state.visited.test_and_set(neighbor_idx) {
                 continue;
             }
-            if hamming_skip(binary_vectors, neighbor, state)? {
+            let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
+            if should_skip_bq1(bq1_hamming, state)? {
                 continue;
             }
 
@@ -1191,6 +1225,7 @@ fn run_exhaustion_guard(
                 &mut state.scratch,
             )?;
             state.metrics.expansions += 1;
+            record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
             let rank = rank_fast(distance, cdf_handle)?;
             frontier.push_with_rank(neighbor, distance, rank);
             state.best_results.insert(neighbor, distance);
@@ -1309,31 +1344,107 @@ const fn map_bq1_quantize_error(error: VectorStoreError) -> SearchError {
     }
 }
 
-fn hamming_skip(
+fn compute_bq1_hamming(
     binary_vectors: Option<&BinaryVectors>,
     node: NodeId,
-    state: &mut SearchState,
-) -> Result<bool, SearchError> {
-    let Some(max_hamming) = state.bq1_max_hamming else {
-        return Ok(false);
+    state: &SearchState,
+) -> Result<Option<usize>, SearchError> {
+    if state.bq1_max_hamming.is_none() {
+        return Ok(None);
     };
     let Some(binary_vectors) = binary_vectors else {
-        return Ok(false);
+        return Ok(None);
     };
     if state.query_binary.is_empty() {
+        return Ok(None);
+    }
+
+    let hamming = binary_vectors.hamming_distance(node, &state.query_binary)?;
+    Ok(Some(hamming))
+}
+
+fn bq1_sampling_active(state: &SearchState) -> bool {
+    state.bq1_max_hamming.is_some()
+        && state.bq1_percentile_assist_sample_count > 0
+        && state.bq1_percentile_assist_target_rank.is_some()
+        && state.bq1_percentile_sampled < state.bq1_percentile_assist_sample_count
+}
+
+fn should_skip_bq1(hamming: Option<usize>, state: &mut SearchState) -> Result<bool, SearchError> {
+    let Some(hamming) = hamming else {
+        return Ok(false);
+    };
+    state.metrics.hamming_considered += 1;
+
+    if bq1_sampling_active(state) {
+        state.metrics.hamming_kept += 1;
         return Ok(false);
     }
 
+    let Some(max_hamming) = state.bq1_max_hamming else {
+        state.metrics.hamming_kept += 1;
+        return Ok(false);
+    };
     let max_hamming = usize::try_from(max_hamming).map_err(|_| SearchError::CapacityOverflow {
         context: "bq1 max hamming conversion",
         value: state.query_binary.len(),
     })?;
-    let hamming = binary_vectors.hamming_distance(node, &state.query_binary)?;
     if hamming > max_hamming {
         state.metrics.hamming_skipped += 1;
         return Ok(true);
     }
+    state.metrics.hamming_kept += 1;
     Ok(false)
+}
+
+fn record_bq1_percentile_observation(
+    hamming: Option<usize>,
+    distance: f32,
+    cdf_handle: ClusterCdfHandle<'_>,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    let Some(hamming) = hamming else {
+        return Ok(());
+    };
+    let Some(target_rank) = state.bq1_percentile_assist_target_rank else {
+        return Ok(());
+    };
+    if state.bq1_percentile_sampled >= state.bq1_percentile_assist_sample_count {
+        return Ok(());
+    }
+
+    state.bq1_percentile_sampled += 1;
+    state.metrics.bq1_percentile_sampled += 1;
+
+    let Some(rank) = cdf_handle.percentile_rank(distance) else {
+        return Ok(());
+    };
+    if rank > target_rank {
+        return Ok(());
+    }
+
+    state.metrics.bq1_percentile_good_samples += 1;
+    let Some(base_cutoff) = state.bq1_base_max_hamming else {
+        return Ok(());
+    };
+    let hamming_u32 = u32::try_from(hamming).map_err(|_| SearchError::CapacityOverflow {
+        context: "bq1 sampled hamming conversion",
+        value: hamming,
+    })?;
+    if hamming_u32 <= base_cutoff {
+        return Ok(());
+    }
+
+    let next_cutoff = match state.bq1_max_hamming {
+        Some(current) if current > base_cutoff => current.min(hamming_u32),
+        _ => hamming_u32,
+    };
+    if state.bq1_max_hamming != Some(next_cutoff) {
+        state.bq1_max_hamming = Some(next_cutoff);
+        state.metrics.bq1_percentile_cutoff_updates += 1;
+    }
+
+    Ok(())
 }
 
 /// Convert best candidates to final `DfrrSearchResult`.
@@ -1598,6 +1709,8 @@ mod tests {
         assert_eq!(config.max_iterations.value(), 256);
         assert_eq!(config.ef_search.value(), 50);
         assert_eq!(config.bq1_threshold, None);
+        assert_eq!(config.bq1_percentile_assist_sample_count, 0);
+        assert_eq!(config.bq1_percentile_assist_target_rank, None);
     }
 
     #[test]
@@ -1878,6 +1991,65 @@ mod tests {
             result.metrics.hamming_skipped > 0,
             "expected BQ1 prefilter to skip at least one candidate"
         );
+        assert!(
+            result.metrics.hamming_considered >= result.metrics.hamming_skipped,
+            "considered count should cover skipped candidates"
+        );
+    }
+
+    fn make_bq1_assist_state() -> SearchState {
+        SearchState {
+            visited: BitVec::new(4),
+            best_results: BestCandidates::new(4),
+            metrics: DfrrSearchMetrics::default(),
+            scratch: Vec::new(),
+            query_norm_sq: 1.0,
+            query_binary: vec![0_u64],
+            bq1_base_max_hamming: Some(1),
+            bq1_max_hamming: Some(1),
+            bq1_percentile_assist_sample_count: 2,
+            bq1_percentile_assist_target_rank: Some(0.5),
+            bq1_percentile_sampled: 0,
+            neighbor_buf: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bq1_sampling_bypasses_skip_before_sample_budget_is_used() {
+        let mut state = make_bq1_assist_state();
+        assert!(bq1_sampling_active(&state));
+        assert!(!should_skip_bq1(Some(999), &mut state).unwrap());
+        assert_eq!(state.metrics.hamming_considered, 1);
+        assert_eq!(state.metrics.hamming_kept, 1);
+        assert_eq!(state.metrics.hamming_skipped, 0);
+    }
+
+    #[test]
+    fn bq1_percentile_observation_relaxes_cutoff_minimally_upward() {
+        let (_, _, _, rank_index, c0) = tiny_fixture();
+        let cdf = rank_index.cluster_cdf(c0).unwrap();
+        let mut state = make_bq1_assist_state();
+
+        record_bq1_percentile_observation(Some(6), 0.0, cdf, &mut state).unwrap();
+        assert_eq!(state.bq1_max_hamming, Some(6));
+        record_bq1_percentile_observation(Some(4), 0.0, cdf, &mut state).unwrap();
+        assert_eq!(state.bq1_max_hamming, Some(4));
+        assert_eq!(state.metrics.bq1_percentile_good_samples, 2);
+        assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 2);
+    }
+
+    #[test]
+    fn bq1_percentile_observation_does_not_disable_without_good_samples() {
+        let (_, _, _, rank_index, c0) = tiny_fixture();
+        let cdf = rank_index.cluster_cdf(c0).unwrap();
+        let mut state = make_bq1_assist_state();
+
+        record_bq1_percentile_observation(Some(8), 1.0, cdf, &mut state).unwrap();
+        record_bq1_percentile_observation(Some(9), 1.0, cdf, &mut state).unwrap();
+
+        assert_eq!(state.bq1_max_hamming, Some(1));
+        assert_eq!(state.metrics.bq1_percentile_good_samples, 0);
+        assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 0);
     }
 
     // P07.M2.06 — empty/zero-vectors search yields default (zero) metrics

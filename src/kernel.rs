@@ -281,6 +281,20 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("levelsTraversed".into(), m.levels_traversed as f64);
     map.insert("reSeeds".into(), m.re_seeds as f64);
     map.insert("hammingSkipped".into(), m.hamming_skipped as f64);
+    map.insert("hammingConsidered".into(), m.hamming_considered as f64);
+    map.insert("hammingKept".into(), m.hamming_kept as f64);
+    map.insert(
+        "bq1PercentileSampled".into(),
+        m.bq1_percentile_sampled as f64,
+    );
+    map.insert(
+        "bq1PercentileGoodSamples".into(),
+        m.bq1_percentile_good_samples as f64,
+    );
+    map.insert(
+        "bq1PercentileCutoffUpdates".into(),
+        m.bq1_percentile_cutoff_updates as f64,
+    );
     map
 }
 
