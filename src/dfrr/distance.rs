@@ -2,7 +2,7 @@
 
 use crate::errors::VectorStoreError;
 use crate::types::NodeId;
-use crate::vectors::VectorStore;
+use crate::vectors::{StoredVectorSlice, VectorStore};
 
 /// Errors when evaluating query-to-node cosine distance.
 #[derive(Debug)]
@@ -59,10 +59,83 @@ pub(super) fn cosine_distance_for_node(
         });
     }
 
-    vectors.dequantize_into(node, scratch)?;
-    Ok(cosine_distance_from_components(
-        query,
-        query_norm_sq,
-        scratch,
-    ))
+    match vectors.vector_slice(node)? {
+        StoredVectorSlice::F32(vector) => Ok(cosine_distance_from_components(
+            query,
+            query_norm_sq,
+            vector,
+        )),
+        StoredVectorSlice::U8(_) => {
+            vectors.dequantize_into(node, scratch)?;
+            Ok(cosine_distance_from_components(
+                query,
+                query_norm_sq,
+                scratch,
+            ))
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::NodeId;
+    use crate::vectors::{Float32Vectors, QuantizedVectors};
+
+    struct F32NoDequantizeStore {
+        vectors: Float32Vectors,
+    }
+
+    impl VectorStore for F32NoDequantizeStore {
+        fn len(&self) -> usize {
+            self.vectors.len()
+        }
+
+        fn dimension(&self) -> usize {
+            self.vectors.dimension()
+        }
+
+        fn vector_slice(&self, node: NodeId) -> Result<StoredVectorSlice<'_>, VectorStoreError> {
+            self.vectors.vector_slice(node)
+        }
+
+        fn dequantize_into(
+            &self,
+            _node: NodeId,
+            _output: &mut [f32],
+        ) -> Result<(), VectorStoreError> {
+            panic!("f32 zero-copy path should not call dequantize_into");
+        }
+    }
+
+    fn node(raw: u32) -> NodeId {
+        NodeId::new(raw).unwrap_or_else(|error| panic!("invalid test node id {raw}: {error}"))
+    }
+
+    #[test]
+    fn cosine_distance_for_f32_vectors_skips_dequantize() {
+        let vectors = Float32Vectors::from_f32(&[vec![1.0_f32, 0.0_f32]])
+            .unwrap_or_else(|error| panic!("vectors: {error}"));
+        let store = F32NoDequantizeStore { vectors };
+        let query = [1.0_f32, 0.0_f32];
+        let mut scratch = [0.0_f32; 2];
+
+        let distance = cosine_distance_for_node(&query, node(0), &store, 1.0, &mut scratch)
+            .unwrap_or_else(|error| panic!("distance: {error:?}"));
+
+        assert_eq!(distance, 0.0);
+    }
+
+    #[test]
+    fn cosine_distance_for_quantized_vectors_uses_dequantize_path() {
+        let vectors = QuantizedVectors::from_f32(&[vec![1.0_f32, 0.0_f32]])
+            .unwrap_or_else(|error| panic!("vectors: {error}"));
+        let query = [1.0_f32, 0.0_f32];
+        let mut scratch = [0.0_f32; 2];
+
+        let distance = cosine_distance_for_node(&query, node(0), &vectors, 1.0, &mut scratch)
+            .unwrap_or_else(|error| panic!("distance: {error:?}"));
+
+        assert!((distance - 0.0).abs() < 1e-6);
+    }
 }

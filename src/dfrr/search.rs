@@ -1351,7 +1351,7 @@ fn compute_bq1_hamming(
 ) -> Result<Option<usize>, SearchError> {
     if state.bq1_max_hamming.is_none() {
         return Ok(None);
-    };
+    }
     let Some(binary_vectors) = binary_vectors else {
         return Ok(None);
     };
@@ -1363,7 +1363,7 @@ fn compute_bq1_hamming(
     Ok(Some(hamming))
 }
 
-fn bq1_sampling_active(state: &SearchState) -> bool {
+const fn bq1_sampling_active(state: &SearchState) -> bool {
     state.bq1_max_hamming.is_some()
         && state.bq1_percentile_assist_sample_count > 0
         && state.bq1_percentile_assist_target_rank.is_some()
