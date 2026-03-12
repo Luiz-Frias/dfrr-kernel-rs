@@ -310,6 +310,15 @@ struct SearchState {
     neighbor_buf: Vec<NodeId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bq1Decision {
+    NotApplicable,
+    SamplingBypass,
+    Disabled,
+    Skipped,
+    Kept,
+}
+
 /// Deterministic candidate key (distance, then node id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateKey {
@@ -960,7 +969,15 @@ fn search_level(
     }
 
     // Seed frontier from pivots.
-    seed_from_pivots(&mut frontier, pivots, query, vectors, cdf_handle, state)?;
+    seed_from_pivots(
+        &mut frontier,
+        pivots,
+        query,
+        vectors,
+        cdf_handle,
+        level,
+        state,
+    )?;
 
     // Main expansion loop.
     expand_level(
@@ -994,11 +1011,15 @@ fn search_level(
         });
     }
 
-    Ok(select_descent_pivots(
-        &descent_entries,
-        graph,
-        descent_config,
-    ))
+    let descent_pivots = select_descent_pivots(&descent_entries, graph, descent_config);
+    trace!(
+        phase = "descent",
+        level,
+        next_level,
+        pivots = ?descent_pivots.iter().map(|node| node.as_u32()).collect::<Vec<_>>(),
+        "dfrr selected descent pivots"
+    );
+    Ok(descent_pivots)
 }
 
 /// Seed the frontier from the given pivot nodes.
@@ -1008,6 +1029,7 @@ fn seed_from_pivots(
     query: &[f32],
     vectors: &impl VectorStore,
     cdf_handle: ClusterCdfHandle<'_>,
+    level: u8,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     for &pivot in pivots {
@@ -1025,6 +1047,15 @@ fn seed_from_pivots(
         state.metrics.expansions += 1;
         let rank = rank_fast(distance, cdf_handle)?;
         frontier.push_with_rank(pivot, distance, rank);
+        trace!(
+            phase = "seed",
+            level,
+            node = pivot.as_u32(),
+            distance,
+            rank,
+            frontier_size = frontier.len(),
+            "dfrr seeded pivot"
+        );
 
         if !state.visited.test_and_set(pivot_idx) {
             state.best_results.insert(pivot, distance);
@@ -1075,6 +1106,13 @@ fn expand_level(
             expansions = state.metrics.expansions,
             "dfrr expansion iteration"
         );
+        trace!(
+            phase = "pull",
+            level,
+            iteration = iterations,
+            batch_nodes = ?batch.iter().map(|entry| entry.node.as_u32()).collect::<Vec<_>>(),
+            "dfrr pulled candidate batch"
+        );
 
         expand_batch_neighbors(
             frontier,
@@ -1082,6 +1120,7 @@ fn expand_level(
             vectors,
             binary_vectors,
             query,
+            level,
             &batch,
             cdf_handle,
             state,
@@ -1092,7 +1131,7 @@ fn expand_level(
             state.metrics.total_splits += 1;
         }
 
-        prune_with_best_rank(frontier, cdf_handle, state)?;
+        prune_with_best_rank(frontier, cdf_handle, level, state)?;
 
         // Track peak bucket utilization.
         let utilization = frontier.bucket_utilization();
@@ -1123,6 +1162,7 @@ fn expand_batch_neighbors(
     vectors: &impl VectorStore,
     binary_vectors: Option<&BinaryVectors>,
     query: &[f32],
+    level: u8,
     batch: &[FrontierEntry],
     cdf_handle: ClusterCdfHandle<'_>,
     state: &mut SearchState,
@@ -1144,10 +1184,28 @@ fn expand_batch_neighbors(
 
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
             if state.visited.test_and_set(neighbor_idx) {
+                trace!(
+                    phase = "candidate",
+                    level,
+                    source = entry.node.as_u32(),
+                    node = neighbor.as_u32(),
+                    decision = "visited_skip",
+                    "dfrr skipped already-visited candidate"
+                );
                 continue;
             }
             let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
-            if should_skip_bq1(bq1_hamming, state)? {
+            let bq1_decision = apply_bq1_decision(bq1_hamming, state)?;
+            if bq1_decision == Bq1Decision::Skipped {
+                trace!(
+                    phase = "candidate",
+                    level,
+                    source = entry.node.as_u32(),
+                    node = neighbor.as_u32(),
+                    hamming = bq1_hamming.unwrap_or_default(),
+                    decision = "bq1_skip",
+                    "dfrr skipped candidate via bq1"
+                );
                 continue;
             }
 
@@ -1164,6 +1222,18 @@ fn expand_batch_neighbors(
             let rank = rank_fast(distance, cdf_handle)?;
             frontier.push_with_rank(neighbor, distance, rank);
             state.best_results.insert(neighbor, distance);
+            trace!(
+                phase = "candidate",
+                level,
+                source = entry.node.as_u32(),
+                node = neighbor.as_u32(),
+                hamming = bq1_hamming.unwrap_or_default(),
+                bq1 = ?bq1_decision,
+                distance,
+                rank,
+                frontier_size = frontier.len(),
+                "dfrr admitted candidate"
+            );
         }
         state.neighbor_buf = neighbors;
         state.neighbor_buf.clear();
@@ -1175,6 +1245,7 @@ fn expand_batch_neighbors(
 fn prune_with_best_rank(
     frontier: &mut BucketedFrontier,
     cdf_handle: ClusterCdfHandle<'_>,
+    level: u8,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     // Only prune when top-k is full. Use the worst distance in top-k
@@ -1182,7 +1253,19 @@ fn prune_with_best_rank(
     // closest candidate exceeds this threshold cannot contribute to top-k.
     if let Some(threshold) = state.best_results.admission_threshold() {
         let threshold_rank = rank_fast(threshold, cdf_handle)?;
-        state.metrics.rank_pruned_count += frontier.prune_complete_counted(threshold_rank);
+        let pruned = frontier.prune_complete_counted(threshold_rank);
+        state.metrics.rank_pruned_count += pruned;
+        if pruned > 0 {
+            trace!(
+                phase = "prune",
+                level,
+                threshold_distance = threshold,
+                threshold_rank,
+                pruned,
+                frontier_size = frontier.len(),
+                "dfrr pruned complete buckets"
+            );
+        }
     }
 
     Ok(())
@@ -1213,7 +1296,8 @@ fn run_exhaustion_guard(
                 continue;
             }
             let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
-            if should_skip_bq1(bq1_hamming, state)? {
+            let bq1_decision = apply_bq1_decision(bq1_hamming, state)?;
+            if bq1_decision == Bq1Decision::Skipped {
                 continue;
             }
 
@@ -1230,10 +1314,25 @@ fn run_exhaustion_guard(
             frontier.push_with_rank(neighbor, distance, rank);
             state.best_results.insert(neighbor, distance);
             seeded += 1;
+            trace!(
+                phase = "reseed",
+                level,
+                node = neighbor.as_u32(),
+                hamming = bq1_hamming.unwrap_or_default(),
+                bq1 = ?bq1_decision,
+                distance,
+                rank,
+                seeded,
+                "dfrr reseeded frontier candidate"
+            );
         }
 
         if seeded > 0 {
             state.metrics.re_seeds += 1;
+            trace!(
+                phase = "reseed",
+                level, seeded, "dfrr triggered exhaustion-guard reseed"
+            );
             run_secondary_expansion(
                 frontier,
                 layer,
@@ -1242,6 +1341,7 @@ fn run_exhaustion_guard(
                 query,
                 cdf_handle,
                 config,
+                level,
                 state,
             )?;
         }
@@ -1258,6 +1358,7 @@ fn run_secondary_expansion(
     query: &[f32],
     cdf_handle: ClusterCdfHandle<'_>,
     config: &DfrrLoopConfig,
+    level: u8,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     // Run secondary expansion with reduced budget.
@@ -1277,11 +1378,12 @@ fn run_secondary_expansion(
             vectors,
             binary_vectors,
             query,
+            level,
             &batch,
             cdf_handle,
             state,
         )?;
-        prune_with_best_rank(frontier, cdf_handle, state)?;
+        prune_with_best_rank(frontier, cdf_handle, level, state)?;
     }
 
     Ok(())
@@ -1370,20 +1472,23 @@ const fn bq1_sampling_active(state: &SearchState) -> bool {
         && state.bq1_percentile_sampled < state.bq1_percentile_assist_sample_count
 }
 
-fn should_skip_bq1(hamming: Option<usize>, state: &mut SearchState) -> Result<bool, SearchError> {
+fn apply_bq1_decision(
+    hamming: Option<usize>,
+    state: &mut SearchState,
+) -> Result<Bq1Decision, SearchError> {
     let Some(hamming) = hamming else {
-        return Ok(false);
+        return Ok(Bq1Decision::NotApplicable);
     };
     state.metrics.hamming_considered += 1;
 
     if bq1_sampling_active(state) {
         state.metrics.hamming_kept += 1;
-        return Ok(false);
+        return Ok(Bq1Decision::SamplingBypass);
     }
 
     let Some(max_hamming) = state.bq1_max_hamming else {
         state.metrics.hamming_kept += 1;
-        return Ok(false);
+        return Ok(Bq1Decision::Disabled);
     };
     let max_hamming = usize::try_from(max_hamming).map_err(|_| SearchError::CapacityOverflow {
         context: "bq1 max hamming conversion",
@@ -1391,10 +1496,10 @@ fn should_skip_bq1(hamming: Option<usize>, state: &mut SearchState) -> Result<bo
     })?;
     if hamming > max_hamming {
         state.metrics.hamming_skipped += 1;
-        return Ok(true);
+        return Ok(Bq1Decision::Skipped);
     }
     state.metrics.hamming_kept += 1;
-    Ok(false)
+    Ok(Bq1Decision::Kept)
 }
 
 fn record_bq1_percentile_observation(
@@ -1440,8 +1545,18 @@ fn record_bq1_percentile_observation(
         _ => hamming_u32,
     };
     if state.bq1_max_hamming != Some(next_cutoff) {
+        let previous = state.bq1_max_hamming;
         state.bq1_max_hamming = Some(next_cutoff);
         state.metrics.bq1_percentile_cutoff_updates += 1;
+        trace!(
+            phase = "bq1_percentile_update",
+            sampled_hamming = hamming_u32,
+            rank,
+            target_rank,
+            previous_cutoff = previous.unwrap_or(base_cutoff),
+            next_cutoff,
+            "dfrr updated bq1 cutoff from percentile assist"
+        );
     }
 
     Ok(())
@@ -2018,7 +2133,10 @@ mod tests {
     fn bq1_sampling_bypasses_skip_before_sample_budget_is_used() {
         let mut state = make_bq1_assist_state();
         assert!(bq1_sampling_active(&state));
-        assert!(!should_skip_bq1(Some(999), &mut state).unwrap());
+        assert_eq!(
+            apply_bq1_decision(Some(999), &mut state).unwrap(),
+            Bq1Decision::SamplingBypass
+        );
         assert_eq!(state.metrics.hamming_considered, 1);
         assert_eq!(state.metrics.hamming_kept, 1);
         assert_eq!(state.metrics.hamming_skipped, 0);
