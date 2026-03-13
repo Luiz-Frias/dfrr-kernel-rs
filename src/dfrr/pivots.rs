@@ -21,6 +21,7 @@ use crate::vectors::VectorStore;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use tracing::trace;
 
 /// Configuration for pivot selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +149,18 @@ pub fn choose_pivots(
         }
     }
 
+    trace!(
+        phase = "pivot_candidates",
+        level,
+        enterpoint = enterpoint.as_u32(),
+        candidate_count = candidates.len(),
+        candidates = ?candidates
+            .iter()
+            .map(|candidate| (candidate.node.as_u32(), candidate.distance))
+            .collect::<Vec<_>>(),
+        "dfrr collected raw pivot candidates"
+    );
+
     // Sort: distance ascending, then node id ascending (deterministic).
     candidates.sort_by(|a, b| {
         OrderedFloat(a.distance)
@@ -155,12 +168,30 @@ pub fn choose_pivots(
             .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
     });
 
+    trace!(
+        phase = "pivot_candidates_sorted",
+        level,
+        candidate_count = candidates.len(),
+        candidates = ?candidates
+            .iter()
+            .map(|candidate| (candidate.node.as_u32(), candidate.distance))
+            .collect::<Vec<_>>(),
+        "dfrr sorted pivot candidates"
+    );
+
     // Take up to pivot_count.
     let pivots: Vec<NodeId> = candidates
         .iter()
         .take(config.pivot_count)
         .map(|c| c.node)
         .collect();
+
+    trace!(
+        phase = "pivot_selection",
+        level,
+        pivots = ?pivots.iter().map(|node| node.as_u32()).collect::<Vec<_>>(),
+        "dfrr selected pivots"
+    );
 
     Ok(pivots)
 }

@@ -672,6 +672,12 @@ impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
             .rank_index
             .resolve_cluster_for_query(self.query, self.rank_strategy)
             .map_err(rank_index_to_search_error)?;
+        trace!(
+            phase = "query_cluster",
+            cluster_id = query_cluster.as_u32(),
+            rank_strategy = ?self.rank_strategy,
+            "dfrr resolved query cluster"
+        );
         Ok(SearchPlanBuilder {
             graph: self.graph,
             vectors: self.vectors,
@@ -720,6 +726,13 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 value: level_count,
             }
         })?;
+        let top_level_entrypoint = self.graph.entrypoint_for_level(top_level);
+        trace!(
+            phase = "top_level_entrypoint",
+            level = top_level,
+            entrypoint = top_level_entrypoint.map(NodeId::as_u32),
+            "dfrr resolved top-level entrypoint"
+        );
 
         let pivots = choose_pivots(
             self.query,
