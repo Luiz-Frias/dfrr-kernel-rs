@@ -298,11 +298,15 @@ struct SearchState {
     visited: BitVec,
     best_results: BestCandidates,
     metrics: DfrrSearchMetrics,
+    query_dimension: usize,
     scratch: Vec<f32>,
     query_norm_sq: f32,
     query_binary: Vec<u64>,
     bq1_base_max_hamming: Option<u32>,
     bq1_max_hamming: Option<u32>,
+    bq1_base_max_weighted: Option<f32>,
+    bq1_max_weighted: Option<f32>,
+    bq1_query_word_weights: Vec<f32>,
     bq1_percentile_assist_sample_count: usize,
     bq1_percentile_assist_target_rank: Option<f32>,
     bq1_percentile_sampled: usize,
@@ -317,6 +321,12 @@ enum Bq1Decision {
     Disabled,
     Skipped,
     Kept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Bq1Distance {
+    raw: usize,
+    weighted: f32,
 }
 
 /// Deterministic candidate key (distance, then node id).
@@ -743,26 +753,42 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         )
         .map_err(pivot_to_search_error)?;
 
-        let (query_binary, bq1_max_hamming) = if let Some(threshold) = self.config.bq1_threshold {
-            let query_word_count = bq1_query_word_count(self.query.len(), self.binary_vectors)?;
-            let mut query_binary = vec![0_u64; query_word_count];
-            quantize_query_to_binary(self.query, &mut query_binary)
-                .map_err(map_bq1_quantize_error)?;
-            let max_hamming = compute_max_hamming(threshold.value(), self.query.len())?;
-            (query_binary, Some(max_hamming))
-        } else {
-            (Vec::new(), None)
-        };
+        let (query_binary, bq1_max_hamming, bq1_max_weighted, bq1_query_word_weights) =
+            if let Some(threshold) = self.config.bq1_threshold {
+                let query_word_count = bq1_query_word_count(self.query.len(), self.binary_vectors)?;
+                let mut query_binary = vec![0_u64; query_word_count];
+                quantize_query_to_binary(self.query, &mut query_binary)
+                    .map_err(map_bq1_quantize_error)?;
+                let max_hamming = compute_max_hamming(threshold.value(), self.query.len())?;
+                let query_word_weights = build_query_word_weights(self.query, query_word_count);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "query dimension is bounded by practical embedding sizes in this branch"
+                )]
+                let weighted_cutoff = threshold.value() * self.query.len() as f32;
+                (
+                    query_binary,
+                    Some(max_hamming),
+                    Some(weighted_cutoff),
+                    query_word_weights,
+                )
+            } else {
+                (Vec::new(), None, None, Vec::new())
+            };
 
         let state = SearchState {
             visited: BitVec::new(self.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
+            query_dimension: self.query.len(),
             scratch: vec![0.0_f32; self.vectors.dimension()],
             query_norm_sq: self.query_norm_sq,
             query_binary,
             bq1_base_max_hamming: bq1_max_hamming,
             bq1_max_hamming,
+            bq1_base_max_weighted: bq1_max_weighted,
+            bq1_max_weighted,
+            bq1_query_word_weights,
             bq1_percentile_assist_sample_count: self.config.bq1_percentile_assist_sample_count,
             bq1_percentile_assist_target_rank: self
                 .config
@@ -1208,14 +1234,14 @@ fn expand_batch_neighbors(
                 continue;
             }
             let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
-            let bq1_decision = apply_bq1_decision(bq1_hamming, state)?;
+            let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
                 trace!(
                     phase = "candidate",
                     level,
                     source = entry.node.as_u32(),
                     node = neighbor.as_u32(),
-                    hamming = bq1_hamming.unwrap_or_default(),
+                    hamming = bq1_hamming.map_or(0, |distance| distance.raw),
                     decision = "bq1_skip",
                     "dfrr skipped candidate via bq1"
                 );
@@ -1240,7 +1266,7 @@ fn expand_batch_neighbors(
                 level,
                 source = entry.node.as_u32(),
                 node = neighbor.as_u32(),
-                hamming = bq1_hamming.unwrap_or_default(),
+                hamming = bq1_hamming.map_or(0, |distance| distance.raw),
                 bq1 = ?bq1_decision,
                 distance,
                 rank,
@@ -1309,7 +1335,7 @@ fn run_exhaustion_guard(
                 continue;
             }
             let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
-            let bq1_decision = apply_bq1_decision(bq1_hamming, state)?;
+            let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
                 continue;
             }
@@ -1331,7 +1357,7 @@ fn run_exhaustion_guard(
                 phase = "reseed",
                 level,
                 node = neighbor.as_u32(),
-                hamming = bq1_hamming.unwrap_or_default(),
+                hamming = bq1_hamming.map_or(0, |distance| distance.raw),
                 bq1 = ?bq1_decision,
                 distance,
                 rank,
@@ -1463,7 +1489,7 @@ fn compute_bq1_hamming(
     binary_vectors: Option<&BinaryVectors>,
     node: NodeId,
     state: &SearchState,
-) -> Result<Option<usize>, SearchError> {
+) -> Result<Option<Bq1Distance>, SearchError> {
     if state.bq1_max_hamming.is_none() {
         return Ok(None);
     }
@@ -1474,8 +1500,70 @@ fn compute_bq1_hamming(
         return Ok(None);
     }
 
-    let hamming = binary_vectors.hamming_distance(node, &state.query_binary)?;
-    Ok(Some(hamming))
+    let raw = binary_vectors.hamming_distance(node, &state.query_binary)?;
+    let weighted = compute_weighted_hamming(binary_vectors, node, &state.query_binary, state)?;
+    Ok(Some(Bq1Distance { raw, weighted }))
+}
+
+fn compute_weighted_hamming(
+    binary_vectors: &BinaryVectors,
+    node: NodeId,
+    query_binary: &[u64],
+    state: &SearchState,
+) -> Result<f32, SearchError> {
+    let stored = binary_vectors.binary_slice(node)?;
+    let remainder = state.query_dimension % BINARY_WORD_BITS;
+    let last_word_mask = if remainder == 0 {
+        u64::MAX
+    } else {
+        (1_u64 << remainder) - 1
+    };
+    let mut weighted = 0.0_f32;
+
+    for (word_index, (&left, &right)) in stored.iter().zip(query_binary.iter()).enumerate() {
+        let xor = if word_index + 1 == query_binary.len() {
+            (left ^ right) & last_word_mask
+        } else {
+            left ^ right
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "word mismatches are bounded by 64 bits in this branch"
+        )]
+        let mismatches = xor.count_ones() as f32;
+        let weight = state
+            .bq1_query_word_weights
+            .get(word_index)
+            .copied()
+            .unwrap_or(1.0);
+        weighted += mismatches * weight;
+    }
+
+    Ok(weighted)
+}
+
+fn build_query_word_weights(query: &[f32], word_count: usize) -> Vec<f32> {
+    if word_count == 0 {
+        return Vec::new();
+    }
+    let mut weights = vec![0.0_f32; word_count];
+    for (index, value) in query.iter().enumerate() {
+        if let Some(weight) = weights.get_mut(index / BINARY_WORD_BITS) {
+            *weight += value.abs();
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "word count is bounded by embedding dimension / 64 in this branch"
+    )]
+    let mean = weights.iter().sum::<f32>() / word_count as f32;
+    if mean <= f32::EPSILON {
+        return vec![1.0_f32; word_count];
+    }
+    weights
+        .into_iter()
+        .map(|weight| (weight / mean).clamp(0.5, 1.5))
+        .collect()
 }
 
 const fn bq1_sampling_active(state: &SearchState) -> bool {
@@ -1485,38 +1573,31 @@ const fn bq1_sampling_active(state: &SearchState) -> bool {
         && state.bq1_percentile_sampled < state.bq1_percentile_assist_sample_count
 }
 
-fn apply_bq1_decision(
-    hamming: Option<usize>,
-    state: &mut SearchState,
-) -> Result<Bq1Decision, SearchError> {
+fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> Bq1Decision {
     let Some(hamming) = hamming else {
-        return Ok(Bq1Decision::NotApplicable);
+        return Bq1Decision::NotApplicable;
     };
     state.metrics.hamming_considered += 1;
 
     if bq1_sampling_active(state) {
         state.metrics.hamming_kept += 1;
-        return Ok(Bq1Decision::SamplingBypass);
+        return Bq1Decision::SamplingBypass;
     }
 
-    let Some(max_hamming) = state.bq1_max_hamming else {
+    let Some(max_weighted) = state.bq1_max_weighted else {
         state.metrics.hamming_kept += 1;
-        return Ok(Bq1Decision::Disabled);
+        return Bq1Decision::Disabled;
     };
-    let max_hamming = usize::try_from(max_hamming).map_err(|_| SearchError::CapacityOverflow {
-        context: "bq1 max hamming conversion",
-        value: state.query_binary.len(),
-    })?;
-    if hamming > max_hamming {
+    if hamming.weighted > max_weighted {
         state.metrics.hamming_skipped += 1;
-        return Ok(Bq1Decision::Skipped);
+        return Bq1Decision::Skipped;
     }
     state.metrics.hamming_kept += 1;
-    Ok(Bq1Decision::Kept)
+    Bq1Decision::Kept
 }
 
 fn record_bq1_percentile_observation(
-    hamming: Option<usize>,
+    hamming: Option<Bq1Distance>,
     distance: f32,
     cdf_handle: ClusterCdfHandle<'_>,
     state: &mut SearchState,
@@ -1545,28 +1626,36 @@ fn record_bq1_percentile_observation(
     let Some(base_cutoff) = state.bq1_base_max_hamming else {
         return Ok(());
     };
-    let hamming_u32 = u32::try_from(hamming).map_err(|_| SearchError::CapacityOverflow {
+    let hamming_u32 = u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
         context: "bq1 sampled hamming conversion",
-        value: hamming,
+        value: hamming.raw,
     })?;
     if hamming_u32 <= base_cutoff {
         return Ok(());
     }
 
-    let next_cutoff = match state.bq1_max_hamming {
-        Some(current) if current > base_cutoff => current.min(hamming_u32),
-        _ => hamming_u32,
+    let Some(base_weighted) = state.bq1_base_max_weighted else {
+        return Ok(());
     };
-    if state.bq1_max_hamming != Some(next_cutoff) {
-        let previous = state.bq1_max_hamming;
-        state.bq1_max_hamming = Some(next_cutoff);
+    if hamming.weighted <= base_weighted {
+        return Ok(());
+    }
+
+    let next_cutoff = match state.bq1_max_weighted {
+        Some(current) if current > base_weighted => current.min(hamming.weighted),
+        _ => hamming.weighted,
+    };
+    if state.bq1_max_weighted != Some(next_cutoff) {
+        let previous = state.bq1_max_weighted;
+        state.bq1_max_weighted = Some(next_cutoff);
         state.metrics.bq1_percentile_cutoff_updates += 1;
         trace!(
             phase = "bq1_percentile_update",
             sampled_hamming = hamming_u32,
+            sampled_weighted = hamming.weighted,
             rank,
             target_rank,
-            previous_cutoff = previous.unwrap_or(base_cutoff),
+            previous_cutoff = previous.unwrap_or(base_weighted),
             next_cutoff,
             "dfrr updated bq1 cutoff from percentile assist"
         );
@@ -2130,11 +2219,15 @@ mod tests {
             visited: BitVec::new(4),
             best_results: BestCandidates::new(4),
             metrics: DfrrSearchMetrics::default(),
+            query_dimension: 64,
             scratch: Vec::new(),
             query_norm_sq: 1.0,
             query_binary: vec![0_u64],
             bq1_base_max_hamming: Some(1),
             bq1_max_hamming: Some(1),
+            bq1_base_max_weighted: Some(1.0),
+            bq1_max_weighted: Some(1.0),
+            bq1_query_word_weights: vec![1.0],
             bq1_percentile_assist_sample_count: 2,
             bq1_percentile_assist_target_rank: Some(0.5),
             bq1_percentile_sampled: 0,
@@ -2147,7 +2240,13 @@ mod tests {
         let mut state = make_bq1_assist_state();
         assert!(bq1_sampling_active(&state));
         assert_eq!(
-            apply_bq1_decision(Some(999), &mut state).unwrap(),
+            apply_bq1_decision(
+                Some(Bq1Distance {
+                    raw: 999,
+                    weighted: 999.0,
+                }),
+                &mut state
+            ),
             Bq1Decision::SamplingBypass
         );
         assert_eq!(state.metrics.hamming_considered, 1);
@@ -2161,10 +2260,28 @@ mod tests {
         let cdf = rank_index.cluster_cdf(c0).unwrap();
         let mut state = make_bq1_assist_state();
 
-        record_bq1_percentile_observation(Some(6), 0.0, cdf, &mut state).unwrap();
-        assert_eq!(state.bq1_max_hamming, Some(6));
-        record_bq1_percentile_observation(Some(4), 0.0, cdf, &mut state).unwrap();
-        assert_eq!(state.bq1_max_hamming, Some(4));
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.0,
+            cdf,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.bq1_max_weighted, Some(6.0));
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 4,
+                weighted: 4.0,
+            }),
+            0.0,
+            cdf,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.bq1_max_weighted, Some(4.0));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 2);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 2);
     }
@@ -2175,12 +2292,44 @@ mod tests {
         let cdf = rank_index.cluster_cdf(c0).unwrap();
         let mut state = make_bq1_assist_state();
 
-        record_bq1_percentile_observation(Some(8), 1.0, cdf, &mut state).unwrap();
-        record_bq1_percentile_observation(Some(9), 1.0, cdf, &mut state).unwrap();
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 8,
+                weighted: 8.0,
+            }),
+            1.0,
+            cdf,
+            &mut state,
+        )
+        .unwrap();
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 9,
+                weighted: 9.0,
+            }),
+            1.0,
+            cdf,
+            &mut state,
+        )
+        .unwrap();
 
-        assert_eq!(state.bq1_max_hamming, Some(1));
+        assert_eq!(state.bq1_max_weighted, Some(1.0));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 0);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 0);
+    }
+
+    #[test]
+    fn query_word_weights_follow_query_signal_strength() {
+        let weights = build_query_word_weights(
+            &[2.0_f32; 64]
+                .into_iter()
+                .chain([0.5_f32; 64])
+                .collect::<Vec<_>>()
+                .as_slice(),
+            2,
+        );
+        assert_eq!(weights.len(), 2);
+        assert!(weights[0] > weights[1]);
     }
 
     // P07.M2.06 — empty/zero-vectors search yields default (zero) metrics
