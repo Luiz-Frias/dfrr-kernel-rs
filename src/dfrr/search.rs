@@ -329,6 +329,9 @@ struct Bq1Distance {
     weighted: f32,
 }
 
+const BQ1_ALPHA_RATIO: f32 = 0.60;
+const BQ1_BETA_RANK_PENALTY: f32 = 0.08;
+
 /// Deterministic candidate key (distance, then node id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateKey {
@@ -1258,7 +1261,9 @@ fn expand_batch_neighbors(
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
 
-            let rank = rank_fast(distance, cdf_handle)?;
+            let base_rank = rank_fast(distance, cdf_handle)?;
+            let penalty = rank_penalty_from_bq1(bq1_hamming, state);
+            let rank = (base_rank + penalty).clamp(0.0, 1.0);
             frontier.push_with_rank(neighbor, distance, rank);
             state.best_results.insert(neighbor, distance);
             trace!(
@@ -1269,6 +1274,8 @@ fn expand_batch_neighbors(
                 hamming = bq1_hamming.map_or(0, |distance| distance.raw),
                 bq1 = ?bq1_decision,
                 distance,
+                base_rank,
+                penalty,
                 rank,
                 frontier_size = frontier.len(),
                 "dfrr admitted candidate"
@@ -1349,7 +1356,9 @@ fn run_exhaustion_guard(
             )?;
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
-            let rank = rank_fast(distance, cdf_handle)?;
+            let base_rank = rank_fast(distance, cdf_handle)?;
+            let penalty = rank_penalty_from_bq1(bq1_hamming, state);
+            let rank = (base_rank + penalty).clamp(0.0, 1.0);
             frontier.push_with_rank(neighbor, distance, rank);
             state.best_results.insert(neighbor, distance);
             seeded += 1;
@@ -1360,6 +1369,8 @@ fn run_exhaustion_guard(
                 hamming = bq1_hamming.map_or(0, |distance| distance.raw),
                 bq1 = ?bq1_decision,
                 distance,
+                base_rank,
+                penalty,
                 rank,
                 seeded,
                 "dfrr reseeded frontier candidate"
@@ -1594,6 +1605,24 @@ fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> 
     }
     state.metrics.hamming_kept += 1;
     Bq1Decision::Kept
+}
+
+fn rank_penalty_from_bq1(hamming: Option<Bq1Distance>, state: &SearchState) -> f32 {
+    let Some(hamming) = hamming else {
+        return 0.0;
+    };
+    let Some(max_weighted) = state.bq1_max_weighted else {
+        return 0.0;
+    };
+    if max_weighted <= f32::EPSILON {
+        return 0.0;
+    }
+    let ratio = hamming.weighted / max_weighted;
+    if ratio <= BQ1_ALPHA_RATIO {
+        0.0
+    } else {
+        BQ1_BETA_RANK_PENALTY
+    }
 }
 
 fn record_bq1_percentile_observation(
@@ -2252,6 +2281,31 @@ mod tests {
         assert_eq!(state.metrics.hamming_considered, 1);
         assert_eq!(state.metrics.hamming_kept, 1);
         assert_eq!(state.metrics.hamming_skipped, 0);
+    }
+
+    #[test]
+    fn bq1_rank_penalty_only_applies_to_high_ratio_kept_candidates() {
+        let state = make_bq1_assist_state();
+        assert_eq!(
+            rank_penalty_from_bq1(
+                Some(Bq1Distance {
+                    raw: 1,
+                    weighted: 0.5,
+                }),
+                &state
+            ),
+            0.0
+        );
+        assert_eq!(
+            rank_penalty_from_bq1(
+                Some(Bq1Distance {
+                    raw: 1,
+                    weighted: 0.8,
+                }),
+                &state
+            ),
+            BQ1_BETA_RANK_PENALTY
+        );
     }
 
     #[test]
