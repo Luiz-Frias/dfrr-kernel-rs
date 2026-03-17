@@ -92,6 +92,21 @@ pub struct FrontierEntry {
     pub rank: f32,
     /// Raw distance (preserved for tie-breaking and `best_true` tracking).
     pub raw_distance: f32,
+    /// Within-bucket quality lane used to prioritize pulls.
+    pub quality: FrontierQuality,
+}
+
+/// Within-bucket priority lane for frontier entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum FrontierQuality {
+    /// Strong binary agreement — pulled first inside a bucket.
+    Alpha = 0,
+    /// Medium agreement — kept in the bucket, but behind alpha entries.
+    Beta = 1,
+    /// No BQ1-derived quality signal available.
+    #[default]
+    Unclassified = 2,
 }
 
 /// Heap-backed storage for one frontier bucket.
@@ -130,6 +145,7 @@ impl FrontierBucket {
 /// Heap entry for deterministic per-bucket ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrontierHeapEntry {
+    quality: FrontierQuality,
     rank: OrderedFloat<f32>,
     node: NodeId,
     raw_distance: OrderedFloat<f32>,
@@ -137,8 +153,15 @@ struct FrontierHeapEntry {
 }
 
 impl FrontierHeapEntry {
-    const fn new(node: NodeId, rank: f32, raw_distance: f32, generation: u64) -> Self {
+    const fn new(
+        node: NodeId,
+        rank: f32,
+        raw_distance: f32,
+        quality: FrontierQuality,
+        generation: u64,
+    ) -> Self {
         Self {
+            quality,
             rank: OrderedFloat(rank),
             node,
             raw_distance: OrderedFloat(raw_distance),
@@ -151,14 +174,16 @@ impl FrontierHeapEntry {
             node: self.node,
             rank: self.rank.into_inner(),
             raw_distance: self.raw_distance.into_inner(),
+            quality: self.quality,
         }
     }
 }
 
 impl Ord for FrontierHeapEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.rank
-            .cmp(&other.rank)
+        self.quality
+            .cmp(&other.quality)
+            .then_with(|| self.rank.cmp(&other.rank))
             .then_with(|| self.node.cmp(&other.node))
             .then_with(|| self.raw_distance.cmp(&other.raw_distance))
             .then_with(|| self.generation.cmp(&other.generation))
@@ -176,6 +201,7 @@ impl PartialOrd for FrontierHeapEntry {
 struct FrontierSlot {
     bucket_idx: usize,
     generation: u64,
+    quality: FrontierQuality,
     rank: OrderedFloat<f32>,
     raw_distance: OrderedFloat<f32>,
 }
@@ -185,7 +211,7 @@ struct FrontierSlot {
 pub struct BucketedFrontier {
     /// Configuration.
     config: FrontierConfig,
-    /// Buckets: each is a min-heap ordered by rank, then node id.
+    /// Buckets: each is a min-heap ordered by quality lane, then rank, then node id.
     buckets: Vec<FrontierBucket>,
     /// Whether each bucket is marked complete.
     complete: Vec<bool>,
@@ -240,6 +266,17 @@ impl BucketedFrontier {
     ///
     /// Useful when the rank has already been computed or when testing.
     pub fn push_with_rank(&mut self, node: NodeId, raw_distance: f32, rank: f32) {
+        self.push_with_rank_and_quality(node, raw_distance, rank, FrontierQuality::Unclassified);
+    }
+
+    /// Push a candidate with a precomputed rank and quality lane.
+    pub fn push_with_rank_and_quality(
+        &mut self,
+        node: NodeId,
+        raw_distance: f32,
+        rank: f32,
+        quality: FrontierQuality,
+    ) {
         use std::collections::hash_map::Entry;
 
         let bucket_idx = self.rank_to_bucket(rank);
@@ -253,8 +290,11 @@ impl BucketedFrontier {
         match self.slots.entry(node) {
             Entry::Occupied(mut occ) => {
                 let existing = occ.get();
-                let improves = rank_ord < existing.rank
-                    || (rank_ord == existing.rank && distance_ord < existing.raw_distance);
+                let improves = quality < existing.quality
+                    || (quality == existing.quality
+                        && (rank_ord < existing.rank
+                            || (rank_ord == existing.rank
+                                && distance_ord < existing.raw_distance)));
                 if !improves {
                     return;
                 }
@@ -273,6 +313,7 @@ impl BucketedFrontier {
                 *occ.get_mut() = FrontierSlot {
                     bucket_idx,
                     generation,
+                    quality,
                     rank: rank_ord,
                     raw_distance: distance_ord,
                 };
@@ -282,6 +323,7 @@ impl BucketedFrontier {
                         node,
                         rank,
                         raw_distance,
+                        quality,
                         generation,
                     ));
                     bucket.live_len += 1;
@@ -297,6 +339,7 @@ impl BucketedFrontier {
                 vac.insert(FrontierSlot {
                     bucket_idx,
                     generation,
+                    quality,
                     rank: rank_ord,
                     raw_distance: distance_ord,
                 });
@@ -306,6 +349,7 @@ impl BucketedFrontier {
                         node,
                         rank,
                         raw_distance,
+                        quality,
                         generation,
                     ));
                     bucket.live_len += 1;
@@ -439,6 +483,7 @@ impl BucketedFrontier {
             && slot.generation == entry.generation
         {
             slot.bucket_idx = bucket_idx;
+            slot.quality = entry.quality;
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             bucket.push_heap_entry(entry);
@@ -782,12 +827,13 @@ impl BucketedFrontier {
         }
 
         // Collect entries before mutating buckets (avoids borrow conflict).
-        let slot_snapshot: Vec<(NodeId, f32, f32, u64)> = self
+        let slot_snapshot: Vec<(NodeId, FrontierQuality, f32, f32, u64)> = self
             .slots
             .iter()
             .map(|(&node, slot)| {
                 (
                     node,
+                    slot.quality,
                     slot.rank.into_inner(),
                     slot.raw_distance.into_inner(),
                     slot.generation,
@@ -795,7 +841,7 @@ impl BucketedFrontier {
             })
             .collect();
 
-        for (node, rank, raw_distance, generation) in &slot_snapshot {
+        for (node, quality, rank, raw_distance, generation) in &slot_snapshot {
             let new_bucket_idx = self.rank_to_bucket_with_boundaries(*rank);
             if let Some(slot) = self.slots.get_mut(node) {
                 slot.bucket_idx = new_bucket_idx;
@@ -805,6 +851,7 @@ impl BucketedFrontier {
                     *node,
                     *rank,
                     *raw_distance,
+                    *quality,
                     *generation,
                 ));
                 bucket.live_len += 1;
@@ -1083,6 +1130,24 @@ mod tests {
             "frontier must keep newest/best entry only"
         );
         assert!(frontier.is_empty());
+    }
+
+    #[test]
+    fn pull_small_prefers_alpha_inside_the_same_bucket() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, FrontierQuality::Beta);
+        frontier.push_with_rank_and_quality(make_node(2), 0.25, 0.11, FrontierQuality::Alpha);
+
+        let pulled = frontier.pull_small(2);
+        let nodes: Vec<u32> = pulled.iter().map(|entry| entry.node.as_u32()).collect();
+        let qualities: Vec<FrontierQuality> = pulled.iter().map(|entry| entry.quality).collect();
+
+        assert_eq!(nodes, vec![2, 1], "alpha should be pulled before beta");
+        assert_eq!(
+            qualities,
+            vec![FrontierQuality::Alpha, FrontierQuality::Beta]
+        );
     }
 
     #[test]
@@ -1437,7 +1502,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn heap_entry(rank: f32, node_id: u32) -> FrontierHeapEntry {
-        FrontierHeapEntry::new(make_node(node_id), rank, rank, 1)
+        FrontierHeapEntry::new(
+            make_node(node_id),
+            rank,
+            rank,
+            FrontierQuality::Unclassified,
+            1,
+        )
     }
 
     #[test]

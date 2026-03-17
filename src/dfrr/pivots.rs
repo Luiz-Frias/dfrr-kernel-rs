@@ -453,16 +453,19 @@ mod tests {
                 node: make_node(3),
                 rank: 0.8,
                 raw_distance: 0.5,
+                quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
                 node: make_node(1),
                 rank: 0.2,
                 raw_distance: 0.1,
+                quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
                 node: make_node(0),
                 rank: 0.1,
                 raw_distance: 0.05,
+                quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
         ];
 
@@ -486,16 +489,19 @@ mod tests {
                 node: make_node(0),
                 rank: 0.1,
                 raw_distance: 0.05,
+                quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
                 node: make_node(0),
                 rank: 0.2,
                 raw_distance: 0.06,
+                quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
                 node: make_node(1),
                 rank: 0.3,
                 raw_distance: 0.2,
+                quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
         ];
 

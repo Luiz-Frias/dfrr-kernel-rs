@@ -23,7 +23,7 @@
 
 use crate::config::EfSearch;
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
-use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry};
+use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{ClusterCdfHandle, ClusterId, QueryRankStrategy, RankIndex};
 use crate::errors::{
@@ -331,7 +331,6 @@ struct Bq1Distance {
 }
 
 const BQ1_ALPHA_RATIO: f32 = 0.60;
-const BQ1_BETA_RANK_PENALTY: f32 = 0.008;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
 
@@ -1055,6 +1054,7 @@ fn search_level(
             node: candidate.node(),
             rank: rank_fast(candidate.distance(), cdf_handle)?,
             raw_distance: candidate.distance(),
+            quality: FrontierQuality::Unclassified,
         });
     }
 
@@ -1267,9 +1267,8 @@ fn expand_batch_neighbors(
             record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
 
             let base_rank = rank_fast(distance, cdf_handle)?;
-            let penalty = rank_penalty_from_bq1(bq1_hamming, state);
-            let rank = (base_rank + penalty).clamp(0.0, 1.0);
-            frontier.push_with_rank(neighbor, distance, rank);
+            let quality = frontier_quality_from_bq1(bq1_hamming, state);
+            frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
             state.best_results.insert(neighbor, distance);
             trace!(
                 phase = "candidate",
@@ -1281,8 +1280,8 @@ fn expand_batch_neighbors(
                 distance,
                 base_rank,
                 alpha_weighted = state.bq1_alpha_weighted.unwrap_or_default(),
-                penalty,
-                rank,
+                quality = ?quality,
+                rank = base_rank,
                 frontier_size = frontier.len(),
                 "dfrr admitted candidate"
             );
@@ -1363,9 +1362,8 @@ fn run_exhaustion_guard(
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
             let base_rank = rank_fast(distance, cdf_handle)?;
-            let penalty = rank_penalty_from_bq1(bq1_hamming, state);
-            let rank = (base_rank + penalty).clamp(0.0, 1.0);
-            frontier.push_with_rank(neighbor, distance, rank);
+            let quality = frontier_quality_from_bq1(bq1_hamming, state);
+            frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
             state.best_results.insert(neighbor, distance);
             seeded += 1;
             trace!(
@@ -1377,8 +1375,8 @@ fn run_exhaustion_guard(
                 distance,
                 base_rank,
                 alpha_weighted = state.bq1_alpha_weighted.unwrap_or_default(),
-                penalty,
-                rank,
+                quality = ?quality,
+                rank = base_rank,
                 seeded,
                 "dfrr reseeded frontier candidate"
             );
@@ -1639,23 +1637,26 @@ fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> 
     Bq1Decision::Kept
 }
 
-fn rank_penalty_from_bq1(hamming: Option<Bq1Distance>, state: &SearchState) -> f32 {
+fn frontier_quality_from_bq1(
+    hamming: Option<Bq1Distance>,
+    state: &SearchState,
+) -> FrontierQuality {
     let Some(hamming) = hamming else {
-        return 0.0;
+        return FrontierQuality::Unclassified;
     };
     if bq1_sampling_active(state) {
-        return 0.0;
+        return FrontierQuality::Unclassified;
     }
     let Some(alpha_weighted) = state.bq1_alpha_weighted else {
-        return 0.0;
+        return FrontierQuality::Unclassified;
     };
     if alpha_weighted <= f32::EPSILON {
-        return 0.0;
+        return FrontierQuality::Unclassified;
     }
     if hamming.weighted <= alpha_weighted {
-        0.0
+        FrontierQuality::Alpha
     } else {
-        BQ1_BETA_RANK_PENALTY
+        FrontierQuality::Beta
     }
 }
 
@@ -2346,42 +2347,42 @@ mod tests {
     }
 
     #[test]
-    fn bq1_rank_penalty_only_applies_to_high_ratio_kept_candidates() {
+    fn bq1_quality_lane_only_marks_high_ratio_kept_candidates_as_beta() {
         let state = make_bq1_penalty_state();
         assert_eq!(
-            rank_penalty_from_bq1(
+            frontier_quality_from_bq1(
                 Some(Bq1Distance {
                     raw: 1,
                     weighted: 0.5,
                 }),
                 &state
             ),
-            0.0
+            FrontierQuality::Alpha
         );
         assert_eq!(
-            rank_penalty_from_bq1(
+            frontier_quality_from_bq1(
                 Some(Bq1Distance {
                     raw: 1,
                     weighted: 0.8,
                 }),
                 &state
             ),
-            BQ1_BETA_RANK_PENALTY
+            FrontierQuality::Beta
         );
     }
 
     #[test]
-    fn bq1_rank_penalty_is_disabled_while_sampling_is_active() {
+    fn bq1_quality_lane_is_unclassified_while_sampling_is_active() {
         let state = make_bq1_assist_state();
         assert_eq!(
-            rank_penalty_from_bq1(
+            frontier_quality_from_bq1(
                 Some(Bq1Distance {
                     raw: 1,
                     weighted: 0.9,
                 }),
                 &state
             ),
-            0.0
+            FrontierQuality::Unclassified
         );
     }
 
