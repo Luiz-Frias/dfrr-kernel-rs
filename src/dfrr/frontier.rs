@@ -102,11 +102,11 @@ pub struct FrontierEntry {
 pub enum FrontierQuality {
     /// Strong binary agreement — pulled first inside a bucket.
     Alpha = 0,
-    /// Medium agreement — kept in the bucket, but behind alpha entries.
-    Beta = 1,
-    /// No BQ1-derived quality signal available.
+    /// No BQ1-derived quality signal available; treated as soft-alpha fallback.
     #[default]
-    Unclassified = 2,
+    Unclassified = 1,
+    /// Medium agreement — kept in the bucket, but behind alpha entries.
+    Beta = 2,
 }
 
 /// Heap-backed storage for one frontier bucket.
@@ -1147,6 +1147,29 @@ mod tests {
         assert_eq!(
             qualities,
             vec![FrontierQuality::Alpha, FrontierQuality::Beta]
+        );
+    }
+
+    #[test]
+    fn pull_small_prefers_unclassified_before_beta_inside_the_same_bucket() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, FrontierQuality::Beta);
+        frontier.push_with_rank_and_quality(
+            make_node(2),
+            0.25,
+            0.11,
+            FrontierQuality::Unclassified,
+        );
+
+        let pulled = frontier.pull_small(2);
+        let nodes: Vec<u32> = pulled.iter().map(|entry| entry.node.as_u32()).collect();
+        let qualities: Vec<FrontierQuality> = pulled.iter().map(|entry| entry.quality).collect();
+
+        assert_eq!(nodes, vec![2, 1], "unclassified should beat beta");
+        assert_eq!(
+            qualities,
+            vec![FrontierQuality::Unclassified, FrontierQuality::Beta]
         );
     }
 

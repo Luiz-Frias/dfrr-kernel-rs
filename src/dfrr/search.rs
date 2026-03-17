@@ -331,6 +331,7 @@ struct Bq1Distance {
 }
 
 const BQ1_ALPHA_RATIO: f32 = 0.60;
+const BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO: f32 = 0.05;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
 
@@ -1650,7 +1651,17 @@ fn frontier_quality_from_bq1(
     let Some(alpha_weighted) = state.bq1_alpha_weighted else {
         return FrontierQuality::Unclassified;
     };
+    let Some(base_weighted) = state.bq1_base_max_weighted else {
+        return FrontierQuality::Unclassified;
+    };
     if alpha_weighted <= f32::EPSILON {
+        return FrontierQuality::Unclassified;
+    }
+    let alpha_delta = base_weighted - alpha_weighted;
+    if alpha_delta <= f32::EPSILON {
+        return FrontierQuality::Unclassified;
+    }
+    if (alpha_delta / base_weighted.max(f32::EPSILON)) < BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO {
         return FrontierQuality::Unclassified;
     }
     if hamming.weighted <= alpha_weighted {
@@ -2379,6 +2390,23 @@ mod tests {
                 Some(Bq1Distance {
                     raw: 1,
                     weighted: 0.9,
+                }),
+                &state
+            ),
+            FrontierQuality::Unclassified
+        );
+    }
+
+    #[test]
+    fn bq1_quality_lane_requires_meaningful_alpha_movement() {
+        let mut state = make_bq1_penalty_state();
+        state.bq1_base_max_weighted = Some(1.0);
+        state.bq1_alpha_weighted = Some(0.97);
+        assert_eq!(
+            frontier_quality_from_bq1(
+                Some(Bq1Distance {
+                    raw: 1,
+                    weighted: 0.8,
                 }),
                 &state
             ),
