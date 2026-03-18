@@ -151,11 +151,12 @@ pub struct DfrrLoopConfig {
     #[serde(default)]
     pub bq1_threshold: Option<Bq1Threshold>,
     /// Number of early BQ1 candidates to sample without skipping so the query
-    /// can learn a local admission cutoff (default: 0 = disabled).
+    /// can learn a local admission cutoff (default: `0` = auto when BQ1 is
+    /// active; otherwise disabled).
     #[serde(default)]
     pub bq1_percentile_assist_sample_count: usize,
     /// Percentile-rank target used to mark sampled candidates as "good" for
-    /// learning a query-local BQ1 cutoff (default: disabled).
+    /// learning a query-local BQ1 cutoff (default: auto when BQ1 is active).
     #[serde(default)]
     pub bq1_percentile_assist_target_rank: Option<Bq1Threshold>,
 }
@@ -1638,10 +1639,7 @@ fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> 
     Bq1Decision::Kept
 }
 
-fn frontier_quality_from_bq1(
-    hamming: Option<Bq1Distance>,
-    state: &SearchState,
-) -> FrontierQuality {
+fn frontier_quality_from_bq1(hamming: Option<Bq1Distance>, state: &SearchState) -> FrontierQuality {
     let Some(hamming) = hamming else {
         return FrontierQuality::Unclassified;
     };
@@ -2286,6 +2284,9 @@ mod tests {
 
         let loop_config = DfrrLoopConfig {
             bq1_threshold: Some(Bq1Threshold::try_from(0.0).unwrap_or_else(|e| panic!("{e}"))),
+            // Keep one warm-up sample so this test reaches the actual skip path
+            // after the adaptive percentile assist engages.
+            bq1_percentile_assist_sample_count: 1,
             ..DfrrLoopConfig::default()
         };
         let result = dfrr_search_with_strategy(

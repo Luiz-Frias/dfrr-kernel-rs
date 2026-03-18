@@ -19,8 +19,8 @@
 use semantic_code_adapters::{OnnxEmbedding, OnnxEmbeddingConfig, TreeSitterSplitter};
 use semantic_code_dfrr_hnsw::{
     ClusterAssignment, ClusterId, DfrrConfig, DfrrLoopConfig, DfrrSearchConfig, FlatGraph,
-    Float32Vectors, FrontierConfig, NodeId, PivotConfig, QueryCentroid, QueryRankStrategy,
-    RankIndex, SearchResult, StoredVectorSlice, VectorStore, build_graph,
+    Float32Vectors, FrontierConfig, MaxIterations, NodeId, PivotConfig, QueryCentroid,
+    QueryRankStrategy, RankIndex, SearchResult, StoredVectorSlice, VectorStore, build_graph,
     dfrr_search_with_strategy, search_with_stats,
 };
 use semantic_code_domain::Language;
@@ -920,8 +920,8 @@ fn run_sweep_config(
             pivot_count: sweep.pivot_count,
             ..PivotConfig::default()
         },
-        max_iterations: sweep.max_iterations,
-        ef_search: sweep.ef_search,
+        max_iterations: MaxIterations::new_unchecked(sweep.max_iterations),
+        ef_search: semantic_code_dfrr_hnsw::EfSearch::new_unchecked(sweep.ef_search),
         ..DfrrLoopConfig::default()
     };
 
@@ -973,6 +973,7 @@ fn run_sweep_config(
         let dfrr_static = dfrr_search_with_strategy(
             &graph,
             vectors_store,
+            None,
             query,
             top_k,
             rank_index,
@@ -1003,6 +1004,7 @@ fn run_sweep_config(
         let dfrr_query_aware = dfrr_search_with_strategy(
             &graph,
             vectors_store,
+            None,
             query,
             top_k,
             rank_index,
@@ -1059,6 +1061,7 @@ fn run_sweep_config(
                 let result = dfrr_search_with_strategy(
                     &graph,
                     vectors_store,
+                    None,
                     q,
                     top_k,
                     rank_index,
@@ -1075,6 +1078,7 @@ fn run_sweep_config(
             let result = dfrr_search_with_strategy(
                 &graph,
                 vectors_store,
+                None,
                 q,
                 top_k,
                 rank_index,
