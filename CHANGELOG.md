@@ -5,6 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-03-19
+
+### Breaking Changes
+- `FrontierEntry` now includes a `quality: FrontierQuality` field; direct struct-literal initializers must set the new field.
+- `DfrrLoopConfig::bq1_percentile_assist_sample_count` changed from `usize` to `Option<usize>` — `None` auto-defaults to 16 samples when BQ1 is active, `Some(0)` explicitly disables, `Some(n)` sets an explicit count. Existing serialized configs with `0` deserialize as `Some(0)` (disabled), preserving v0.3.0 behavior.
+- Frontier ordering within a bucket now prioritizes by quality lane (Alpha > Unclassified > Beta) before rank, which can change result ordering for the same inputs.
+
+### Added
+- `FrontierQuality` enum (Alpha / Unclassified / Beta) for within-bucket priority lanes based on BQ1 agreement strength.
+- Adaptive alpha threshold that learns from sampled good candidates during the percentile-assist warm-up phase, then classifies later candidates into quality lanes.
+- `BucketedFrontier::push_with_rank_and_quality()` for inserting candidates with an explicit quality lane.
+- `FrontierQuality` is now re-exported from the crate root alongside `FrontierEntry`.
+- New tests: quality-lane ordering, explicit `Some(0)` disable, meaningful alpha movement guard.
+
+### Changed
+- Percentile-assist auto-defaults when BQ1 is active: `None` sample count resolves to 16 and target rank to 0.25, removing the need for explicit configuration in the common case.
+- Frontier deduplication now considers quality lane when deciding whether a re-insertion improves on the existing entry.
+- Trace events for admitted candidates now include `alpha_weighted` and `quality` fields.
+
+### Migration Notes
+- If you construct `FrontierEntry` directly, add `quality: FrontierQuality::Unclassified` (or use the appropriate lane).
+- If you set `bq1_percentile_assist_sample_count: 0` in code, change to `Some(0)` to preserve the "disabled" semantics. Configs deserialized from JSON/TOML are handled automatically.
+- If you relied on exact result ordering within a frontier bucket, note that quality-lane priority now takes precedence over rank within the same bucket.
+
+[0.4.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.3.0...v0.4.0
+
 ## [0.3.0] - 2026-03-18
 
 ### Breaking Changes
