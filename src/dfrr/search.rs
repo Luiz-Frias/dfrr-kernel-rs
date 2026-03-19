@@ -151,10 +151,14 @@ pub struct DfrrLoopConfig {
     #[serde(default)]
     pub bq1_threshold: Option<Bq1Threshold>,
     /// Number of early BQ1 candidates to sample without skipping so the query
-    /// can learn a local admission cutoff (default: `0` = auto when BQ1 is
-    /// active; otherwise disabled).
+    /// can learn a local admission cutoff.
+    ///
+    /// - `None` (default): auto — uses 16 samples when BQ1 is active, disabled
+    ///   otherwise.
+    /// - `Some(0)`: explicitly disabled even when BQ1 is active.
+    /// - `Some(n)`: explicit sample count.
     #[serde(default)]
-    pub bq1_percentile_assist_sample_count: usize,
+    pub bq1_percentile_assist_sample_count: Option<usize>,
     /// Percentile-rank target used to mark sampled candidates as "good" for
     /// learning a query-local BQ1 cutoff (default: auto when BQ1 is active).
     #[serde(default)]
@@ -174,7 +178,7 @@ impl Default for DfrrLoopConfig {
             ef_search: EfSearch::DEFAULT,
             enable_exhaustion_guard: true,
             bq1_threshold: None,
-            bq1_percentile_assist_sample_count: 0,
+            bq1_percentile_assist_sample_count: None,
             bq1_percentile_assist_target_rank: None,
         }
     }
@@ -1591,10 +1595,10 @@ const fn resolve_bq1_percentile_assist_sample_count(
     if bq1_max_weighted.is_none() {
         return 0;
     }
-    if config.bq1_percentile_assist_sample_count > 0 {
-        return config.bq1_percentile_assist_sample_count;
+    match config.bq1_percentile_assist_sample_count {
+        Some(n) => n,
+        None => BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT,
     }
-    BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT
 }
 
 fn resolve_bq1_percentile_assist_target_rank(
@@ -2020,7 +2024,7 @@ mod tests {
         assert_eq!(config.max_iterations.value(), 256);
         assert_eq!(config.ef_search.value(), 50);
         assert_eq!(config.bq1_threshold, None);
-        assert_eq!(config.bq1_percentile_assist_sample_count, 0);
+        assert_eq!(config.bq1_percentile_assist_sample_count, None);
         assert_eq!(config.bq1_percentile_assist_target_rank, None);
     }
 
@@ -2286,7 +2290,7 @@ mod tests {
             bq1_threshold: Some(Bq1Threshold::try_from(0.0).unwrap_or_else(|e| panic!("{e}"))),
             // Keep one warm-up sample so this test reaches the actual skip path
             // after the adaptive percentile assist engages.
-            bq1_percentile_assist_sample_count: 1,
+            bq1_percentile_assist_sample_count: Some(1),
             ..DfrrLoopConfig::default()
         };
         let result = dfrr_search_with_strategy(
@@ -2502,7 +2506,7 @@ mod tests {
     fn bq1_respects_explicit_percentile_assist_config_when_provided() {
         let config = DfrrLoopConfig {
             bq1_threshold: Some(Bq1Threshold::try_from(0.45).unwrap_or_else(|e| panic!("{e}"))),
-            bq1_percentile_assist_sample_count: 8,
+            bq1_percentile_assist_sample_count: Some(8),
             bq1_percentile_assist_target_rank: Some(
                 Bq1Threshold::try_from(0.3).unwrap_or_else(|e| panic!("{e}")),
             ),
@@ -2515,6 +2519,19 @@ mod tests {
         assert_eq!(
             resolve_bq1_percentile_assist_target_rank(config, Some(10.0)),
             Some(0.3)
+        );
+    }
+
+    #[test]
+    fn bq1_some_zero_explicitly_disables_percentile_assist() {
+        let config = DfrrLoopConfig {
+            bq1_threshold: Some(Bq1Threshold::try_from(0.45).unwrap_or_else(|e| panic!("{e}"))),
+            bq1_percentile_assist_sample_count: Some(0),
+            ..DfrrLoopConfig::default()
+        };
+        assert_eq!(
+            resolve_bq1_percentile_assist_sample_count(config, Some(10.0)),
+            0
         );
     }
 
