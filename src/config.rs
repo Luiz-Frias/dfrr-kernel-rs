@@ -233,18 +233,91 @@ pub enum QueryRankStrategyKind {
     },
 }
 
+/// Algorithm used for centroid selection and refinement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusteringAlgorithm {
+    /// Evenly-spaced stride-based centroid selection (legacy).
+    ///
+    /// Deterministic but geometry-unaware: centroids are picked at fixed
+    /// intervals of the insertion order, which has no relationship to the
+    /// embedding space. Preserved for backward compatibility and regression
+    /// testing.
+    Stride,
+    /// K-means++ initialization with spherical Lloyd's refinement.
+    ///
+    /// Selects initial centroids via D²-weighted probability sampling, then
+    /// refines with 3 iterations of spherical k-means (assign → mean →
+    /// L2-normalize). Fully deterministic with a fixed seed.
+    #[default]
+    KMeansPlusPlus,
+    // Future: Carriere-Cazals lookahead seeding (arXiv:2506.21291).
+    //
+    // After k-means++ initialization and before Lloyd's refinement, a
+    // local-search phase tentatively swaps each centroid with a random
+    // candidate and keeps the swap if the total D² objective decreases.
+    // ~6x faster than Multi-Swap k-means++ in the seeding phase, but
+    // marginal gain at k=8. See `build_kmeans_pp_centroids` for the
+    // hook point where the swap logic would be inserted.
+    //
+    // CarriereCazals,
+}
+
 /// Configuration for clustering during DFRR state initialization.
 ///
+/// Soft constraint on cluster size balance during Lloyd's refinement.
+///
+/// Prevents degenerate clusters where one cluster captures most vectors,
+/// which would produce noisy CDFs in small clusters and degrade rank-based
+/// pruning quality.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BalanceConstraint {
+    /// Maximum allowed ratio of actual to ideal cluster size.
+    ///
+    /// Ideal size is `n / k` (uniform). A ratio of `2.0` means no cluster
+    /// can exceed `2 × (n / k)` vectors after redistribution. Must be `>= 1.0`.
+    pub max_imbalance_ratio: f32,
+}
+
+impl Default for BalanceConstraint {
+    fn default() -> Self {
+        Self {
+            max_imbalance_ratio: 2.0,
+        }
+    }
+}
+
 /// Controls how vectors are partitioned into clusters for rank-based
 /// frontier pruning. More clusters give finer-grained distance distributions
 /// but need enough members per cluster for meaningful CDFs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusteringConfig {
     /// Number of clusters to create (clamped to vector count if larger).
     pub cluster_count: ClusterCount,
     /// Strategy for resolving query clusters at search time.
     pub query_strategy: QueryRankStrategyKind,
+    /// Algorithm for centroid selection and refinement.
+    pub algorithm: ClusteringAlgorithm,
+    /// Soft balance constraint for cluster sizes during Lloyd's refinement.
+    ///
+    /// When `Some`, limits any cluster to at most `max_imbalance_ratio` times
+    /// the ideal uniform size. `None` disables the constraint.
+    #[serde(default = "default_balance_constraint")]
+    pub balance_constraint: Option<BalanceConstraint>,
+}
+
+/// Serde default for `balance_constraint` — returns `Some(default)`.
+///
+/// Clippy flags this as "unnecessarily wrapped by Option" because we always
+/// return `Some`, but serde requires the return type to match the field type.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde(default) requires fn signature to match the field type Option<BalanceConstraint>"
+)]
+fn default_balance_constraint() -> Option<BalanceConstraint> {
+    Some(BalanceConstraint::default())
 }
 
 impl Default for ClusteringConfig {
@@ -252,6 +325,8 @@ impl Default for ClusteringConfig {
         Self {
             cluster_count: ClusterCount::DEFAULT,
             query_strategy: QueryRankStrategyKind::default(),
+            algorithm: ClusteringAlgorithm::default(),
+            balance_constraint: default_balance_constraint(),
         }
     }
 }

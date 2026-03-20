@@ -444,9 +444,11 @@ fn build_dfrr_state(
     })?;
 
     // Build rank index with real clustering for distance-based rank distributions.
-    let clustered = crate::dfrr::clustering::build_clustered_rank_index(
+    let clustered = crate::dfrr::clustering::build_clustered_rank_index_with_algorithm(
         &vectors,
         config.clustering.cluster_count.value(),
+        config.clustering.algorithm,
+        config.clustering.balance_constraint,
     )
     .map_err(|error| {
         ErrorEnvelope::invariant(

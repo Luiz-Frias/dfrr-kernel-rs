@@ -43,6 +43,33 @@ pub(super) fn cosine_distance_from_components(
     1.0 - cosine
 }
 
+/// Compute cosine distance with both norms precomputed.
+///
+/// Unlike [`cosine_distance_from_components`] which recomputes the vector
+/// norm on every call, this variant takes a precomputed `vector_norm_sq`.
+/// Use this in hot loops where the same vectors (e.g., centroids) are
+/// compared against many queries — precompute their norms once, then pass
+/// them in.
+pub(super) fn cosine_distance_precomputed(
+    query: &[f32],
+    query_norm_sq: f32,
+    vector: &[f32],
+    vector_norm_sq: f32,
+) -> f32 {
+    if vector_norm_sq <= 0.0 {
+        return 1.0;
+    }
+
+    let dot = crate::accelerate::dot_f32(query, vector);
+    let denom = (query_norm_sq * vector_norm_sq).sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return 1.0;
+    }
+
+    let cosine = (dot / denom).clamp(-1.0, 1.0);
+    1.0 - cosine
+}
+
 /// Compute cosine distance between a query vector and a stored node vector.
 pub(super) fn cosine_distance_for_node(
     query: &[f32],
@@ -137,5 +164,29 @@ mod tests {
             .unwrap_or_else(|error| panic!("distance: {error:?}"));
 
         assert!((distance - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn precomputed_matches_standard_on_varied_inputs() {
+        let test_cases: Vec<(Vec<f32>, Vec<f32>)> = vec![
+            (vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]),  // orthogonal
+            (vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0]),  // identical
+            (vec![1.0, 0.0, 0.0], vec![-1.0, 0.0, 0.0]), // opposite
+            (vec![0.6, 0.8, 0.0], vec![0.8, 0.6, 0.0]),  // close
+            (vec![0.1, 0.2, 0.3], vec![0.4, 0.5, 0.6]),  // arbitrary
+        ];
+
+        for (query, vector) in &test_cases {
+            let q_norm_sq: f32 = query.iter().map(|v| v * v).sum();
+            let v_norm_sq: f32 = vector.iter().map(|v| v * v).sum();
+
+            let standard = cosine_distance_from_components(query, q_norm_sq, vector);
+            let precomputed = cosine_distance_precomputed(query, q_norm_sq, vector, v_norm_sq);
+
+            assert!(
+                (standard - precomputed).abs() < 1e-7,
+                "standard={standard} vs precomputed={precomputed} for q={query:?} v={vector:?}"
+            );
+        }
     }
 }
