@@ -233,6 +233,26 @@ pub enum QueryRankStrategyKind {
     },
 }
 
+/// Algorithm used for centroid selection and refinement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusteringAlgorithm {
+    /// Evenly-spaced stride-based centroid selection (legacy).
+    ///
+    /// Deterministic but geometry-unaware: centroids are picked at fixed
+    /// intervals of the insertion order, which has no relationship to the
+    /// embedding space. Preserved for backward compatibility and regression
+    /// testing.
+    Stride,
+    /// K-means++ initialization with spherical Lloyd's refinement.
+    ///
+    /// Selects initial centroids via D²-weighted probability sampling, then
+    /// refines with 3 iterations of spherical k-means (assign → mean →
+    /// L2-normalize). Fully deterministic with a fixed seed.
+    #[default]
+    KMeansPlusPlus,
+}
+
 /// Configuration for clustering during DFRR state initialization.
 ///
 /// Controls how vectors are partitioned into clusters for rank-based
@@ -245,6 +265,8 @@ pub struct ClusteringConfig {
     pub cluster_count: ClusterCount,
     /// Strategy for resolving query clusters at search time.
     pub query_strategy: QueryRankStrategyKind,
+    /// Algorithm for centroid selection and refinement.
+    pub algorithm: ClusteringAlgorithm,
 }
 
 impl Default for ClusteringConfig {
@@ -252,6 +274,7 @@ impl Default for ClusteringConfig {
         Self {
             cluster_count: ClusterCount::DEFAULT,
             query_strategy: QueryRankStrategyKind::default(),
+            algorithm: ClusteringAlgorithm::default(),
         }
     }
 }

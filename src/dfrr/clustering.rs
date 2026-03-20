@@ -1,26 +1,40 @@
-//! Stride-based vector clustering for DFRR rank-index initialization.
+//! Vector clustering for DFRR rank-index initialization.
 //!
-//! This module replaces the inert single-cluster assignment in `build_dfrr_state()`
-//! with real evenly-spaced centroid selection and nearest-centroid assignment.
+//! Two algorithms are available, selected by [`ClusteringAlgorithm`]:
 //!
-//! # Algorithm
+//! ## Stride (legacy)
 //!
-//! 1. **Centroid selection** (`build_stride_centroids`): Pick `count` evenly-spaced
-//!    vectors from the store. Stride spacing avoids randomness so results are fully
-//!    deterministic for a given dataset.
+//! 1. **Centroid selection** ([`build_stride_centroids`]): Pick `count` evenly-spaced
+//!    vectors from the store by index position. Deterministic but geometry-unaware.
 //!
-//! 2. **Assignment** (`assign_to_nearest_centroid`): For each vector, compute cosine
-//!    distance to every centroid and assign the nearest. This produces per-node
-//!    `ClusterAssignment` records consumed by `RankIndex::build`.
+//! ## K-means++ (default)
 //!
-//! 3. **All-in-one** (`build_clustered_rank_index`): Composes centroid selection,
-//!    assignment, rank-index build, and centroid registration into a single call.
+//! 1. **Centroid selection** ([`build_kmeans_pp_centroids`]): D²-weighted probability
+//!    sampling ensures centroids are maximally spread in cosine space.
+//!
+//! 2. **Refinement** ([`lloyd_refine_spherical`]): 3 iterations of spherical k-means
+//!    (assign → mean → L2-normalize) to adjust boundaries to Voronoi cells.
+//!
+//! ## Common pipeline
+//!
+//! 3. **Assignment** ([`assign_to_nearest_centroid`]): Cosine distance to every centroid.
+//!
+//! 4. **All-in-one** ([`build_clustered_rank_index`]): Composes the full pipeline.
 
+use crate::build::{DEFAULT_LEVEL_SEED, splitmix64};
+use crate::config::ClusteringAlgorithm;
 use crate::dfrr::distance::cosine_distance_from_components;
 use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryCentroid, RankIndex};
 use crate::errors::ClusteringError;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
+
+/// Seed for k-means++ centroid selection, derived from the graph-level seed
+/// to ensure independence while remaining fully deterministic.
+const CLUSTERING_SEED: u64 = splitmix64(DEFAULT_LEVEL_SEED ^ 0xC1A5_7E4D_BEEF_CAFE);
+
+/// Number of spherical Lloyd's refinement iterations.
+const LLOYD_ITERATIONS: usize = 3;
 
 /// Result of a complete clustered rank-index build.
 #[derive(Debug)]
@@ -68,6 +82,252 @@ pub fn build_stride_centroids(
     }
 
     Ok(centroids)
+}
+
+/// Select `count` centroids via k-means++ D²-weighted probability sampling.
+///
+/// The first centroid is chosen by seeded random index. Each subsequent
+/// centroid is selected with probability proportional to the squared cosine
+/// distance from that vector to its nearest existing centroid, ensuring
+/// centroids are maximally spread in embedding space.
+///
+/// Fully deterministic: uses [`splitmix64`] seeded with [`CLUSTERING_SEED`].
+///
+/// # Errors
+///
+/// - [`ClusteringError::EmptyVectorStore`] if the store has no vectors.
+/// - [`ClusteringError::InvalidClusterCount`] if `count == 0`.
+/// - [`ClusteringError::VectorStore`] on dequantization failure.
+pub fn build_kmeans_pp_centroids(
+    vectors: &impl VectorStore,
+    count: usize,
+) -> Result<Vec<Vec<f32>>, ClusteringError> {
+    if vectors.is_empty() {
+        return Err(ClusteringError::EmptyVectorStore);
+    }
+    if count == 0 {
+        return Err(ClusteringError::InvalidClusterCount { count: 0 });
+    }
+
+    let n = vectors.len();
+    let dim = vectors.dimension();
+    let effective_count = count.min(n).max(1);
+
+    let mut rng_state = CLUSTERING_SEED;
+    let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(effective_count);
+    let mut scratch = vec![0.0_f32; dim];
+
+    // First centroid: seeded random index.
+    rng_state = splitmix64(rng_state);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rng_state % n fits in usize: n = vectors.len() which is already a usize"
+    )]
+    let first_idx = (rng_state as usize) % n;
+    let first_node = NodeId::try_from_usize(first_idx)?;
+    vectors.dequantize_into(first_node, &mut scratch)?;
+    centroids.push(scratch.clone());
+
+    if effective_count == 1 {
+        return Ok(centroids);
+    }
+
+    // D²(x) = squared cosine distance from x to its nearest existing centroid.
+    // Initialize with distances to the first centroid.
+    let mut min_distances = vec![f32::INFINITY; n];
+    let mut query_scratch = vec![0.0_f32; dim];
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "effective_count >= 1 and we just pushed the first centroid, so index 0 is valid"
+    )]
+    update_min_distances(
+        vectors,
+        &centroids[0],
+        &mut min_distances,
+        &mut query_scratch,
+    )?;
+
+    // Select remaining centroids via D²-weighted sampling.
+    for _ in 1..effective_count {
+        // Build prefix sum of D² weights.
+        let total_weight: f64 = min_distances.iter().map(|&d| f64::from(d)).sum();
+        if total_weight <= 0.0 {
+            // All vectors are identical to existing centroids — duplicate a centroid.
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "effective_count >= 1 guarantees centroids[0] exists; we only enter this loop after the first centroid is pushed"
+            )]
+            centroids.push(centroids[0].clone());
+            continue;
+        }
+
+        // Sample from the D² distribution.
+        rng_state = splitmix64(rng_state);
+        let threshold = rng_to_f64(rng_state) * total_weight;
+        let selected = select_by_cumulative_weight(&min_distances, threshold);
+
+        let node = NodeId::try_from_usize(selected)?;
+        vectors.dequantize_into(node, &mut scratch)?;
+        centroids.push(scratch.clone());
+
+        // Update min_distances with the new centroid.
+        update_min_distances(
+            vectors,
+            centroids.last().unwrap_or(&scratch),
+            &mut min_distances,
+            &mut query_scratch,
+        )?;
+    }
+
+    Ok(centroids)
+}
+
+/// Update the per-vector minimum squared distance given a new centroid.
+fn update_min_distances(
+    vectors: &impl VectorStore,
+    centroid: &[f32],
+    min_distances: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), ClusteringError> {
+    for (idx, min_dist) in min_distances.iter_mut().enumerate() {
+        let node = NodeId::try_from_usize(idx)?;
+        vectors.dequantize_into(node, scratch)?;
+        let norm_sq: f32 = scratch.iter().map(|v| v * v).sum();
+        let dist = cosine_distance_from_components(scratch, norm_sq, centroid);
+        // Use squared distance for D²-weighting (distance is already in [0, 2]).
+        let dist_sq = dist * dist;
+        if dist_sq < *min_dist {
+            *min_dist = dist_sq;
+        }
+    }
+    Ok(())
+}
+
+/// Convert a `splitmix64` output to a uniform `f64` in `[0.0, 1.0)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "intentional: top 53 bits of u64 fit exactly in f64 mantissa; 1_u64 << 53 is a power-of-two constant well within f64 range"
+)]
+fn rng_to_f64(state: u64) -> f64 {
+    // Use the top 53 bits for full f64 mantissa precision.
+    (state >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
+}
+
+/// Select an index by scanning a cumulative weight distribution.
+///
+/// Returns the first index `i` where the prefix sum of `weights[0..=i]`
+/// exceeds `threshold`.
+fn select_by_cumulative_weight(weights: &[f32], threshold: f64) -> usize {
+    let mut cumulative = 0.0_f64;
+    for (i, &w) in weights.iter().enumerate() {
+        cumulative += f64::from(w);
+        if cumulative > threshold {
+            return i;
+        }
+    }
+    // Fallback: last element (rounding edge case).
+    weights.len().saturating_sub(1)
+}
+
+/// Refine centroids using spherical k-means (Lloyd's algorithm with
+/// L2-normalization).
+///
+/// For each iteration:
+/// 1. Assign every vector to its nearest centroid (cosine distance).
+/// 2. Recompute each centroid as the component-wise mean of its assigned vectors.
+/// 3. L2-normalize the centroid back to the unit sphere.
+///
+/// Empty clusters (no vectors assigned) preserve their previous centroid.
+///
+/// # Errors
+///
+/// - [`ClusteringError::VectorStore`] on dequantization failure.
+/// - [`ClusteringError::NodeId`] on node ID conversion failure.
+pub fn lloyd_refine_spherical(
+    vectors: &impl VectorStore,
+    centroids: &mut [Vec<f32>],
+    iterations: usize,
+) -> Result<(), ClusteringError> {
+    if centroids.is_empty() || vectors.is_empty() {
+        return Ok(());
+    }
+
+    let dim = vectors.dimension();
+    let k = centroids.len();
+    let mut scratch = vec![0.0_f32; dim];
+
+    for _iter in 0..iterations {
+        // Accumulators: sum of assigned vectors per cluster + count.
+        let mut sums: Vec<Vec<f32>> = vec![vec![0.0_f32; dim]; k];
+        let mut counts: Vec<usize> = vec![0; k];
+
+        // Assignment pass: each vector → nearest centroid.
+        for idx in 0..vectors.len() {
+            let node = NodeId::try_from_usize(idx)?;
+            vectors.dequantize_into(node, &mut scratch)?;
+
+            let norm_sq: f32 = scratch.iter().map(|v| v * v).sum();
+            let mut best_cluster = 0_usize;
+            let mut best_dist = f32::INFINITY;
+
+            for (ci, centroid) in centroids.iter().enumerate() {
+                let dist = cosine_distance_from_components(&scratch, norm_sq, centroid);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_cluster = ci;
+                }
+            }
+
+            // Accumulate into the winning cluster's sum.
+            // SAFETY: best_cluster is the result of enumerate() over centroids (len == k),
+            // and sums/counts are both allocated with length k.
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "best_cluster < k == sums.len() == counts.len(); assigned by enumerate() over centroids"
+            )]
+            for (s, &v) in sums[best_cluster].iter_mut().zip(scratch.iter()) {
+                *s += v;
+            }
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "best_cluster < k == counts.len(); assigned by enumerate() over centroids"
+            )]
+            {
+                counts[best_cluster] += 1;
+            }
+        }
+
+        // Update pass: mean → L2-normalize.
+        // ci comes from enumerate() over centroids (len == k); counts and sums both have len == k.
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "ci < k == counts.len() == sums.len(); produced by enumerate() over centroids"
+        )]
+        for (ci, centroid) in centroids.iter_mut().enumerate() {
+            if counts[ci] == 0 {
+                // Empty cluster: preserve previous centroid.
+                continue;
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "cluster counts are far below f32 precision limits for typical datasets"
+            )]
+            let count_f32 = counts[ci] as f32;
+            for (c, &s) in centroid.iter_mut().zip(sums[ci].iter()) {
+                *c = s / count_f32;
+            }
+            // L2-normalize to project back onto the unit sphere.
+            let norm_sq: f32 = centroid.iter().map(|v| v * v).sum();
+            let norm = norm_sq.sqrt();
+            if norm > 1e-12 {
+                for c in centroid.iter_mut() {
+                    *c /= norm;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Assign every vector in the store to its nearest centroid.
@@ -137,10 +397,10 @@ pub fn assign_to_nearest_centroid(
     Ok(assignments)
 }
 
-/// Build a complete clustered rank index in one step.
+/// Build a complete clustered rank index in one step (stride algorithm).
 ///
-/// Composes: stride centroid selection -> nearest-centroid assignment ->
-/// `RankIndex::build` -> `set_cluster_centroids`.
+/// Composes: stride centroid selection → nearest-centroid assignment →
+/// `RankIndex::build` → `set_cluster_centroids`.
 ///
 /// # Errors
 ///
@@ -151,6 +411,48 @@ pub fn build_clustered_rank_index(
     count: usize,
 ) -> Result<ClusteredRankResult, ClusteringError> {
     let centroids = build_stride_centroids(vectors, count)?;
+    finalize_rank_index(vectors, centroids)
+}
+
+/// Build a complete clustered rank index using k-means++ with Lloyd's refinement.
+///
+/// Composes: k-means++ centroid selection → spherical Lloyd's refinement →
+/// nearest-centroid assignment → `RankIndex::build` → `set_cluster_centroids`.
+///
+/// # Errors
+///
+/// Propagates errors from centroid selection, refinement, assignment,
+/// rank-index build, and centroid registration.
+pub fn build_kmeans_clustered_rank_index(
+    vectors: &impl VectorStore,
+    count: usize,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    let mut centroids = build_kmeans_pp_centroids(vectors, count)?;
+    lloyd_refine_spherical(vectors, &mut centroids, LLOYD_ITERATIONS)?;
+    finalize_rank_index(vectors, centroids)
+}
+
+/// Build a clustered rank index using the specified algorithm.
+///
+/// Dispatches to [`build_clustered_rank_index`] (stride) or
+/// [`build_kmeans_clustered_rank_index`] (k-means++) based on the algorithm.
+pub fn build_clustered_rank_index_with_algorithm(
+    vectors: &impl VectorStore,
+    count: usize,
+    algorithm: ClusteringAlgorithm,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    match algorithm {
+        ClusteringAlgorithm::Stride => build_clustered_rank_index(vectors, count),
+        ClusteringAlgorithm::KMeansPlusPlus => build_kmeans_clustered_rank_index(vectors, count),
+    }
+}
+
+/// Shared finalization: assign vectors to centroids, build rank index,
+/// register centroids for query routing.
+fn finalize_rank_index(
+    vectors: &impl VectorStore,
+    centroids: Vec<Vec<f32>>,
+) -> Result<ClusteredRankResult, ClusteringError> {
     let assignments = assign_to_nearest_centroid(vectors, &centroids)?;
 
     let mut rank_index = RankIndex::build(&assignments)?;
@@ -427,5 +729,176 @@ mod tests {
             return values.to_vec();
         }
         values.iter().map(|v| v / norm).collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // K-means++ tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn kmeans_pp_centroid_count_matches_request() {
+        let vecs = generate_test_vectors(100, 16);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let centroids = build_kmeans_pp_centroids(&store, 8).unwrap();
+        assert_eq!(centroids.len(), 8);
+    }
+
+    #[test]
+    fn kmeans_pp_centroids_are_l2_normalized_after_lloyd() {
+        let vecs = generate_test_vectors(100, 16);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let mut centroids = build_kmeans_pp_centroids(&store, 4).unwrap();
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        lloyd_refine_spherical(&store, &mut centroids, 3).unwrap();
+
+        for centroid in &centroids {
+            let norm_sq: f32 = centroid.iter().map(|v| v * v).sum();
+            let norm = norm_sq.sqrt();
+            assert!(
+                (norm - 1.0).abs() < 0.01,
+                "centroid should be L2-normalized, got norm={norm}"
+            );
+        }
+    }
+
+    #[test]
+    fn kmeans_pp_deterministic_with_same_seed() {
+        let vecs = generate_test_vectors(50, 8);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let centroids_a = build_kmeans_pp_centroids(&store, 4).unwrap();
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let centroids_b = build_kmeans_pp_centroids(&store, 4).unwrap();
+
+        assert_eq!(
+            centroids_a, centroids_b,
+            "k-means++ must be deterministic with the same seed"
+        );
+    }
+
+    #[test]
+    fn kmeans_pp_no_duplicate_centroids() {
+        let vecs = generate_test_vectors(100, 16);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let centroids = build_kmeans_pp_centroids(&store, 8).unwrap();
+
+        // Pairwise cosine distance between centroids should be > 0.
+        // i and j are both drawn from 0..centroids.len(), so indexing is safe.
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "i and j are loop indices bounded by centroids.len()"
+        )]
+        for i in 0..centroids.len() {
+            for j in (i + 1)..centroids.len() {
+                let norm_sq_i: f32 = centroids[i].iter().map(|v| v * v).sum();
+                let dist = cosine_distance_from_components(&centroids[i], norm_sq_i, &centroids[j]);
+                assert!(
+                    dist > 0.0,
+                    "centroids {i} and {j} are duplicates (cosine distance = {dist})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kmeans_pp_single_vector_produces_single_centroid() {
+        let vecs = generate_test_vectors(1, 8);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let centroids = build_kmeans_pp_centroids(&store, 8).unwrap();
+        assert_eq!(centroids.len(), 1);
+    }
+
+    #[test]
+    fn kmeans_pp_more_clusters_than_vectors_clamps() {
+        let vecs = generate_test_vectors(3, 8);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let centroids = build_kmeans_pp_centroids(&store, 100).unwrap();
+        assert_eq!(centroids.len(), 3);
+    }
+
+    #[test]
+    fn lloyd_empty_cluster_preserves_centroid() {
+        // Create 4 vectors that form 2 tight clusters, then request 3 centroids.
+        // One centroid should end up empty after Lloyd's and be preserved.
+        let vecs = vec![
+            normalize(&[1.0, 0.0, 0.0, 0.0]),
+            normalize(&[0.95, 0.05, 0.0, 0.0]),
+            normalize(&[0.0, 0.0, 1.0, 0.0]),
+            normalize(&[0.0, 0.0, 0.95, 0.05]),
+        ];
+        let store = make_store(&vecs);
+
+        // Start with 3 centroids: two near the clusters, one far away.
+        let mut centroids = vec![
+            normalize(&[1.0, 0.0, 0.0, 0.0]),
+            normalize(&[0.0, 0.0, 1.0, 0.0]),
+            normalize(&[0.0, 1.0, 0.0, 0.0]), // No vectors near this
+        ];
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "centroids is a 3-element vec; index 2 is a known-valid constant"
+        )]
+        let original_orphan = centroids[2].clone();
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        lloyd_refine_spherical(&store, &mut centroids, 3).unwrap();
+
+        // The orphan centroid (index 2) should be preserved since no vectors
+        // are assigned to it.
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "centroids is a 3-element vec; index 2 is a known-valid constant"
+        )]
+        let refined_orphan = centroids[2].clone();
+        assert_eq!(
+            refined_orphan, original_orphan,
+            "empty cluster centroid should be preserved"
+        );
+    }
+
+    #[test]
+    fn kmeans_clustered_rank_index_end_to_end() {
+        let vecs = generate_test_vectors(100, 16);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let result = build_kmeans_clustered_rank_index(&store, 8).unwrap();
+        assert!(
+            result.effective_cluster_count > 0,
+            "should have at least one cluster"
+        );
+        assert_eq!(
+            result.rank_index.centroid_count(),
+            result.effective_cluster_count,
+            "centroid count should match effective cluster count"
+        );
+    }
+
+    #[test]
+    fn kmeans_vs_stride_produces_different_centroids() {
+        let vecs = generate_test_vectors(100, 16);
+        let store = make_store(&vecs);
+
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let stride_centroids = build_stride_centroids(&store, 4).unwrap();
+        #[allow(clippy::unwrap_used, reason = "test assertion")]
+        let kmeans_centroids = build_kmeans_pp_centroids(&store, 4).unwrap();
+
+        // They should produce different centroids (different algorithm).
+        assert_ne!(
+            stride_centroids, kmeans_centroids,
+            "k-means++ and stride should produce different centroids"
+        );
     }
 }
