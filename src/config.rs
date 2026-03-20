@@ -251,6 +251,16 @@ pub enum ClusteringAlgorithm {
     /// L2-normalize). Fully deterministic with a fixed seed.
     #[default]
     KMeansPlusPlus,
+    // Future: Carriere-Cazals lookahead seeding (arXiv:2506.21291).
+    //
+    // After k-means++ initialization and before Lloyd's refinement, a
+    // local-search phase tentatively swaps each centroid with a random
+    // candidate and keeps the swap if the total D² objective decreases.
+    // ~6x faster than Multi-Swap k-means++ in the seeding phase, but
+    // marginal gain at k=8. See `build_kmeans_pp_centroids` for the
+    // hook point where the swap logic would be inserted.
+    //
+    // CarriereCazals,
 }
 
 /// Configuration for clustering during DFRR state initialization.

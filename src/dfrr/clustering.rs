@@ -93,6 +93,14 @@ pub fn build_stride_centroids(
 ///
 /// Fully deterministic: uses [`splitmix64`] seeded with [`CLUSTERING_SEED`].
 ///
+/// # Future: Carriere-Cazals lookahead
+///
+/// After k-means++ selection and before Lloyd's refinement, a local-search
+/// phase could be inserted here: tentatively swap each centroid with a random
+/// candidate and keep the swap if the total D² objective decreases. This is
+/// the hook point for the Carriere-Cazals seeding strategy
+/// (`arXiv:2506.21291`). See [`ClusteringAlgorithm`] for notes.
+///
 /// # Errors
 ///
 /// - [`ClusteringError::EmptyVectorStore`] if the store has no vectors.
