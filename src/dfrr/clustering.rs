@@ -23,7 +23,7 @@
 
 use crate::build::{DEFAULT_LEVEL_SEED, splitmix64};
 use crate::config::{BalanceConstraint, ClusteringAlgorithm};
-use crate::dfrr::distance::cosine_distance_from_components;
+use crate::dfrr::distance::{cosine_distance_from_components, cosine_distance_precomputed};
 use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryCentroid, RankIndex};
 use crate::errors::ClusteringError;
 use crate::types::NodeId;
@@ -281,8 +281,13 @@ pub fn lloyd_refine_spherical_balanced(
     let mut scratch = vec![0.0_f32; dim];
 
     for _iter in 0..iterations {
+        // Precompute centroid norms for this iteration (centroids change each iter).
+        let centroid_norms_sq: Vec<f32> = centroids
+            .iter()
+            .map(|c| crate::accelerate::sum_squares_f32(c))
+            .collect();
+
         // Assignment pass: each vector → nearest centroid + second-best distance.
-        // We track assignments as (best_cluster, best_dist, second_best_dist) per vector.
         let mut assignments: Vec<(usize, f32, f32)> = Vec::with_capacity(n);
 
         for idx in 0..n {
@@ -294,8 +299,10 @@ pub fn lloyd_refine_spherical_balanced(
             let mut best_dist = f32::INFINITY;
             let mut second_best_dist = f32::INFINITY;
 
-            for (ci, centroid) in centroids.iter().enumerate() {
-                let dist = cosine_distance_from_components(&scratch, norm_sq, centroid);
+            for (ci, (centroid, &c_norm_sq)) in
+                centroids.iter().zip(centroid_norms_sq.iter()).enumerate()
+            {
+                let dist = cosine_distance_precomputed(&scratch, norm_sq, centroid, c_norm_sq);
                 if dist < best_dist {
                     second_best_dist = best_dist;
                     best_dist = dist;
@@ -495,6 +502,12 @@ pub fn assign_to_nearest_centroid(
         }
     }
 
+    // Precompute centroid norms once — avoids n×k redundant sum_squares_f32 calls.
+    let centroid_norms_sq: Vec<f32> = centroids
+        .iter()
+        .map(|c| crate::accelerate::sum_squares_f32(c))
+        .collect();
+
     let mut assignments = Vec::with_capacity(vectors.len());
     let mut scratch = vec![0.0_f32; dim];
 
@@ -502,14 +515,15 @@ pub fn assign_to_nearest_centroid(
         let node = NodeId::try_from_usize(idx)?;
         vectors.dequantize_into(node, &mut scratch)?;
 
-        // Precompute query norm for cosine_distance_from_components.
         let norm_sq: f32 = scratch.iter().map(|v| v * v).sum();
 
         let mut best_cluster_idx = 0_usize;
         let mut best_distance = f32::INFINITY;
 
-        for (centroid_idx, centroid) in centroids.iter().enumerate() {
-            let distance = cosine_distance_from_components(&scratch, norm_sq, centroid);
+        for (centroid_idx, (centroid, &c_norm_sq)) in
+            centroids.iter().zip(centroid_norms_sq.iter()).enumerate()
+        {
+            let distance = cosine_distance_precomputed(&scratch, norm_sq, centroid, c_norm_sq);
             if distance < best_distance {
                 best_cluster_idx = centroid_idx;
                 best_distance = distance;
