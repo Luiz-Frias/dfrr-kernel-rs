@@ -34,6 +34,7 @@ The production default remains `hnsw_rs` in `semantic-code-vector`.
     - `vectors.bin` for flattened vector payload bytes
   - Snapshot writers support both `Sq8` and `F32` vector stores and emit CRC32 checksums for payload verification.
   - Snapshot readers verify exact byte counts, checksum matches, and geometry consistency before exposing any mapped bytes.
+  - When hosted inside SCA v2 collection snapshots, the kernel can also persist full ready state under `dfrr/`, reusing the graph/vector snapshot layout plus companion files for binary vectors, rank index, node mapping, and state metadata.
 
 ## Cache locality rationale (Phase 03 Milestone 2)
 
@@ -129,12 +130,29 @@ Metrics are populated on every search regardless of config flags. The
 
 `DfrrKernel` in `dfrr_hnsw/src/kernel.rs` implements `VectorKernel` with
 lazy-initialized state via `OnceLock<DfrrReadyState>`. On the first search
-call, it builds DFRR structures (graph, vectors, rank index) from the
-`VectorIndex` data. Subsequent searches reuse cached state (lock-free reads).
+call, it either restores persisted state from a configured snapshot directory
+or builds DFRR structures (graph, vectors, rank index) from the `VectorIndex`
+data. Subsequent searches reuse cached state (lock-free reads).
 
 The kernel is injected via trait object dispatch: `LocalVectorDb` holds
 `Arc<dyn VectorKernel + Send + Sync>`, and the infra factory creates the
 concrete kernel instance based on `vectorDb.vectorKernel` config.
+
+When `set_snapshot_dir()` is called before the first search, `ensure_ready()`
+uses the host collection's v2 snapshot directory as a kernel-private cache:
+
+- `dfrr/manifest.json`
+- `dfrr/graph.bin`
+- `dfrr/vectors.bin`
+- `dfrr/binary_vectors.bin`
+- `dfrr/rank_index.json`
+- `dfrr/node_to_id.json`
+- `dfrr/dfrr_state.json`
+
+The restore path validates checksum/shape metadata and confirms that cached
+node count + dimension still match the active `VectorIndex`. Missing, stale, or
+invalid cached state falls back to a rebuild, then persists the refreshed state
+for later processes.
 
 ### Tracing spans
 

@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-03-20
+
+### Added
+- Full DFRR ready-state persistence under a host v2 snapshot's `dfrr/` subdirectory, including graph + `f32` vectors, packed binary vectors, rank index, node-to-ID mapping, and a `dfrr_state.json` manifest with CRC32 checksums for the companion files.
+- `DfrrKernel::set_snapshot_dir()` so host adapters can opt into cross-process state restore instead of rebuilding the kernel on every cold start.
+
+### Changed
+- `DfrrKernel::ensure_ready()` now attempts to restore persisted state before rebuilding, validates that the cached node count and dimension still match the active `VectorIndex`, and persists the rebuilt state after a successful cold build.
+- Missing, stale, or invalid persisted state now falls back to the existing build-from-index path instead of failing the search.
+
+### Migration Notes
+- Host integrations should call `DfrrKernel::set_snapshot_dir()` before the first search when they want cold-start elimination across processes.
+- Existing snapshots without a `dfrr/` sidecar remain valid; the kernel rebuilds once and backfills the persisted state on the next ready-state initialization.
+
 ## [0.4.0] - 2026-03-19
 
 ### Breaking Changes
@@ -29,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If you set `bq1_percentile_assist_sample_count: 0` in code, change to `Some(0)` to preserve the "disabled" semantics. Configs deserialized from JSON/TOML are handled automatically.
 - If you relied on exact result ordering within a frontier bucket, note that quality-lane priority now takes precedence over rank within the same bucket.
 
+[0.5.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.3.0...v0.4.0
 
 ## [0.3.0] - 2026-03-18
