@@ -448,6 +448,7 @@ fn build_dfrr_state(
         &vectors,
         config.clustering.cluster_count.value(),
         config.clustering.algorithm,
+        config.clustering.balance_constraint,
     )
     .map_err(|error| {
         ErrorEnvelope::invariant(
