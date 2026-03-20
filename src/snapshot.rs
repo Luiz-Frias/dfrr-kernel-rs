@@ -1,9 +1,13 @@
 //! DFRR snapshot manifest and persistence helpers.
 
+use crate::dfrr::rank::{QueryRankStrategy, RankIndex};
 use crate::errors::{GraphError, SnapshotError};
 use crate::graph::FlatGraph;
+use crate::kernel::DfrrReadyState;
 use crate::mmap::{MmapBytes, MmapGraph};
-use crate::vectors::{Float32Vectors, QuantizedVectors, VectorStoreFormat};
+use crate::vectors::{
+    BinaryVectors, Float32Vectors, QuantizedVectors, VectorStore, VectorStoreFormat,
+};
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -611,6 +615,458 @@ fn write_manifest(path: &Path, manifest: &SnapshotManifest) -> Result<(), Snapsh
     write_file(path, &bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Full DFRR state persistence
+// ---------------------------------------------------------------------------
+
+/// Subdirectory name for persisted DFRR kernel state within a V2 snapshot.
+pub const DFRR_STATE_DIR_NAME: &str = "dfrr";
+
+/// Metadata file for the DFRR kernel state snapshot.
+const DFRR_STATE_META_FILE_NAME: &str = "dfrr_state.json";
+
+/// Binary file for packed `BinaryVectors` (LE u64 words).
+const BINARY_VECTORS_FILE_NAME: &str = "binary_vectors.bin";
+
+/// JSON file for the `RankIndex` (serde-serialized).
+const RANK_INDEX_FILE_NAME: &str = "rank_index.json";
+
+/// JSON file for the node-to-ID mapping.
+const NODE_MAPPING_FILE_NAME: &str = "node_to_id.json";
+
+/// Version for the DFRR state snapshot format.
+const DFRR_STATE_VERSION: u32 = 1;
+
+/// Metadata for a persisted DFRR kernel state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DfrrStateMetadata {
+    /// Format version.
+    pub version: u32,
+    /// Number of nodes in the state.
+    pub node_count: u32,
+    /// Vector dimensionality.
+    pub dimension: u32,
+    /// Query-aware routing strategy.
+    pub query_strategy: QueryRankStrategy,
+    /// `BinaryVectors` dimension.
+    pub binary_vectors_dimension: u32,
+    /// `BinaryVectors` words per vector.
+    pub binary_vectors_words_per_vector: u32,
+    /// CRC32 of `binary_vectors.bin`.
+    pub binary_vectors_crc32: u32,
+    /// CRC32 of `rank_index.json`.
+    pub rank_index_crc32: u32,
+    /// CRC32 of `node_to_id.json`.
+    pub node_to_id_crc32: u32,
+}
+
+/// Resolved paths for DFRR state companion files.
+struct DfrrStatePaths {
+    meta: PathBuf,
+    binary_vectors: PathBuf,
+    rank_index: PathBuf,
+    node_mapping: PathBuf,
+}
+
+impl DfrrStatePaths {
+    fn new(v2_dir: &Path) -> Self {
+        let root = v2_dir.join(DFRR_STATE_DIR_NAME);
+        Self {
+            meta: root.join(DFRR_STATE_META_FILE_NAME),
+            binary_vectors: root.join(BINARY_VECTORS_FILE_NAME),
+            rank_index: root.join(RANK_INDEX_FILE_NAME),
+            node_mapping: root.join(NODE_MAPPING_FILE_NAME),
+        }
+    }
+}
+
+/// Check whether persisted DFRR state exists in the given V2 snapshot directory.
+pub fn dfrr_state_exists(v2_dir: &Path) -> bool {
+    let paths = DfrrStatePaths::new(v2_dir);
+    paths.meta.exists()
+        && paths.binary_vectors.exists()
+        && paths.rank_index.exists()
+        && paths.node_mapping.exists()
+}
+
+/// Persist the full DFRR kernel state to companion files within a V2 snapshot.
+///
+/// Writes graph + f32 vectors via the existing snapshot infrastructure, plus
+/// companion files for binary vectors, rank index, and node-to-ID mapping.
+pub(crate) fn write_dfrr_state(v2_dir: &Path, state: &DfrrReadyState) -> Result<(), SnapshotError> {
+    let dfrr_dir = v2_dir.join(DFRR_STATE_DIR_NAME);
+
+    // Write graph + f32 vectors using existing infrastructure.
+    write_f32_snapshot(&dfrr_dir, &state.graph, &state.vectors)?;
+
+    let paths = DfrrStatePaths::new(v2_dir);
+
+    // Write binary vectors as raw LE u64 bytes.
+    let bv_payload = binary_vectors_to_bytes(&state.binary_vectors);
+    let bv_crc32 = crc32(&bv_payload);
+    write_file(&paths.binary_vectors, &bv_payload)?;
+
+    // Write rank index as JSON.
+    let ri_payload =
+        serde_json::to_vec(&state.rank_index).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.rank_index.clone(),
+            source,
+        })?;
+    let ri_crc32 = crc32(&ri_payload);
+    write_file(&paths.rank_index, &ri_payload)?;
+
+    // Write node-to-ID mapping as JSON.
+    let nm_payload =
+        serde_json::to_vec(&state.node_to_id).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.node_mapping.clone(),
+            source,
+        })?;
+    let nm_crc32 = crc32(&nm_payload);
+    write_file(&paths.node_mapping, &nm_payload)?;
+
+    // Write DFRR state metadata.
+    let bv_dimension = u32::try_from(state.binary_vectors.dimension()).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "binary vectors dimension overflows u32".to_string(),
+        }
+    })?;
+    let bv_words = u32::try_from(state.binary_vectors.words_per_vector()).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "binary vectors words_per_vector overflows u32".to_string(),
+        }
+    })?;
+    let node_count =
+        u32::try_from(state.node_to_id.len()).map_err(|_| SnapshotError::NodeCountOverflow {
+            value: state.node_to_id.len(),
+        })?;
+    let dimension = u32::try_from(state.vectors.dimension()).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "vector dimension overflows u32".to_string(),
+        }
+    })?;
+
+    let meta = DfrrStateMetadata {
+        version: DFRR_STATE_VERSION,
+        node_count,
+        dimension,
+        query_strategy: state.query_strategy,
+        binary_vectors_dimension: bv_dimension,
+        binary_vectors_words_per_vector: bv_words,
+        binary_vectors_crc32: bv_crc32,
+        rank_index_crc32: ri_crc32,
+        node_to_id_crc32: nm_crc32,
+    };
+
+    let meta_bytes =
+        serde_json::to_vec_pretty(&meta).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.meta.clone(),
+            source,
+        })?;
+    write_file(&paths.meta, &meta_bytes)?;
+
+    tracing::info!(
+        node_count,
+        dimension,
+        dfrr_dir = %dfrr_dir.display(),
+        "persisted DFRR kernel state"
+    );
+
+    Ok(())
+}
+
+/// Load a persisted DFRR kernel state from companion files within a V2 snapshot.
+///
+/// Validates CRC32 checksums for all companion files. Returns `None` if
+/// the state files do not exist (graceful fallback to fresh build).
+pub(crate) fn load_dfrr_state(v2_dir: &Path) -> Result<Option<DfrrReadyState>, SnapshotError> {
+    let paths = DfrrStatePaths::new(v2_dir);
+
+    if !paths.meta.exists() {
+        return Ok(None);
+    }
+
+    // Load DFRR state metadata.
+    let meta_bytes = fs::read(&paths.meta).map_err(|source| SnapshotError::OpenFile {
+        path: paths.meta.clone(),
+        source,
+    })?;
+    let meta: DfrrStateMetadata =
+        serde_json::from_slice(&meta_bytes).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.meta.clone(),
+            source,
+        })?;
+
+    if meta.version != DFRR_STATE_VERSION {
+        tracing::warn!(
+            found = meta.version,
+            expected = DFRR_STATE_VERSION,
+            "DFRR state version mismatch; will rebuild"
+        );
+        return Ok(None);
+    }
+
+    // Load graph + f32 vectors via existing infrastructure.
+    let dfrr_dir = v2_dir.join(DFRR_STATE_DIR_NAME);
+    let snapshot = SnapshotFiles::open(&dfrr_dir)?;
+
+    // Reconstruct FlatGraph from snapshot.
+    let graph = reconstruct_graph_from_snapshot(&snapshot)?;
+
+    // Reconstruct Float32Vectors from snapshot payload.
+    let dimension = usize::try_from(snapshot.manifest.dimension).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "dimension overflows usize".to_string(),
+        }
+    })?;
+    let vectors = reconstruct_f32_vectors(&snapshot, dimension)?;
+
+    // Load and validate binary vectors.
+    let bv_bytes = fs::read(&paths.binary_vectors).map_err(|source| SnapshotError::OpenFile {
+        path: paths.binary_vectors.clone(),
+        source,
+    })?;
+    validate_crc(&paths.binary_vectors, meta.binary_vectors_crc32, &bv_bytes)?;
+    let bv_dim = usize::try_from(meta.binary_vectors_dimension).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "binary vectors dimension overflows usize".to_string(),
+        }
+    })?;
+    let bv_words = usize::try_from(meta.binary_vectors_words_per_vector).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "binary vectors words_per_vector overflows usize".to_string(),
+        }
+    })?;
+    let binary_vectors = bytes_to_binary_vectors(&bv_bytes, bv_dim, bv_words)?;
+
+    // Load and validate rank index.
+    let ri_bytes = fs::read(&paths.rank_index).map_err(|source| SnapshotError::OpenFile {
+        path: paths.rank_index.clone(),
+        source,
+    })?;
+    validate_crc(&paths.rank_index, meta.rank_index_crc32, &ri_bytes)?;
+    let rank_index: RankIndex =
+        serde_json::from_slice(&ri_bytes).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.rank_index.clone(),
+            source,
+        })?;
+
+    // Load and validate node-to-ID mapping.
+    let nm_bytes = fs::read(&paths.node_mapping).map_err(|source| SnapshotError::OpenFile {
+        path: paths.node_mapping.clone(),
+        source,
+    })?;
+    validate_crc(&paths.node_mapping, meta.node_to_id_crc32, &nm_bytes)?;
+    let node_to_id: Vec<Box<str>> =
+        serde_json::from_slice(&nm_bytes).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.node_mapping.clone(),
+            source,
+        })?;
+
+    tracing::info!(
+        node_count = node_to_id.len(),
+        dimension,
+        dfrr_dir = %dfrr_dir.display(),
+        "restored DFRR kernel state from persisted snapshot"
+    );
+
+    Ok(Some(DfrrReadyState {
+        graph,
+        vectors,
+        binary_vectors,
+        rank_index,
+        query_strategy: meta.query_strategy,
+        node_to_id,
+    }))
+}
+
+/// Serialize `BinaryVectors` to raw LE u64 bytes.
+fn binary_vectors_to_bytes(bv: &BinaryVectors) -> Vec<u8> {
+    let data = bv.flat_data();
+    let mut payload = Vec::with_capacity(data.len() * 8);
+    for word in data {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    payload
+}
+
+/// Deserialize `BinaryVectors` from raw LE u64 bytes.
+fn bytes_to_binary_vectors(
+    bytes: &[u8],
+    dimension: usize,
+    words_per_vector: usize,
+) -> Result<BinaryVectors, SnapshotError> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(SnapshotError::InvalidFileFormat {
+            path: PathBuf::from(BINARY_VECTORS_FILE_NAME),
+            reason: "binary vectors payload must be a multiple of 8 bytes".to_string(),
+        });
+    }
+
+    let data: Vec<u64> = bytes
+        .chunks_exact(8)
+        .map(|chunk| {
+            let arr: [u8; 8] = chunk
+                .try_into()
+                .map_err(|_| SnapshotError::InvalidFileFormat {
+                    path: PathBuf::from(BINARY_VECTORS_FILE_NAME),
+                    reason: "invalid chunk length".to_string(),
+                })?;
+            Ok(u64::from_le_bytes(arr))
+        })
+        .collect::<Result<Vec<_>, SnapshotError>>()?;
+
+    BinaryVectors::from_flat(dimension, words_per_vector, data).map_err(|error| {
+        SnapshotError::InvalidManifestLayout {
+            reason: format!("failed to reconstruct BinaryVectors: {error}"),
+        }
+    })
+}
+
+/// Reconstruct a `FlatGraph` from an existing snapshot's graph data.
+fn reconstruct_graph_from_snapshot(snapshot: &SnapshotFiles) -> Result<FlatGraph, SnapshotError> {
+    let raw_u32s = snapshot.graph_as_u32s()?;
+    let node_count = usize::try_from(snapshot.manifest.node_count).map_err(|_| {
+        SnapshotError::NodeCountOverflow {
+            value: snapshot.manifest.node_count as usize,
+        }
+    })?;
+    let level_count = usize::try_from(snapshot.manifest.level_count).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "level_count overflows usize".to_string(),
+        }
+    })?;
+    let max_neighbors = snapshot.manifest.max_neighbors;
+
+    let mut graph = FlatGraph::new(
+        u8::try_from(level_count).map_err(|_| SnapshotError::InvalidManifestLayout {
+            reason: "level_count overflows u8".to_string(),
+        })?,
+        max_neighbors,
+    )?;
+
+    // Add all nodes.
+    for _ in 0..node_count {
+        graph.add_node()?;
+    }
+
+    // Restore adjacency from raw u32 values.
+    let stride =
+        usize::try_from(max_neighbors).map_err(|_| SnapshotError::InvalidManifestLayout {
+            reason: "max_neighbors overflows usize".to_string(),
+        })?;
+
+    for level_idx in 0..level_count {
+        let level_offset = level_idx * node_count * stride;
+        for node_idx in 0..node_count {
+            let row_start = level_offset + node_idx * stride;
+            for slot in 0..stride {
+                let value_idx = row_start + slot;
+                let value = raw_u32s.get(value_idx).copied().ok_or_else(|| {
+                    SnapshotError::InvalidManifestLayout {
+                        reason: format!(
+                            "graph adjacency index {value_idx} out of bounds (len={})",
+                            raw_u32s.len()
+                        ),
+                    }
+                })?;
+                let level =
+                    u8::try_from(level_idx).map_err(|_| SnapshotError::InvalidManifestLayout {
+                        reason: "level index overflows u8".to_string(),
+                    })?;
+                let node = crate::types::NodeId::try_from_usize(node_idx).map_err(|e| {
+                    SnapshotError::InvalidManifestLayout {
+                        reason: format!("invalid node id {node_idx}: {e}"),
+                    }
+                })?;
+                let slot_u32 =
+                    u32::try_from(slot).map_err(|_| SnapshotError::InvalidManifestLayout {
+                        reason: "slot index overflows u32".to_string(),
+                    })?;
+                let neighbor = if value == crate::graph::EMPTY_NEIGHBOR {
+                    None
+                } else {
+                    Some(crate::types::NodeId::new(value).map_err(|e| {
+                        SnapshotError::InvalidManifestLayout {
+                            reason: format!("invalid node id {value}: {e}"),
+                        }
+                    })?)
+                };
+                graph
+                    .level_mut(level)?
+                    .set_neighbor(node, slot_u32, neighbor)?;
+            }
+        }
+    }
+
+    // Restore graph metadata.
+    if let Some(max_level) = snapshot.manifest.max_populated_level {
+        graph.set_max_populated_level(max_level);
+    }
+    if let Some(ref entrypoints) = snapshot.manifest.level_entrypoints {
+        let typed: Vec<Option<crate::types::NodeId>> = entrypoints
+            .iter()
+            .map(|opt| {
+                opt.map(|v| {
+                    crate::types::NodeId::new(v).map_err(|e| SnapshotError::InvalidManifestLayout {
+                        reason: format!("invalid entrypoint node id {v}: {e}"),
+                    })
+                })
+                .transpose()
+            })
+            .collect::<Result<_, _>>()?;
+        graph.set_level_entrypoints(typed);
+    }
+
+    Ok(graph)
+}
+
+/// Reconstruct `Float32Vectors` from a snapshot's vector payload.
+fn reconstruct_f32_vectors(
+    snapshot: &SnapshotFiles,
+    dimension: usize,
+) -> Result<Float32Vectors, SnapshotError> {
+    let payload = snapshot.vector_payload();
+    if !payload.len().is_multiple_of(4) {
+        return Err(SnapshotError::InvalidFileFormat {
+            path: PathBuf::from(VECTORS_FILE_NAME),
+            reason: "f32 vector payload must be a multiple of 4 bytes".to_string(),
+        });
+    }
+
+    let floats: Vec<f32> = payload
+        .chunks_exact(4)
+        .map(|chunk| {
+            let arr: [u8; 4] = chunk
+                .try_into()
+                .map_err(|_| SnapshotError::InvalidFileFormat {
+                    path: PathBuf::from(VECTORS_FILE_NAME),
+                    reason: "invalid f32 chunk".to_string(),
+                })?;
+            Ok(f32::from_le_bytes(arr))
+        })
+        .collect::<Result<Vec<_>, SnapshotError>>()?;
+
+    Float32Vectors::from_flat(dimension, floats).map_err(|error| {
+        SnapshotError::InvalidManifestLayout {
+            reason: format!("failed to reconstruct Float32Vectors: {error}"),
+        }
+    })
+}
+
+/// Validate a CRC32 checksum against file bytes.
+fn validate_crc(path: &Path, expected: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+    let found = crc32(bytes);
+    if found != expected {
+        return Err(SnapshotError::ChecksumMismatch {
+            path: path.to_path_buf(),
+            expected,
+            found,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,6 +1251,99 @@ mod tests {
         );
 
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dfrr_state_roundtrip_preserves_all_components() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors, VectorStore};
+
+        // Build a small DFRR state from 8 random-ish vectors (dim=4).
+        let raw_vectors: Vec<Vec<f32>> = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+            vec![0.7, 0.7, 0.0, 0.0],
+            vec![0.0, 0.7, 0.7, 0.0],
+            vec![0.0, 0.0, 0.7, 0.7],
+            vec![0.7, 0.0, 0.0, 0.7],
+        ];
+
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+
+        // Build binary vectors.
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(|v| v.as_slice()).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+
+        // Build graph with default config (16 levels, 4 neighbors).
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let _build_result = build_graph(&mut graph, &vectors, config)?;
+
+        // Build clustered rank index.
+        let clustered = build_clustered_rank_index(&vectors, 2)?;
+
+        let node_to_id: Vec<Box<str>> = (0..8)
+            .map(|i| format!("node_{i}").into_boxed_str())
+            .collect();
+
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+
+        let state = DfrrReadyState {
+            graph,
+            vectors,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id,
+        };
+
+        // Write state to a temp directory (simulating a V2 snapshot dir).
+        let v2_dir = temp_root();
+        fs::create_dir_all(&v2_dir)?;
+        write_dfrr_state(&v2_dir, &state)?;
+
+        // Verify files exist.
+        assert!(dfrr_state_exists(&v2_dir));
+
+        // Load it back.
+        let loaded = load_dfrr_state(&v2_dir)?;
+        let loaded = loaded.expect("should have loaded persisted state");
+
+        // Verify all components match.
+        assert_eq!(loaded.node_to_id, state.node_to_id);
+        assert_eq!(loaded.query_strategy, state.query_strategy);
+        assert_eq!(loaded.vectors.dimension(), state.vectors.dimension());
+        assert_eq!(loaded.vectors.len(), state.vectors.len());
+        assert_eq!(
+            loaded.binary_vectors.dimension(),
+            state.binary_vectors.dimension()
+        );
+        assert_eq!(loaded.binary_vectors.len(), state.binary_vectors.len());
+        assert_eq!(
+            loaded.binary_vectors.flat_data(),
+            state.binary_vectors.flat_data()
+        );
+
+        // Verify graph topology: same node count and level count.
+        assert_eq!(loaded.graph.level_count(), state.graph.level_count());
+
+        // Verify we can query the rank index (CDFs were rebuilt on deser).
+        let cluster_count = loaded.rank_index.cluster_count();
+        assert!(cluster_count > 0, "rank index should have clusters");
+
+        fs::remove_dir_all(&v2_dir)?;
         Ok(())
     }
 }

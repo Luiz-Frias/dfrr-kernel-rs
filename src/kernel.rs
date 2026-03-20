@@ -17,6 +17,7 @@ use semantic_code_vector::{
     VectorSearchBackend, VectorSearchOutput,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use tracing::instrument;
 
@@ -32,15 +33,15 @@ pub struct DfrrKernelConfig {
 }
 
 /// Lazily-initialized DFRR state built from a `VectorIndex`.
-struct DfrrReadyState {
-    graph: FlatGraph,
-    vectors: Float32Vectors,
-    binary_vectors: BinaryVectors,
-    rank_index: RankIndex,
+pub(crate) struct DfrrReadyState {
+    pub(crate) graph: FlatGraph,
+    pub(crate) vectors: Float32Vectors,
+    pub(crate) binary_vectors: BinaryVectors,
+    pub(crate) rank_index: RankIndex,
     /// Resolved query-aware routing strategy built from config at init time.
-    query_strategy: QueryRankStrategy,
+    pub(crate) query_strategy: QueryRankStrategy,
     /// Maps DFRR `NodeId(i)` → original string ID from `VectorIndex`.
-    node_to_id: Vec<Box<str>>,
+    pub(crate) node_to_id: Vec<Box<str>>,
 }
 
 /// Real DFRR kernel that implements `VectorKernel`.
@@ -48,9 +49,16 @@ struct DfrrReadyState {
 /// On the first `search()` call, the kernel lazily builds DFRR structures
 /// (graph, vectors, rank index) from the `VectorIndex` data. Subsequent
 /// searches reuse the cached state via `OnceLock` (lock-free reads).
+///
+/// When a snapshot directory is configured via [`set_snapshot_dir`], the
+/// kernel will attempt to restore persisted state on first access, skipping
+/// the expensive cold-start rebuild. If no persisted state is found, the
+/// kernel builds from scratch and persists the result for future processes.
 pub struct DfrrKernel {
     config: DfrrKernelConfig,
     state: OnceLock<DfrrReadyState>,
+    /// Optional V2 snapshot directory for persisting/restoring DFRR state.
+    snapshot_dir: OnceLock<PathBuf>,
 }
 
 impl std::fmt::Debug for DfrrKernel {
@@ -58,6 +66,7 @@ impl std::fmt::Debug for DfrrKernel {
         f.debug_struct("DfrrKernel")
             .field("config", &self.config)
             .field("initialized", &self.state.get().is_some())
+            .field("snapshot_dir", &self.snapshot_dir.get())
             .finish()
     }
 }
@@ -69,6 +78,7 @@ impl DfrrKernel {
         Self {
             config,
             state: OnceLock::new(),
+            snapshot_dir: OnceLock::new(),
         }
     }
 
@@ -76,6 +86,15 @@ impl DfrrKernel {
     #[must_use]
     pub fn with_defaults() -> Self {
         Self::new(DfrrKernelConfig::default())
+    }
+
+    /// Set the V2 snapshot directory for persisting/restoring DFRR state.
+    ///
+    /// Must be called before the first search triggers state initialization.
+    /// If called after initialization, the directory is stored for future
+    /// persistence but the already-built state is not affected.
+    pub fn set_snapshot_dir(&self, dir: impl Into<PathBuf>) {
+        let _ = self.snapshot_dir.set(dir.into());
     }
 
     /// Search with an explicit per-call loop config override.
@@ -150,15 +169,67 @@ impl DfrrKernel {
     }
 
     /// Ensure the DFRR state is initialized from the given `VectorIndex`.
+    ///
+    /// Attempts to restore from persisted snapshot first (if a snapshot
+    /// directory is configured). Falls back to building from scratch, then
+    /// persists the result for future processes.
     fn ensure_ready(&self, index: &VectorIndex) -> Result<&DfrrReadyState, ErrorEnvelope> {
-        self.state
-            .get_or_try_init(|| build_dfrr_state(index, self.config))
+        self.state.get_or_try_init(|| {
+            // Try restoring from persisted state.
+            if let Some(dir) = self.snapshot_dir.get() {
+                match crate::snapshot::load_dfrr_state(dir) {
+                    Ok(Some(state)) => {
+                        // Validate that persisted state matches current index.
+                        if state.node_to_id.len() == index.active_count()
+                            && state.vectors.dimension() == index.dimension() as usize
+                        {
+                            return Ok(state);
+                        }
+                        tracing::info!(
+                            persisted_nodes = state.node_to_id.len(),
+                            index_active = index.active_count(),
+                            persisted_dim = state.vectors.dimension(),
+                            index_dim = index.dimension(),
+                            "persisted DFRR state stale; rebuilding"
+                        );
+                    },
+                    Ok(None) => {
+                        tracing::debug!("no persisted DFRR state found; building from scratch");
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "failed to load persisted DFRR state; building from scratch"
+                        );
+                    },
+                }
+            }
+
+            // Build from scratch.
+            let state = build_dfrr_state(index, self.config)?;
+
+            // Persist for future processes.
+            if let Some(dir) = self.snapshot_dir.get()
+                && let Err(error) = crate::snapshot::write_dfrr_state(dir, &state)
+            {
+                tracing::warn!(
+                    %error,
+                    "failed to persist DFRR state (non-fatal)"
+                );
+            }
+
+            Ok(state)
+        })
     }
 }
 
 impl VectorKernel for DfrrKernel {
     fn kind(&self) -> VectorKernelKind {
         VectorKernelKind::Dfrr
+    }
+
+    fn set_snapshot_dir(&self, dir: &std::path::Path) {
+        Self::set_snapshot_dir(self, dir.to_path_buf());
     }
 
     fn search_with_config_override(
