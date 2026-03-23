@@ -5,6 +5,7 @@ use crate::errors::BuildError;
 use crate::graph::FlatGraph;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
+use semantic_code_shared::CancellationToken;
 use std::cmp::{Ordering, Reverse};
 use tracing::instrument;
 
@@ -75,6 +76,22 @@ pub fn build_graph(
     build_graph_with_progress(graph, vectors, config, &mut |_| {})
 }
 
+/// Build an HNSW graph with cooperative cancellation checks.
+pub fn build_graph_cancellable(
+    graph: &mut FlatGraph,
+    vectors: &impl VectorStore,
+    config: DfrrConfig,
+    cancellation: Option<&CancellationToken>,
+) -> Result<BuildResult, BuildError> {
+    check_build_cancelled(cancellation, "graph-build")?;
+    build_graph_with_progress_control(graph, vectors, config, &mut |inserted| {
+        if inserted % 256 == 0 {
+            check_build_cancelled(cancellation, "graph-build")?;
+        }
+        Ok(())
+    })
+}
+
 /// Build an HNSW graph with per-node progress callbacks.
 ///
 /// The `on_progress` callback receives the number of nodes inserted so far.
@@ -89,8 +106,23 @@ pub fn build_graph_with_progress<F>(
 where
     F: FnMut(usize),
 {
+    build_graph_with_progress_control(graph, vectors, config, &mut |inserted| {
+        on_progress(inserted);
+        Ok(())
+    })
+}
+
+fn build_graph_with_progress_control<F>(
+    graph: &mut FlatGraph,
+    vectors: &impl VectorStore,
+    config: DfrrConfig,
+    on_progress: &mut F,
+) -> Result<BuildResult, BuildError>
+where
+    F: FnMut(usize) -> Result<(), BuildError>,
+{
     let builder = HnswBuilder::new(config)?;
-    builder.build_with_progress(graph, vectors, on_progress)
+    builder.build_with_progress_control(graph, vectors, on_progress)
 }
 
 /// Stateful HNSW builder for insert-only graph construction.
@@ -190,6 +222,21 @@ impl HnswBuilder {
     where
         F: FnMut(usize),
     {
+        self.build_with_progress_control(graph, vectors, &mut |inserted| {
+            on_progress(inserted);
+            Ok(())
+        })
+    }
+
+    fn build_with_progress_control<F>(
+        &self,
+        graph: &mut FlatGraph,
+        vectors: &impl VectorStore,
+        on_progress: &mut F,
+    ) -> Result<BuildResult, BuildError>
+    where
+        F: FnMut(usize) -> Result<(), BuildError>,
+    {
         let expected_levels = usize::from(self.config.max_levels);
         let expected_neighbors = self.config.max_neighbors;
 
@@ -265,7 +312,7 @@ impl HnswBuilder {
                 )?;
             }
 
-            on_progress(index + 1);
+            on_progress(index + 1)?;
 
             if index == 0 || level > highest_enterpoint_level {
                 graph.set_enterpoint(node)?;
@@ -369,6 +416,16 @@ impl HnswBuilder {
 
         Ok(())
     }
+}
+
+fn check_build_cancelled(
+    cancellation: Option<&CancellationToken>,
+    stage: &'static str,
+) -> Result<(), BuildError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(BuildError::Cancelled { stage });
+    }
+    Ok(())
 }
 
 fn assign_node_level(node: NodeId, max_levels: u8, seed: u64) -> u8 {
@@ -852,6 +909,24 @@ mod tests {
                 value
             } if context == "graph level count conversion" && value == 300
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn build_graph_cancellable_returns_cancelled_error() -> TestResult {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![1.0_f32, 0.0_f32],
+            vec![0.0_f32, 1.0_f32],
+            vec![1.0_f32, 1.0_f32],
+        ])?;
+        let config = DfrrConfig::default();
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let error =
+            build_graph_cancellable(&mut graph, &vectors, config, Some(&cancellation)).unwrap_err();
+        assert!(matches!(error, BuildError::Cancelled { stage } if stage == "graph-build"));
         Ok(())
     }
 }

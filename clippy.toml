@@ -45,7 +45,7 @@ doc-valid-idents = [
 ]
 
 # MSRV for lint suggestions
-msrv = "1.95.0"
+msrv = "1.96.0"
 
 # =============================================================================
 # NOTES ON LINT LEVELS

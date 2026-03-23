@@ -9,6 +9,7 @@ use crate::vectors::{
     BinaryVectors, Float32Vectors, QuantizedVectors, VectorStore, VectorStoreFormat,
 };
 use crc32fast::Hasher;
+use semantic_code_shared::CancellationToken;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -647,6 +648,12 @@ pub(crate) struct DfrrStateMetadata {
     pub node_count: u32,
     /// Vector dimensionality.
     pub dimension: u32,
+    /// Caller-provided collection identity used to prevent cross-collection restore.
+    #[serde(default)]
+    pub collection_identity: Box<str>,
+    /// Stable fingerprint of the collection payload in canonical origin order.
+    #[serde(default)]
+    pub state_fingerprint: u64,
     /// Query-aware routing strategy.
     pub query_strategy: QueryRankStrategy,
     /// `BinaryVectors` dimension.
@@ -659,6 +666,19 @@ pub(crate) struct DfrrStateMetadata {
     pub rank_index_crc32: u32,
     /// CRC32 of `node_to_id.json`.
     pub node_to_id_crc32: u32,
+}
+
+/// Compatibility identity for persisted DFRR ready-state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DfrrStateIdentity {
+    /// Collection identity that owns the ready-state.
+    pub collection_identity: Box<str>,
+    /// Stable fingerprint of the collection payload.
+    pub state_fingerprint: u64,
+    /// Expected node count for the state.
+    pub node_count: u32,
+    /// Expected vector dimension for the state.
+    pub dimension: u32,
 }
 
 /// Resolved paths for DFRR state companion files.
@@ -694,7 +714,11 @@ pub fn dfrr_state_exists(v2_dir: &Path) -> bool {
 ///
 /// Writes graph + f32 vectors via the existing snapshot infrastructure, plus
 /// companion files for binary vectors, rank index, and node-to-ID mapping.
-pub(crate) fn write_dfrr_state(v2_dir: &Path, state: &DfrrReadyState) -> Result<(), SnapshotError> {
+pub(crate) fn write_dfrr_state(
+    v2_dir: &Path,
+    state: &DfrrReadyState,
+    identity: &DfrrStateIdentity,
+) -> Result<(), SnapshotError> {
     let dfrr_dir = v2_dir.join(DFRR_STATE_DIR_NAME);
 
     // Write graph + f32 vectors using existing infrastructure.
@@ -750,6 +774,8 @@ pub(crate) fn write_dfrr_state(v2_dir: &Path, state: &DfrrReadyState) -> Result<
         version: DFRR_STATE_VERSION,
         node_count,
         dimension,
+        collection_identity: identity.collection_identity.clone(),
+        state_fingerprint: identity.state_fingerprint,
         query_strategy: state.query_strategy,
         binary_vectors_dimension: bv_dimension,
         binary_vectors_words_per_vector: bv_words,
@@ -779,23 +805,20 @@ pub(crate) fn write_dfrr_state(v2_dir: &Path, state: &DfrrReadyState) -> Result<
 ///
 /// Validates CRC32 checksums for all companion files. Returns `None` if
 /// the state files do not exist (graceful fallback to fresh build).
-pub(crate) fn load_dfrr_state(v2_dir: &Path) -> Result<Option<DfrrReadyState>, SnapshotError> {
+pub(crate) fn load_dfrr_state(
+    v2_dir: &Path,
+    expected: &DfrrStateIdentity,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<DfrrReadyState>, SnapshotError> {
     let paths = DfrrStatePaths::new(v2_dir);
 
     if !paths.meta.exists() {
         return Ok(None);
     }
 
-    // Load DFRR state metadata.
-    let meta_bytes = fs::read(&paths.meta).map_err(|source| SnapshotError::OpenFile {
-        path: paths.meta.clone(),
-        source,
-    })?;
-    let meta: DfrrStateMetadata =
-        serde_json::from_slice(&meta_bytes).map_err(|source| SnapshotError::InvalidManifest {
-            path: paths.meta.clone(),
-            source,
-        })?;
+    check_restore_cancelled(cancellation, "restore-meta")?;
+
+    let meta = load_dfrr_state_metadata(&paths)?;
 
     if meta.version != DFRR_STATE_VERSION {
         tracing::warn!(
@@ -806,14 +829,32 @@ pub(crate) fn load_dfrr_state(v2_dir: &Path) -> Result<Option<DfrrReadyState>, S
         return Ok(None);
     }
 
+    if !dfrr_state_identity_matches(&meta, expected) {
+        tracing::info!(
+            requested_collection = %expected.collection_identity,
+            stored_collection = %meta.collection_identity,
+            requested_fingerprint = expected.state_fingerprint,
+            stored_fingerprint = meta.state_fingerprint,
+            requested_nodes = expected.node_count,
+            stored_nodes = meta.node_count,
+            requested_dim = expected.dimension,
+            stored_dim = meta.dimension,
+            "persisted DFRR state identity mismatch; rebuilding"
+        );
+        return Ok(None);
+    }
+
     // Load graph + f32 vectors via existing infrastructure.
     let dfrr_dir = v2_dir.join(DFRR_STATE_DIR_NAME);
+    check_restore_cancelled(cancellation, "restore-graph-snapshot")?;
     let snapshot = SnapshotFiles::open(&dfrr_dir)?;
 
     // Reconstruct FlatGraph from snapshot.
+    check_restore_cancelled(cancellation, "restore-graph")?;
     let graph = reconstruct_graph_from_snapshot(&snapshot)?;
 
     // Reconstruct Float32Vectors from snapshot payload.
+    check_restore_cancelled(cancellation, "restore-vectors")?;
     let dimension = usize::try_from(snapshot.manifest.dimension).map_err(|_| {
         SnapshotError::InvalidManifestLayout {
             reason: "dimension overflows usize".to_string(),
@@ -822,46 +863,13 @@ pub(crate) fn load_dfrr_state(v2_dir: &Path) -> Result<Option<DfrrReadyState>, S
     let vectors = reconstruct_f32_vectors(&snapshot, dimension)?;
 
     // Load and validate binary vectors.
-    let bv_bytes = fs::read(&paths.binary_vectors).map_err(|source| SnapshotError::OpenFile {
-        path: paths.binary_vectors.clone(),
-        source,
-    })?;
-    validate_crc(&paths.binary_vectors, meta.binary_vectors_crc32, &bv_bytes)?;
-    let bv_dim = usize::try_from(meta.binary_vectors_dimension).map_err(|_| {
-        SnapshotError::InvalidManifestLayout {
-            reason: "binary vectors dimension overflows usize".to_string(),
-        }
-    })?;
-    let bv_words = usize::try_from(meta.binary_vectors_words_per_vector).map_err(|_| {
-        SnapshotError::InvalidManifestLayout {
-            reason: "binary vectors words_per_vector overflows usize".to_string(),
-        }
-    })?;
-    let binary_vectors = bytes_to_binary_vectors(&bv_bytes, bv_dim, bv_words)?;
+    let binary_vectors = load_binary_vectors(&paths, &meta, cancellation)?;
 
     // Load and validate rank index.
-    let ri_bytes = fs::read(&paths.rank_index).map_err(|source| SnapshotError::OpenFile {
-        path: paths.rank_index.clone(),
-        source,
-    })?;
-    validate_crc(&paths.rank_index, meta.rank_index_crc32, &ri_bytes)?;
-    let rank_index: RankIndex =
-        serde_json::from_slice(&ri_bytes).map_err(|source| SnapshotError::InvalidManifest {
-            path: paths.rank_index.clone(),
-            source,
-        })?;
+    let rank_index = load_rank_index(&paths, &meta, cancellation)?;
 
     // Load and validate node-to-ID mapping.
-    let nm_bytes = fs::read(&paths.node_mapping).map_err(|source| SnapshotError::OpenFile {
-        path: paths.node_mapping.clone(),
-        source,
-    })?;
-    validate_crc(&paths.node_mapping, meta.node_to_id_crc32, &nm_bytes)?;
-    let node_to_id: Vec<Box<str>> =
-        serde_json::from_slice(&nm_bytes).map_err(|source| SnapshotError::InvalidManifest {
-            path: paths.node_mapping.clone(),
-            source,
-        })?;
+    let node_to_id = load_node_mapping(&paths, &meta, cancellation)?;
 
     tracing::info!(
         node_count = node_to_id.len(),
@@ -878,6 +886,92 @@ pub(crate) fn load_dfrr_state(v2_dir: &Path) -> Result<Option<DfrrReadyState>, S
         query_strategy: meta.query_strategy,
         node_to_id,
     }))
+}
+
+fn load_dfrr_state_metadata(paths: &DfrrStatePaths) -> Result<DfrrStateMetadata, SnapshotError> {
+    let meta_bytes = fs::read(&paths.meta).map_err(|source| SnapshotError::OpenFile {
+        path: paths.meta.clone(),
+        source,
+    })?;
+    serde_json::from_slice(&meta_bytes).map_err(|source| SnapshotError::InvalidManifest {
+        path: paths.meta.clone(),
+        source,
+    })
+}
+
+fn dfrr_state_identity_matches(meta: &DfrrStateMetadata, expected: &DfrrStateIdentity) -> bool {
+    meta.collection_identity.as_ref() == expected.collection_identity.as_ref()
+        && meta.state_fingerprint == expected.state_fingerprint
+        && meta.node_count == expected.node_count
+        && meta.dimension == expected.dimension
+}
+
+fn load_binary_vectors(
+    paths: &DfrrStatePaths,
+    meta: &DfrrStateMetadata,
+    cancellation: Option<&CancellationToken>,
+) -> Result<BinaryVectors, SnapshotError> {
+    check_restore_cancelled(cancellation, "restore-binary-vectors")?;
+    let bv_bytes = fs::read(&paths.binary_vectors).map_err(|source| SnapshotError::OpenFile {
+        path: paths.binary_vectors.clone(),
+        source,
+    })?;
+    validate_crc(&paths.binary_vectors, meta.binary_vectors_crc32, &bv_bytes)?;
+    let bv_dim = usize::try_from(meta.binary_vectors_dimension).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "binary vectors dimension overflows usize".to_string(),
+        }
+    })?;
+    let bv_words = usize::try_from(meta.binary_vectors_words_per_vector).map_err(|_| {
+        SnapshotError::InvalidManifestLayout {
+            reason: "binary vectors words_per_vector overflows usize".to_string(),
+        }
+    })?;
+    bytes_to_binary_vectors(&bv_bytes, bv_dim, bv_words)
+}
+
+fn load_rank_index(
+    paths: &DfrrStatePaths,
+    meta: &DfrrStateMetadata,
+    cancellation: Option<&CancellationToken>,
+) -> Result<RankIndex, SnapshotError> {
+    check_restore_cancelled(cancellation, "restore-rank-index")?;
+    let ri_bytes = fs::read(&paths.rank_index).map_err(|source| SnapshotError::OpenFile {
+        path: paths.rank_index.clone(),
+        source,
+    })?;
+    validate_crc(&paths.rank_index, meta.rank_index_crc32, &ri_bytes)?;
+    serde_json::from_slice(&ri_bytes).map_err(|source| SnapshotError::InvalidManifest {
+        path: paths.rank_index.clone(),
+        source,
+    })
+}
+
+fn load_node_mapping(
+    paths: &DfrrStatePaths,
+    meta: &DfrrStateMetadata,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<Box<str>>, SnapshotError> {
+    check_restore_cancelled(cancellation, "restore-node-mapping")?;
+    let nm_bytes = fs::read(&paths.node_mapping).map_err(|source| SnapshotError::OpenFile {
+        path: paths.node_mapping.clone(),
+        source,
+    })?;
+    validate_crc(&paths.node_mapping, meta.node_to_id_crc32, &nm_bytes)?;
+    serde_json::from_slice(&nm_bytes).map_err(|source| SnapshotError::InvalidManifest {
+        path: paths.node_mapping.clone(),
+        source,
+    })
+}
+
+fn check_restore_cancelled(
+    cancellation: Option<&CancellationToken>,
+    stage: &'static str,
+) -> Result<(), SnapshotError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(SnapshotError::Cancelled { stage });
+    }
+    Ok(())
 }
 
 /// Serialize `BinaryVectors` to raw LE u64 bytes.
@@ -1308,17 +1402,23 @@ mod tests {
             query_strategy,
             node_to_id,
         };
+        let identity = DfrrStateIdentity {
+            collection_identity: "snapshot-roundtrip".into(),
+            state_fingerprint: 42,
+            node_count: 8,
+            dimension: 4,
+        };
 
         // Write state to a temp directory (simulating a V2 snapshot dir).
         let v2_dir = temp_root();
         fs::create_dir_all(&v2_dir)?;
-        write_dfrr_state(&v2_dir, &state)?;
+        write_dfrr_state(&v2_dir, &state, &identity)?;
 
         // Verify files exist.
         assert!(dfrr_state_exists(&v2_dir));
 
         // Load it back.
-        let loaded = load_dfrr_state(&v2_dir)?;
+        let loaded = load_dfrr_state(&v2_dir, &identity, None)?;
         let loaded = loaded.expect("should have loaded persisted state");
 
         // Verify all components match.
@@ -1344,6 +1444,28 @@ mod tests {
         assert!(cluster_count > 0, "rank index should have clusters");
 
         fs::remove_dir_all(&v2_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn load_dfrr_state_honors_cancellation() -> Result<(), Box<dyn std::error::Error>> {
+        let identity = DfrrStateIdentity {
+            collection_identity: "cancelled-restore".into(),
+            state_fingerprint: 7,
+            node_count: 1,
+            dimension: 2,
+        };
+        let v2_dir = temp_root();
+        fs::create_dir_all(v2_dir.join(DFRR_STATE_DIR_NAME))?;
+        fs::write(
+            v2_dir.join(DFRR_STATE_DIR_NAME).join(DFRR_STATE_META_FILE_NAME),
+            br#"{"version":1,"collectionIdentity":"cancelled-restore","stateFingerprint":7,"nodeCount":1,"dimension":2}"#,
+        )?;
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let error = load_dfrr_state(&v2_dir, &identity, Some(&cancellation)).unwrap_err();
+        assert!(matches!(error, SnapshotError::Cancelled { .. }));
         Ok(())
     }
 }

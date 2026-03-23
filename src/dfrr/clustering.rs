@@ -28,6 +28,7 @@ use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryCentroid, RankIndex};
 use crate::errors::ClusteringError;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
+use semantic_code_shared::CancellationToken;
 
 /// Seed for k-means++ centroid selection, derived from the graph-level seed
 /// to ensure independence while remaining fully deterministic.
@@ -62,6 +63,15 @@ pub fn build_stride_centroids(
     vectors: &impl VectorStore,
     count: usize,
 ) -> Result<Vec<Vec<f32>>, ClusteringError> {
+    build_stride_centroids_cancellable(vectors, count, None)
+}
+
+fn build_stride_centroids_cancellable(
+    vectors: &impl VectorStore,
+    count: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<Vec<f32>>, ClusteringError> {
+    check_clustering_cancelled(cancellation, "stride-centroids")?;
     if vectors.is_empty() {
         return Err(ClusteringError::EmptyVectorStore);
     }
@@ -75,6 +85,9 @@ pub fn build_stride_centroids(
     let mut scratch = vec![0.0_f32; dim];
 
     for i in 0..effective_count {
+        if i % 64 == 0 {
+            check_clustering_cancelled(cancellation, "stride-centroids")?;
+        }
         let idx = i.saturating_mul(vectors.len()) / effective_count;
         let node = NodeId::try_from_usize(idx)?;
         vectors.dequantize_into(node, &mut scratch)?;
@@ -110,6 +123,15 @@ pub fn build_kmeans_pp_centroids(
     vectors: &impl VectorStore,
     count: usize,
 ) -> Result<Vec<Vec<f32>>, ClusteringError> {
+    build_kmeans_pp_centroids_cancellable(vectors, count, None)
+}
+
+fn build_kmeans_pp_centroids_cancellable(
+    vectors: &impl VectorStore,
+    count: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<Vec<f32>>, ClusteringError> {
+    check_clustering_cancelled(cancellation, "kmeanspp-selection")?;
     if vectors.is_empty() {
         return Err(ClusteringError::EmptyVectorStore);
     }
@@ -153,10 +175,12 @@ pub fn build_kmeans_pp_centroids(
         &centroids[0],
         &mut min_distances,
         &mut query_scratch,
+        cancellation,
     )?;
 
     // Select remaining centroids via D²-weighted sampling.
     for _ in 1..effective_count {
+        check_clustering_cancelled(cancellation, "kmeanspp-selection")?;
         // Build prefix sum of D² weights.
         let total_weight: f64 = min_distances.iter().map(|&d| f64::from(d)).sum();
         if total_weight <= 0.0 {
@@ -184,6 +208,7 @@ pub fn build_kmeans_pp_centroids(
             centroids.last().unwrap_or(&scratch),
             &mut min_distances,
             &mut query_scratch,
+            cancellation,
         )?;
     }
 
@@ -196,8 +221,12 @@ fn update_min_distances(
     centroid: &[f32],
     min_distances: &mut [f32],
     scratch: &mut [f32],
+    cancellation: Option<&CancellationToken>,
 ) -> Result<(), ClusteringError> {
     for (idx, min_dist) in min_distances.iter_mut().enumerate() {
+        if idx % 256 == 0 {
+            check_clustering_cancelled(cancellation, "kmeanspp-distance-update")?;
+        }
         let node = NodeId::try_from_usize(idx)?;
         vectors.dequantize_into(node, scratch)?;
         let norm_sq: f32 = scratch.iter().map(|v| v * v).sum();
@@ -257,7 +286,7 @@ pub fn lloyd_refine_spherical(
     centroids: &mut [Vec<f32>],
     iterations: usize,
 ) -> Result<(), ClusteringError> {
-    lloyd_refine_spherical_balanced(vectors, centroids, iterations, None)
+    lloyd_refine_spherical_balanced_cancellable(vectors, centroids, iterations, None, None)
 }
 
 /// Refine centroids with an explicit balance constraint.
@@ -271,6 +300,23 @@ pub fn lloyd_refine_spherical_balanced(
     iterations: usize,
     balance_constraint: Option<BalanceConstraint>,
 ) -> Result<(), ClusteringError> {
+    lloyd_refine_spherical_balanced_cancellable(
+        vectors,
+        centroids,
+        iterations,
+        balance_constraint,
+        None,
+    )
+}
+
+fn lloyd_refine_spherical_balanced_cancellable(
+    vectors: &impl VectorStore,
+    centroids: &mut [Vec<f32>],
+    iterations: usize,
+    balance_constraint: Option<BalanceConstraint>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), ClusteringError> {
+    check_clustering_cancelled(cancellation, "lloyd-iteration")?;
     if centroids.is_empty() || vectors.is_empty() {
         return Ok(());
     }
@@ -281,6 +327,7 @@ pub fn lloyd_refine_spherical_balanced(
     let mut scratch = vec![0.0_f32; dim];
 
     for _iter in 0..iterations {
+        check_clustering_cancelled(cancellation, "lloyd-iteration")?;
         // Precompute centroid norms for this iteration (centroids change each iter).
         let centroid_norms_sq: Vec<f32> = centroids
             .iter()
@@ -291,6 +338,9 @@ pub fn lloyd_refine_spherical_balanced(
         let mut assignments: Vec<(usize, f32, f32)> = Vec::with_capacity(n);
 
         for idx in 0..n {
+            if idx % 256 == 0 {
+                check_clustering_cancelled(cancellation, "lloyd-assignment")?;
+            }
             let node = NodeId::try_from_usize(idx)?;
             vectors.dequantize_into(node, &mut scratch)?;
 
@@ -325,6 +375,9 @@ pub fn lloyd_refine_spherical_balanced(
         let mut counts: Vec<usize> = vec![0; k];
 
         for (idx, &(cluster, _, _)) in assignments.iter().enumerate() {
+            if idx % 256 == 0 {
+                check_clustering_cancelled(cancellation, "lloyd-centroid-update")?;
+            }
             let node = NodeId::try_from_usize(idx)?;
             vectors.dequantize_into(node, &mut scratch)?;
 
@@ -488,6 +541,15 @@ pub fn assign_to_nearest_centroid(
     vectors: &impl VectorStore,
     centroids: &[Vec<f32>],
 ) -> Result<Vec<ClusterAssignment>, ClusteringError> {
+    assign_to_nearest_centroid_cancellable(vectors, centroids, None)
+}
+
+fn assign_to_nearest_centroid_cancellable(
+    vectors: &impl VectorStore,
+    centroids: &[Vec<f32>],
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<ClusterAssignment>, ClusteringError> {
+    check_clustering_cancelled(cancellation, "cluster-assignment")?;
     if vectors.is_empty() {
         return Err(ClusteringError::EmptyVectorStore);
     }
@@ -512,6 +574,9 @@ pub fn assign_to_nearest_centroid(
     let mut scratch = vec![0.0_f32; dim];
 
     for idx in 0..vectors.len() {
+        if idx % 256 == 0 {
+            check_clustering_cancelled(cancellation, "cluster-assignment")?;
+        }
         let node = NodeId::try_from_usize(idx)?;
         vectors.dequantize_into(node, &mut scratch)?;
 
@@ -577,14 +642,24 @@ pub fn build_kmeans_clustered_rank_index(
     count: usize,
     balance_constraint: Option<BalanceConstraint>,
 ) -> Result<ClusteredRankResult, ClusteringError> {
-    let mut centroids = build_kmeans_pp_centroids(vectors, count)?;
-    lloyd_refine_spherical_balanced(
+    build_kmeans_clustered_rank_index_cancellable(vectors, count, balance_constraint, None)
+}
+
+fn build_kmeans_clustered_rank_index_cancellable(
+    vectors: &impl VectorStore,
+    count: usize,
+    balance_constraint: Option<BalanceConstraint>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    let mut centroids = build_kmeans_pp_centroids_cancellable(vectors, count, cancellation)?;
+    lloyd_refine_spherical_balanced_cancellable(
         vectors,
         &mut centroids,
         LLOYD_ITERATIONS,
         balance_constraint,
+        cancellation,
     )?;
-    finalize_rank_index(vectors, centroids)
+    finalize_rank_index_cancellable(vectors, centroids, cancellation)
 }
 
 /// Build a clustered rank index using the specified algorithm.
@@ -597,11 +672,34 @@ pub fn build_clustered_rank_index_with_algorithm(
     algorithm: ClusteringAlgorithm,
     balance_constraint: Option<BalanceConstraint>,
 ) -> Result<ClusteredRankResult, ClusteringError> {
+    build_clustered_rank_index_with_algorithm_cancellable(
+        vectors,
+        count,
+        algorithm,
+        balance_constraint,
+        None,
+    )
+}
+
+pub(crate) fn build_clustered_rank_index_with_algorithm_cancellable(
+    vectors: &impl VectorStore,
+    count: usize,
+    algorithm: ClusteringAlgorithm,
+    balance_constraint: Option<BalanceConstraint>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    check_clustering_cancelled(cancellation, "rank-finalize")?;
     match algorithm {
-        ClusteringAlgorithm::Stride => build_clustered_rank_index(vectors, count),
-        ClusteringAlgorithm::KMeansPlusPlus => {
-            build_kmeans_clustered_rank_index(vectors, count, balance_constraint)
+        ClusteringAlgorithm::Stride => {
+            let centroids = build_stride_centroids_cancellable(vectors, count, cancellation)?;
+            finalize_rank_index_cancellable(vectors, centroids, cancellation)
         },
+        ClusteringAlgorithm::KMeansPlusPlus => build_kmeans_clustered_rank_index_cancellable(
+            vectors,
+            count,
+            balance_constraint,
+            cancellation,
+        ),
     }
 }
 
@@ -611,7 +709,16 @@ fn finalize_rank_index(
     vectors: &impl VectorStore,
     centroids: Vec<Vec<f32>>,
 ) -> Result<ClusteredRankResult, ClusteringError> {
-    let assignments = assign_to_nearest_centroid(vectors, &centroids)?;
+    finalize_rank_index_cancellable(vectors, centroids, None)
+}
+
+fn finalize_rank_index_cancellable(
+    vectors: &impl VectorStore,
+    centroids: Vec<Vec<f32>>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    check_clustering_cancelled(cancellation, "rank-finalize")?;
+    let assignments = assign_to_nearest_centroid_cancellable(vectors, &centroids, cancellation)?;
 
     let mut rank_index = RankIndex::build(&assignments)?;
     let effective_cluster_count = rank_index.cluster_count();
@@ -639,6 +746,16 @@ fn finalize_rank_index(
         default_cluster,
         effective_cluster_count,
     })
+}
+
+fn check_clustering_cancelled(
+    cancellation: Option<&CancellationToken>,
+    stage: &'static str,
+) -> Result<(), ClusteringError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ClusteringError::Cancelled { stage });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,5 +1315,23 @@ mod tests {
             result_a.effective_cluster_count, result_b.effective_cluster_count,
             "balanced clustering must be deterministic"
         );
+    }
+
+    #[test]
+    fn clustered_rank_index_cancellable_returns_cancelled_error() {
+        let vecs = generate_test_vectors(64, 8);
+        let store = make_store(&vecs);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let error = build_clustered_rank_index_with_algorithm_cancellable(
+            &store,
+            4,
+            ClusteringAlgorithm::KMeansPlusPlus,
+            None,
+            Some(&cancellation),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ClusteringError::Cancelled { .. }));
     }
 }

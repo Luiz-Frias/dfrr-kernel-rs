@@ -1,24 +1,28 @@
-//! Real DFRR kernel implementation with lazy-initialized state.
+//! Real DFRR kernel implementation with keyed ready-state orchestration.
 //!
-//! The kernel builds its internal DFRR structures (`FlatGraph`, `Float32Vectors`,
-//! `RankIndex`) from a `VectorIndex` on the first search call, using `OnceLock`
-//! for thread-safe, lock-free reads on subsequent queries.
+//! The kernel owns a runtime FSM keyed by collection/snapshot identity. Ready
+//! state is coalesced across concurrent warm/search callers, while explicit
+//! warm/materialize calls register collection bindings so search can behave as
+//! "load + run" instead of hiding a heavyweight first-query build.
 
-use crate::build::build_graph;
+use crate::build::build_graph_cancellable;
 use crate::config::{ClusteringConfig, DfrrConfig, QueryRankStrategyKind};
+use crate::dfrr::clustering::build_clustered_rank_index_with_algorithm_cancellable;
 use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
+use crate::snapshot::DfrrStateIdentity;
 use crate::types::NodeId;
 use crate::vectors::{BinaryVectors, Float32Vectors, StoredVectorSlice, VectorStore};
-use semantic_code_shared::{ErrorCode, ErrorEnvelope};
+use semantic_code_shared::{CancellationToken, ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
-    KernelSearchStats, VectorIndex, VectorKernel, VectorKernelKind, VectorMatch,
-    VectorSearchBackend, VectorSearchOutput,
+    KernelSearchStats, VectorIndex, VectorIndexStateKey, VectorKernel, VectorKernelKind,
+    VectorKernelWarmContext, VectorMatch, VectorSearchBackend, VectorSearchOutput,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 use tracing::instrument;
 
 /// Configuration for the DFRR kernel.
@@ -33,6 +37,7 @@ pub struct DfrrKernelConfig {
 }
 
 /// Lazily-initialized DFRR state built from a `VectorIndex`.
+#[derive(Debug)]
 pub(crate) struct DfrrReadyState {
     pub(crate) graph: FlatGraph,
     pub(crate) vectors: Float32Vectors,
@@ -46,39 +51,115 @@ pub(crate) struct DfrrReadyState {
 
 /// Real DFRR kernel that implements `VectorKernel`.
 ///
-/// On the first `search()` call, the kernel lazily builds DFRR structures
-/// (graph, vectors, rank index) from the `VectorIndex` data. Subsequent
-/// searches reuse the cached state via `OnceLock` (lock-free reads).
-///
-/// When a snapshot directory is configured via [`set_snapshot_dir`], the
-/// kernel will attempt to restore persisted state on first access, skipping
-/// the expensive cold-start rebuild. If no persisted state is found, the
-/// kernel builds from scratch and persists the result for future processes.
+/// Ready-state ownership stays inside the shared kernel singleton, but state is
+/// keyed by collection identity plus a stable payload fingerprint so multiple
+/// collections can safely share one `Arc<dyn VectorKernel>`.
 pub struct DfrrKernel {
     config: DfrrKernelConfig,
-    state: OnceLock<DfrrReadyState>,
-    /// Optional V2 snapshot directory for persisting/restoring DFRR state.
-    snapshot_dir: OnceLock<PathBuf>,
+    entries: RwLock<HashMap<KernelStateKey, Arc<ReadyEntry>>>,
+    bindings: RwLock<HashMap<VectorIndexStateKey, WarmBinding>>,
+    /// Optional legacy/default snapshot directory used only when search is
+    /// called without a prior explicit warm binding.
+    default_snapshot_dir: RwLock<Option<PathBuf>>,
 }
 
 impl std::fmt::Debug for DfrrKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DfrrKernel")
             .field("config", &self.config)
-            .field("initialized", &self.state.get().is_some())
-            .field("snapshot_dir", &self.snapshot_dir.get())
+            .field(
+                "entry_count",
+                &self.entries.read().map(|guard| guard.len()).ok(),
+            )
+            .field(
+                "binding_count",
+                &self.bindings.read().map(|guard| guard.len()).ok(),
+            )
+            .field(
+                "default_snapshot_dir",
+                &self
+                    .default_snapshot_dir
+                    .read()
+                    .map(|guard| guard.clone())
+                    .ok(),
+            )
             .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct KernelStateKey {
+    collection_identity: Arc<str>,
+    state_fingerprint: u64,
+    dimension: u32,
+    active_count: usize,
+}
+
+impl KernelStateKey {
+    fn from_index(index: &VectorIndex, collection_identity: Arc<str>) -> Self {
+        Self {
+            collection_identity,
+            state_fingerprint: index.state_fingerprint(),
+            dimension: index.dimension(),
+            active_count: index.active_count(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WarmBinding {
+    index_state: VectorIndexStateKey,
+    ready_key: KernelStateKey,
+    snapshot_dir: Option<PathBuf>,
+    allow_persist: bool,
+}
+
+impl WarmBinding {
+    fn from_context(index: &VectorIndex, context: &VectorKernelWarmContext) -> Self {
+        let collection_identity = Arc::<str>::from(context.collection_identity.clone());
+        Self {
+            index_state: index.state_key(),
+            ready_key: KernelStateKey::from_index(index, collection_identity),
+            snapshot_dir: context.snapshot_dir.clone(),
+            allow_persist: context.allow_persist,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum EntryState {
+    Absent,
+    Restoring,
+    Building,
+    Ready(Arc<DfrrReadyState>),
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct ReadyEntry {
+    state: Mutex<EntryState>,
+    notify: Condvar,
+}
+
+impl ReadyEntry {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(EntryState::Absent),
+            notify: Condvar::new(),
+        }
     }
 }
 
 impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
-    pub const fn new(config: DfrrKernelConfig) -> Self {
+    pub fn new(config: DfrrKernelConfig) -> Self {
         Self {
             config,
-            state: OnceLock::new(),
-            snapshot_dir: OnceLock::new(),
+            entries: RwLock::new(HashMap::new()),
+            bindings: RwLock::new(HashMap::new()),
+            default_snapshot_dir: RwLock::new(None),
         }
     }
 
@@ -94,7 +175,14 @@ impl DfrrKernel {
     /// If called after initialization, the directory is stored for future
     /// persistence but the already-built state is not affected.
     pub fn set_snapshot_dir(&self, dir: impl Into<PathBuf>) {
-        let _ = self.snapshot_dir.set(dir.into());
+        match self.default_snapshot_dir.write() {
+            Ok(mut guard) => {
+                *guard = Some(dir.into());
+            },
+            Err(_) => {
+                tracing::warn!("DFRR kernel snapshot-dir lock poisoned; ignoring update");
+            },
+        }
     }
 
     /// Search with an explicit per-call loop config override.
@@ -125,7 +213,7 @@ impl DfrrKernel {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_search"),
                 format!("DFRR search failed: {error}"),
-                semantic_code_shared::ErrorClass::NonRetriable,
+                ErrorClass::NonRetriable,
             )
         })?;
         let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
@@ -133,7 +221,7 @@ impl DfrrKernel {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_expansions_overflow"),
                 "DFRR expansion count overflowed u64",
-                semantic_code_shared::ErrorClass::NonRetriable,
+                ErrorClass::NonRetriable,
             )
             .with_metadata("expansions", result.expansions.to_string())
         })?;
@@ -170,56 +258,230 @@ impl DfrrKernel {
 
     /// Ensure the DFRR state is initialized from the given `VectorIndex`.
     ///
-    /// Attempts to restore from persisted snapshot first (if a snapshot
-    /// directory is configured). Falls back to building from scratch, then
-    /// persists the result for future processes.
-    fn ensure_ready(&self, index: &VectorIndex) -> Result<&DfrrReadyState, ErrorEnvelope> {
-        self.state.get_or_try_init(|| {
-            // Try restoring from persisted state.
-            if let Some(dir) = self.snapshot_dir.get() {
-                match crate::snapshot::load_dfrr_state(dir) {
+    /// Explicit warm bindings are preferred; when absent, search falls back to
+    /// a best-effort binding derived from the legacy default snapshot dir or
+    /// the live index identity.
+    fn ensure_ready(&self, index: &VectorIndex) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let binding = self.binding_for_search(index);
+        self.ensure_ready_for(index, &binding, None)
+    }
+
+    fn binding_for_search(&self, index: &VectorIndex) -> WarmBinding {
+        let state_key = index.state_key();
+        if let Ok(guard) = self.bindings.read()
+            && let Some(binding) = guard.get(&state_key)
+        {
+            return binding.clone();
+        }
+        self.fallback_binding(index)
+    }
+
+    fn fallback_binding(&self, index: &VectorIndex) -> WarmBinding {
+        let snapshot_dir = self
+            .default_snapshot_dir
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let allow_persist = snapshot_dir.is_some();
+        let collection_identity = snapshot_dir.as_ref().map_or_else(
+            || Arc::<str>::from(format!("dfrr-live-{}", index.state_key().instance_id)),
+            |dir| Arc::<str>::from(dir.display().to_string()),
+        );
+        WarmBinding {
+            index_state: index.state_key(),
+            ready_key: KernelStateKey::from_index(index, collection_identity),
+            snapshot_dir,
+            allow_persist,
+        }
+    }
+
+    fn register_binding(&self, binding: WarmBinding) -> Result<(), ErrorEnvelope> {
+        self.bindings
+            .write()
+            .map_err(|_| kernel_lock_error("bindings_write"))?
+            .insert(binding.index_state, binding);
+        Ok(())
+    }
+
+    fn promote_binding(&self, binding: &WarmBinding) -> Result<(), ErrorEnvelope> {
+        {
+            let mut guard = self
+                .bindings
+                .write()
+                .map_err(|_| kernel_lock_error("bindings_write"))?;
+            guard.retain(|state_key, existing| {
+                existing.ready_key.collection_identity.as_ref()
+                    != binding.ready_key.collection_identity.as_ref()
+                    || *state_key == binding.index_state
+            });
+            guard.insert(binding.index_state, binding.clone());
+        }
+        self.entries
+            .write()
+            .map_err(|_| kernel_lock_error("entries_write"))?
+            .retain(|key, _| {
+                key.collection_identity.as_ref() != binding.ready_key.collection_identity.as_ref()
+                    || *key == binding.ready_key
+            });
+        Ok(())
+    }
+
+    fn entry_for_key(&self, key: &KernelStateKey) -> Result<Arc<ReadyEntry>, ErrorEnvelope> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| kernel_lock_error("entries_write"))?;
+        Ok(Arc::clone(
+            guard
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(ReadyEntry::new())),
+        ))
+    }
+
+    fn ensure_ready_for(
+        &self,
+        index: &VectorIndex,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        self.register_binding(binding.clone())?;
+        let entry = self.entry_for_key(&binding.ready_key)?;
+
+        loop {
+            let state_guard = entry
+                .state
+                .lock()
+                .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+            match &*state_guard {
+                EntryState::Ready(state) => return Ok(Arc::clone(state)),
+                EntryState::Restoring | EntryState::Building => {
+                    let guard = wait_for_entry_state(&entry, state_guard, cancellation)?;
+                    drop(guard);
+                    continue;
+                },
+                EntryState::Absent | EntryState::Failed | EntryState::Cancelled => {
+                    drop(state_guard);
+                },
+            }
+
+            if binding.snapshot_dir.is_some() {
+                Self::transition_entry(&entry, EntryState::Restoring)?;
+                match Self::try_restore_ready_state(binding, cancellation) {
                     Ok(Some(state)) => {
-                        // Validate that persisted state matches current index.
-                        if state.node_to_id.len() == index.active_count()
-                            && state.vectors.dimension() == index.dimension() as usize
-                        {
-                            return Ok(state);
-                        }
-                        tracing::info!(
-                            persisted_nodes = state.node_to_id.len(),
-                            index_active = index.active_count(),
-                            persisted_dim = state.vectors.dimension(),
-                            index_dim = index.dimension(),
-                            "persisted DFRR state stale; rebuilding"
-                        );
+                        self.publish_ready_state(&entry, binding, &state)?;
+                        return Ok(state);
                     },
-                    Ok(None) => {
-                        tracing::debug!("no persisted DFRR state found; building from scratch");
-                    },
+                    Ok(None) => {},
                     Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "failed to load persisted DFRR state; building from scratch"
-                        );
+                        Self::publish_error_state(&entry, &error)?;
+                        return Err(error);
                     },
                 }
             }
 
-            // Build from scratch.
-            let state = build_dfrr_state(index, self.config)?;
+            Self::transition_entry(&entry, EntryState::Building)?;
+            match self.build_ready_state(index, binding, cancellation) {
+                Ok(state) => {
+                    self.publish_ready_state(&entry, binding, &state)?;
+                    return Ok(state);
+                },
+                Err(error) => {
+                    Self::publish_error_state(&entry, &error)?;
+                    return Err(error);
+                },
+            }
+        }
+    }
 
-            // Persist for future processes.
-            if let Some(dir) = self.snapshot_dir.get()
-                && let Err(error) = crate::snapshot::write_dfrr_state(dir, &state)
-            {
+    fn transition_entry(entry: &ReadyEntry, next: EntryState) -> Result<(), ErrorEnvelope> {
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        *guard = next;
+        drop(guard);
+        entry.notify.notify_all();
+        Ok(())
+    }
+
+    fn publish_ready_state(
+        &self,
+        entry: &ReadyEntry,
+        binding: &WarmBinding,
+        state: &Arc<DfrrReadyState>,
+    ) -> Result<(), ErrorEnvelope> {
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        *guard = EntryState::Ready(Arc::clone(state));
+        drop(guard);
+        entry.notify.notify_all();
+        self.promote_binding(binding)?;
+        Ok(())
+    }
+
+    fn publish_error_state(entry: &ReadyEntry, error: &ErrorEnvelope) -> Result<(), ErrorEnvelope> {
+        let next = if error.is_cancelled() {
+            EntryState::Cancelled
+        } else {
+            EntryState::Failed
+        };
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        *guard = next;
+        drop(guard);
+        entry.notify.notify_all();
+        Ok(())
+    }
+
+    fn try_restore_ready_state(
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<Arc<DfrrReadyState>>, ErrorEnvelope> {
+        let Some(snapshot_dir) = binding.snapshot_dir.as_deref() else {
+            return Ok(None);
+        };
+        let identity = persisted_identity(binding)?;
+        match crate::snapshot::load_dfrr_state(snapshot_dir, &identity, cancellation) {
+            Ok(Some(state)) => Ok(Some(Arc::new(state))),
+            Ok(None) => Ok(None),
+            Err(crate::errors::SnapshotError::Cancelled { stage }) => {
+                Err(cancelled_ready_state_error(stage))
+            },
+            Err(error) => {
                 tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
+                    %error,
+                    "failed to restore persisted DFRR state; rebuilding from collection data"
+                );
+                Ok(None)
+            },
+        }
+    }
+
+    fn build_ready_state(
+        &self,
+        index: &VectorIndex,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let state = Arc::new(build_dfrr_state(index, self.config, cancellation)?);
+        if binding.allow_persist
+            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
+        {
+            let identity = persisted_identity(binding)?;
+            if let Err(error) = crate::snapshot::write_dfrr_state(snapshot_dir, &state, &identity) {
+                tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
                     %error,
                     "failed to persist DFRR state (non-fatal)"
                 );
             }
-
-            Ok(state)
-        })
+        }
+        Ok(state)
     }
 }
 
@@ -230,6 +492,17 @@ impl VectorKernel for DfrrKernel {
 
     fn set_snapshot_dir(&self, dir: &std::path::Path) {
         Self::set_snapshot_dir(self, dir.to_path_buf());
+    }
+
+    fn warm(
+        &self,
+        index: &VectorIndex,
+        context: &VectorKernelWarmContext,
+        cancellation: Option<&CancellationToken>,
+    ) -> semantic_code_shared::Result<()> {
+        let binding = WarmBinding::from_context(index, context);
+        self.ensure_ready_for(index, &binding, cancellation)
+            .map(|_| ())
     }
 
     fn search_with_config_override(
@@ -247,7 +520,7 @@ impl VectorKernel for DfrrKernel {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_config_parse"),
                 format!("failed to parse DfrrLoopConfig override: {error}"),
-                semantic_code_shared::ErrorClass::NonRetriable,
+                ErrorClass::NonRetriable,
             )
         })?;
         self.search_with_loop_config(index, query, limit, loop_config)
@@ -288,7 +561,7 @@ impl VectorKernel for DfrrKernel {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_search"),
                 format!("DFRR search failed: {error}"),
-                semantic_code_shared::ErrorClass::NonRetriable,
+                ErrorClass::NonRetriable,
             )
         })?;
         let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
@@ -298,7 +571,7 @@ impl VectorKernel for DfrrKernel {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_expansions_overflow"),
                 "DFRR expansion count overflowed u64",
-                semantic_code_shared::ErrorClass::NonRetriable,
+                ErrorClass::NonRetriable,
             )
             .with_metadata("expansions", result.expansions.to_string())
         })?;
@@ -331,6 +604,88 @@ impl VectorKernel for DfrrKernel {
                 kernel_search_duration_ns,
             },
         })
+    }
+}
+
+fn wait_for_entry_state<'a>(
+    entry: &ReadyEntry,
+    mut guard: std::sync::MutexGuard<'a, EntryState>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<std::sync::MutexGuard<'a, EntryState>, ErrorEnvelope> {
+    while matches!(*guard, EntryState::Restoring | EntryState::Building) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(cancelled_ready_state_error("wait-ready-state"));
+        }
+        let (next_guard, _) = entry
+            .notify
+            .wait_timeout(guard, Duration::from_millis(25))
+            .map_err(|_| kernel_lock_error("entry_state_wait"))?;
+        guard = next_guard;
+    }
+    Ok(guard)
+}
+
+fn persisted_identity(binding: &WarmBinding) -> Result<DfrrStateIdentity, ErrorEnvelope> {
+    Ok(DfrrStateIdentity {
+        collection_identity: binding
+            .ready_key
+            .collection_identity
+            .to_string()
+            .into_boxed_str(),
+        state_fingerprint: binding.ready_key.state_fingerprint,
+        node_count: u32::try_from(binding.ready_key.active_count).map_err(|_| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_node_count_overflow"),
+                "DFRR node count overflow while building persisted identity",
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("count", binding.ready_key.active_count.to_string())
+        })?,
+        dimension: binding.ready_key.dimension,
+    })
+}
+
+fn kernel_lock_error(operation: &'static str) -> ErrorEnvelope {
+    ErrorEnvelope::unexpected(
+        ErrorCode::new("vector", "dfrr_state_lock_poisoned"),
+        "DFRR kernel state lock is poisoned",
+        ErrorClass::NonRetriable,
+    )
+    .with_metadata("operation", operation)
+}
+
+fn cancelled_ready_state_error(stage: &'static str) -> ErrorEnvelope {
+    ErrorEnvelope::cancelled(format!("DFRR ready-state cancelled during {stage}"))
+        .with_metadata("stage", stage)
+}
+
+fn map_dfrr_build_error(error: crate::errors::BuildError) -> ErrorEnvelope {
+    match error {
+        crate::errors::BuildError::Cancelled { stage } => cancelled_ready_state_error(stage),
+        other => ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_graph_build"),
+            format!("failed to build DFRR graph: {other}"),
+        ),
+    }
+}
+
+fn map_dfrr_reorder_error(error: crate::errors::BuildError) -> ErrorEnvelope {
+    match error {
+        crate::errors::BuildError::Cancelled { stage } => cancelled_ready_state_error(stage),
+        other => ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_graph_reorder"),
+            format!("failed to apply RCM graph reordering: {other}"),
+        ),
+    }
+}
+
+fn map_dfrr_clustering_error(error: crate::errors::ClusteringError) -> ErrorEnvelope {
+    match error {
+        crate::errors::ClusteringError::Cancelled { stage } => cancelled_ready_state_error(stage),
+        other => ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_rank_build"),
+            format!("failed to build clustered rank index: {other}"),
+        ),
     }
 }
 
@@ -384,6 +739,7 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
 fn build_dfrr_state(
     index: &VectorIndex,
     config: DfrrKernelConfig,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<DfrrReadyState, ErrorEnvelope> {
     let active = index.active_records();
     let span = tracing::Span::current();
@@ -420,42 +776,31 @@ fn build_dfrr_state(
             format!("failed to create FlatGraph: {error}"),
         )
     })?;
-    let build_result = build_graph(&mut graph, &vectors, config.graph_config).map_err(|error| {
-        ErrorEnvelope::invariant(
-            ErrorCode::new("vector", "dfrr_graph_build"),
-            format!("failed to build DFRR graph: {error}"),
-        )
-    })?;
+    let build_result =
+        build_graph_cancellable(&mut graph, &vectors, config.graph_config, cancellation)
+            .map_err(map_dfrr_build_error)?;
     graph.set_max_populated_level(build_result.max_populated_level());
     graph.set_level_entrypoints(build_result.level_entrypoints().to_vec());
 
     // Apply Reverse Cuthill-McKee reordering for cache-friendly graph traversal.
-    crate::reorder::reorder_graph(
+    crate::reorder::reorder_graph_cancellable(
         &mut graph,
         &mut vectors,
         &mut binary_vectors,
         &mut node_to_id,
+        cancellation,
     )
-    .map_err(|error| {
-        ErrorEnvelope::invariant(
-            ErrorCode::new("vector", "dfrr_graph_reorder"),
-            format!("failed to apply RCM graph reordering: {error}"),
-        )
-    })?;
+    .map_err(map_dfrr_reorder_error)?;
 
     // Build rank index with real clustering for distance-based rank distributions.
-    let clustered = crate::dfrr::clustering::build_clustered_rank_index_with_algorithm(
+    let clustered = build_clustered_rank_index_with_algorithm_cancellable(
         &vectors,
         config.clustering.cluster_count.value(),
         config.clustering.algorithm,
         config.clustering.balance_constraint,
+        cancellation,
     )
-    .map_err(|error| {
-        ErrorEnvelope::invariant(
-            ErrorCode::new("vector", "dfrr_rank_build"),
-            format!("failed to build clustered rank index: {error}"),
-        )
-    })?;
+    .map_err(map_dfrr_clustering_error)?;
 
     let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
 
@@ -580,4 +925,154 @@ fn build_binary_vectors(vectors: &Float32Vectors) -> Result<BinaryVectors, Error
             format!("failed to build BinaryVectors: {error}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semantic_code_vector::{HnswParams, VectorRecord};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_index(records: &[(&str, Vec<f32>)]) -> semantic_code_shared::Result<VectorIndex> {
+        let mut index = VectorIndex::new(2, HnswParams::default())?;
+        index.insert(
+            records
+                .iter()
+                .map(|(id, vector)| VectorRecord {
+                    id: (*id).into(),
+                    vector: vector.clone(),
+                })
+                .collect(),
+        )?;
+        Ok(index)
+    }
+
+    fn temp_snapshot_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "dfrr-kernel-{name}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn warm_is_idempotent_for_same_binding() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let snapshot_dir = temp_snapshot_dir("idempotent");
+        std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
+        let context = VectorKernelWarmContext::new("collection-a", Some(snapshot_dir), true);
+
+        kernel.warm(&index, &context, None)?;
+        kernel.warm(&index, &context, None)?;
+
+        assert_eq!(
+            kernel.entries.read().map(|guard| guard.len()).unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            kernel.bindings.read().map(|guard| guard.len()).unwrap_or(0),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_kernel_keeps_collection_states_isolated() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index_a = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let index_b = make_index(&[("doc_x", vec![1.0, 0.0]), ("doc_y", vec![0.0, 1.0])])?;
+
+        kernel.warm(
+            &index_a,
+            &VectorKernelWarmContext::new("collection-a", None, false),
+            None,
+        )?;
+        kernel.warm(
+            &index_b,
+            &VectorKernelWarmContext::new("collection-b", None, false),
+            None,
+        )?;
+
+        let output_a = kernel.search(&index_a, &[1.0, 0.0], 1, VectorSearchBackend::F32Hnsw)?;
+        let output_b = kernel.search(&index_b, &[0.0, 1.0], 1, VectorSearchBackend::F32Hnsw)?;
+        assert_eq!(output_a.matches[0].id.as_ref(), "doc_a");
+        assert_eq!(output_b.matches[0].id.as_ref(), "doc_y");
+        assert_eq!(
+            kernel.entries.read().map(|guard| guard.len()).unwrap_or(0),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_collection_key_does_not_reuse_wrong_ready_state() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index_a = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let context = VectorKernelWarmContext::new("shared-collection", None, false);
+        kernel.warm(&index_a, &context, None)?;
+        let first_fingerprint = kernel
+            .bindings
+            .read()
+            .map_err(|_| kernel_lock_error("bindings_read"))?
+            .get(&index_a.state_key())
+            .map(|binding| binding.ready_key.state_fingerprint)
+            .ok_or_else(|| kernel_lock_error("binding_missing"))?;
+
+        let index_b = make_index(&[("doc_c", vec![0.0, 1.0]), ("doc_d", vec![1.0, 0.0])])?;
+        kernel.warm(&index_b, &context, None)?;
+        let second_fingerprint = kernel
+            .bindings
+            .read()
+            .map_err(|_| kernel_lock_error("bindings_read"))?
+            .get(&index_b.state_key())
+            .map(|binding| binding.ready_key.state_fingerprint)
+            .ok_or_else(|| kernel_lock_error("binding_missing"))?;
+
+        assert_ne!(first_fingerprint, second_fingerprint);
+        assert_eq!(
+            kernel.entries.read().map(|guard| guard.len()).unwrap_or(0),
+            1
+        );
+
+        let output = kernel.search(&index_b, &[0.0, 1.0], 1, VectorSearchBackend::F32Hnsw)?;
+        assert_eq!(output.matches[0].id.as_ref(), "doc_c");
+        Ok(())
+    }
+
+    #[test]
+    fn warm_retry_after_cancellation_recovers_cleanly() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let context = VectorKernelWarmContext::new("cancel-retry", None, false);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let error = kernel
+            .warm(&index, &context, Some(&cancellation))
+            .err()
+            .ok_or_else(|| kernel_lock_error("expected_cancelled_warm"))?;
+        assert!(error.is_cancelled());
+        let binding = kernel
+            .bindings
+            .read()
+            .map_err(|_| kernel_lock_error("bindings_read"))?
+            .get(&index.state_key())
+            .cloned()
+            .ok_or_else(|| kernel_lock_error("binding_missing"))?;
+        let entry = kernel.entry_for_key(&binding.ready_key)?;
+        let state = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        assert!(matches!(*state, EntryState::Cancelled));
+        drop(state);
+
+        kernel.warm(&index, &context, None)?;
+        let output = kernel.search(&index, &[1.0, 0.0], 1, VectorSearchBackend::F32Hnsw)?;
+        assert_eq!(output.matches[0].id.as_ref(), "doc_a");
+        Ok(())
+    }
 }

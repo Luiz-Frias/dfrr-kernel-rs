@@ -20,16 +20,20 @@
 
 use std::collections::VecDeque;
 
-use crate::errors::{BuildError, GraphError, VectorStoreError};
+use crate::errors::{BuildError, GraphError};
 use crate::graph::{EMPTY_NEIGHBOR, FlatGraph, LevelGraph};
 use crate::types::NodeId;
 use crate::vectors::{BinaryVectors, Float32Vectors, VectorStore};
+use semantic_code_shared::CancellationToken;
 use tracing::instrument;
 
 /// Compute the Reverse Cuthill-McKee ordering on the given level.
 ///
 /// Returns `perm` where `perm[new_id] = old_id`.
-fn rcm_ordering(level: &LevelGraph) -> Result<Vec<usize>, GraphError> {
+fn rcm_ordering(
+    level: &LevelGraph,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<usize>, BuildError> {
     let n = level.node_count();
     if n == 0 {
         return Ok(Vec::new());
@@ -39,6 +43,9 @@ fn rcm_ordering(level: &LevelGraph) -> Result<Vec<usize>, GraphError> {
     let mut start_node = 0_usize;
     let mut min_degree = usize::MAX;
     for i in 0..n {
+        if i % 256 == 0 {
+            check_reorder_cancelled(cancellation, "reorder-ordering")?;
+        }
         let node = NodeId::try_from_usize(i)?;
         let deg = level.degree(node)?;
         if deg < min_degree || (deg == min_degree && i < start_node) {
@@ -70,6 +77,9 @@ fn rcm_ordering(level: &LevelGraph) -> Result<Vec<usize>, GraphError> {
         order.push(seed);
 
         while let Some(current) = queue.pop_front() {
+            if order.len() % 256 == 0 {
+                check_reorder_cancelled(cancellation, "reorder-bfs")?;
+            }
             let current_node = NodeId::try_from_usize(current)?;
             let neighbors = level.active_neighbors(current_node)?;
 
@@ -124,6 +134,7 @@ fn inverse_permutation(perm: &[usize]) -> Vec<usize> {
 /// Reorder a single level's adjacency buffer according to the permutation.
 ///
 /// Both row order and neighbor values are remapped.
+#[cfg(test)]
 fn reorder_level(level: &mut LevelGraph, perm: &[usize], inv: &[usize]) -> Result<(), GraphError> {
     let n = level.node_count();
     let max_n = level.max_neighbors() as usize;
@@ -187,21 +198,95 @@ fn reorder_level(level: &mut LevelGraph, perm: &[usize], inv: &[usize]) -> Resul
     Ok(())
 }
 
-/// Reorder `Float32Vectors` rows according to the permutation.
-fn reorder_f32_vectors(
+fn reorder_level_cancellable(
+    level: &mut LevelGraph,
+    perm: &[usize],
+    inv: &[usize],
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), BuildError> {
+    let n = level.node_count();
+    let max_n = level.max_neighbors() as usize;
+    if n == 0 || max_n == 0 {
+        return Ok(());
+    }
+
+    let mut new_adj = vec![EMPTY_NEIGHBOR; n * max_n];
+
+    for new_id in 0..n {
+        if new_id % 128 == 0 {
+            check_reorder_cancelled(cancellation, "reorder-adjacency")?;
+        }
+        let old_id = perm.get(new_id).copied().unwrap_or(new_id);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "node indices are bounded by graph node_count which fits u32"
+        )]
+        let old_start = old_id.checked_mul(max_n).ok_or(BuildError::Graph(
+            GraphError::IndexArithmeticOverflow {
+                node: old_id as u32,
+                slot: 0,
+                max_neighbors: max_n as u32,
+            },
+        ))?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "node indices are bounded by graph node_count which fits u32"
+        )]
+        let new_start = new_id.checked_mul(max_n).ok_or(BuildError::Graph(
+            GraphError::IndexArithmeticOverflow {
+                node: new_id as u32,
+                slot: 0,
+                max_neighbors: max_n as u32,
+            },
+        ))?;
+
+        for slot in 0..max_n {
+            let old_neighbor = level
+                .adjacency
+                .get(old_start + slot)
+                .copied()
+                .unwrap_or(EMPTY_NEIGHBOR);
+            if old_neighbor == EMPTY_NEIGHBOR {
+                if let Some(dest) = new_adj.get_mut(new_start + slot) {
+                    *dest = EMPTY_NEIGHBOR;
+                }
+            } else {
+                let old_idx = old_neighbor as usize;
+                let new_neighbor = inv.get(old_idx).copied().unwrap_or(old_idx);
+                let remapped = u32::try_from(new_neighbor).map_err(|_| {
+                    BuildError::Graph(GraphError::NodeCountConversionOverflow {
+                        value: new_neighbor,
+                    })
+                })?;
+                if let Some(dest) = new_adj.get_mut(new_start + slot) {
+                    *dest = remapped;
+                }
+            }
+        }
+    }
+
+    level.adjacency = new_adj;
+    Ok(())
+}
+
+fn reorder_f32_vectors_cancellable(
     vectors: &Float32Vectors,
     perm: &[usize],
-) -> Result<Float32Vectors, VectorStoreError> {
+    cancellation: Option<&CancellationToken>,
+) -> Result<Float32Vectors, BuildError> {
     let n = vectors.len();
     let dim = vectors.dimension();
     if n == 0 || dim == 0 {
-        return Float32Vectors::from_f32::<&[f32]>(&[]);
+        return Float32Vectors::from_f32::<&[f32]>(&[]).map_err(BuildError::VectorStore);
     }
 
     let src = vectors.flat_buffer();
     let mut new_buf = vec![0.0_f32; n * dim];
 
     for new_id in 0..n {
+        if new_id % 128 == 0 {
+            check_reorder_cancelled(cancellation, "reorder-vectors")?;
+        }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         let src_start = old_id * dim;
         let dst_start = new_id * dim;
@@ -213,14 +298,14 @@ fn reorder_f32_vectors(
         }
     }
 
-    Float32Vectors::from_flat(dim, new_buf)
+    Float32Vectors::from_flat(dim, new_buf).map_err(BuildError::VectorStore)
 }
 
-/// Reorder `BinaryVectors` rows according to the permutation.
-fn reorder_binary_vectors(
+fn reorder_binary_vectors_cancellable(
     binary: &BinaryVectors,
     perm: &[usize],
-) -> Result<BinaryVectors, VectorStoreError> {
+    cancellation: Option<&CancellationToken>,
+) -> Result<BinaryVectors, BuildError> {
     let n = binary.len();
     let wpv = binary.words_per_vector();
     if n == 0 || wpv == 0 {
@@ -231,6 +316,9 @@ fn reorder_binary_vectors(
     let mut new_buf = vec![0_u64; n * wpv];
 
     for new_id in 0..n {
+        if new_id % 128 == 0 {
+            check_reorder_cancelled(cancellation, "reorder-binary-vectors")?;
+        }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         let src_start = old_id * wpv;
         let dst_start = new_id * wpv;
@@ -242,7 +330,7 @@ fn reorder_binary_vectors(
         }
     }
 
-    BinaryVectors::from_flat(binary.dimension(), wpv, new_buf)
+    BinaryVectors::from_flat(binary.dimension(), wpv, new_buf).map_err(BuildError::VectorStore)
 }
 
 /// Apply Reverse Cuthill-McKee reordering to all node-indexed structures.
@@ -266,6 +354,18 @@ pub fn reorder_graph(
     binary_vectors: &mut BinaryVectors,
     node_to_id: &mut Vec<Box<str>>,
 ) -> Result<(), BuildError> {
+    reorder_graph_cancellable(graph, vectors, binary_vectors, node_to_id, None)
+}
+
+/// Apply Reverse Cuthill-McKee reordering with cooperative cancellation.
+pub fn reorder_graph_cancellable(
+    graph: &mut FlatGraph,
+    vectors: &mut Float32Vectors,
+    binary_vectors: &mut BinaryVectors,
+    node_to_id: &mut Vec<Box<str>>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), BuildError> {
+    check_reorder_cancelled(cancellation, "reorder-ordering")?;
     let base_level = graph.level(0).map_err(BuildError::Graph)?;
     let n = base_level.node_count();
     let span = tracing::Span::current();
@@ -276,14 +376,14 @@ pub fn reorder_graph(
     }
 
     // 1. Compute RCM ordering on base layer.
-    let perm = rcm_ordering(base_level).map_err(BuildError::Graph)?;
+    let perm = rcm_ordering(base_level, cancellation)?;
     debug_assert_eq!(perm.len(), n, "RCM permutation must cover all nodes");
 
     let inv = inverse_permutation(&perm);
 
     // 2. Reorder graph adjacency for every level.
     for level in &mut graph.levels {
-        reorder_level(level, &perm, &inv).map_err(BuildError::Graph)?;
+        reorder_level_cancellable(level, &perm, &inv, cancellation)?;
     }
 
     // 3. Remap entrypoints.
@@ -303,16 +403,18 @@ pub fn reorder_graph(
     }
 
     // 4. Reorder vectors.
-    *vectors = reorder_f32_vectors(vectors, &perm).map_err(BuildError::VectorStore)?;
+    *vectors = reorder_f32_vectors_cancellable(vectors, &perm, cancellation)?;
 
     // 5. Reorder binary vectors.
-    *binary_vectors =
-        reorder_binary_vectors(binary_vectors, &perm).map_err(BuildError::VectorStore)?;
+    *binary_vectors = reorder_binary_vectors_cancellable(binary_vectors, &perm, cancellation)?;
 
     // 6. Reorder node-to-ID mapping.
     let old_node_to_id = std::mem::take(node_to_id);
     *node_to_id = Vec::with_capacity(n);
     for new_id in 0..n {
+        if new_id % 128 == 0 {
+            check_reorder_cancelled(cancellation, "reorder-node-mapping")?;
+        }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         let id = old_node_to_id.get(old_id).cloned().unwrap_or_default();
         node_to_id.push(id);
@@ -320,6 +422,16 @@ pub fn reorder_graph(
 
     tracing::info!(node_count = n, "applied RCM graph reordering");
 
+    Ok(())
+}
+
+fn check_reorder_cancelled(
+    cancellation: Option<&CancellationToken>,
+    stage: &'static str,
+) -> Result<(), BuildError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(BuildError::Cancelled { stage });
+    }
     Ok(())
 }
 
@@ -353,7 +465,7 @@ mod tests {
         build_graph(&mut graph, &vectors, config).unwrap();
 
         let base = graph.level(0).unwrap();
-        let perm = rcm_ordering(base).unwrap();
+        let perm = rcm_ordering(base, None).unwrap();
 
         assert_eq!(perm.len(), 50);
         let mut sorted = perm.clone();
@@ -379,7 +491,7 @@ mod tests {
             .map(|i| base.degree(NodeId::try_from_usize(i).unwrap()).unwrap())
             .collect();
 
-        let perm = rcm_ordering(base).unwrap();
+        let perm = rcm_ordering(base, None).unwrap();
         let inv = inverse_permutation(&perm);
 
         // Apply reorder to graph only.

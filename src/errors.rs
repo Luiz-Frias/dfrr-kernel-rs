@@ -151,6 +151,12 @@ pub enum GraphError {
 /// HNSW build-time errors.
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum BuildError {
+    /// Build or reorder was cancelled cooperatively.
+    #[error("DFRR build cancelled during {stage}")]
+    Cancelled {
+        /// Build stage that observed cancellation.
+        stage: &'static str,
+    },
     /// Failed to map a node to a configured level.
     #[error(
         "node {node} was assigned level {level} but this build supports only 0..={max_level} levels"
@@ -220,6 +226,12 @@ pub enum BuildError {
 /// Snapshot I/O and format errors for DFRR persistence.
 #[derive(Debug, Error)]
 pub enum SnapshotError {
+    /// Snapshot restore was cancelled cooperatively.
+    #[error("DFRR snapshot restore cancelled during {stage}")]
+    Cancelled {
+        /// Restore stage that observed cancellation.
+        stage: &'static str,
+    },
     /// Snapshot runtime/version mismatch.
     #[error("unsupported snapshot version {found}, expected {expected}")]
     VersionMismatch {
@@ -541,6 +553,12 @@ pub enum VectorStoreError {
 /// Errors for clustering operations during DFRR state initialization.
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum ClusteringError {
+    /// Clustering/rank-index build was cancelled cooperatively.
+    #[error("DFRR clustering cancelled during {stage}")]
+    Cancelled {
+        /// Clustering stage that observed cancellation.
+        stage: &'static str,
+    },
     /// Cannot cluster an empty vector store.
     #[error("cannot cluster: vector store is empty")]
     EmptyVectorStore,
@@ -887,8 +905,10 @@ impl From<GraphError> for ErrorEnvelope {
 }
 
 impl BuildError {
+    #[expect(dead_code, reason = "kept for future stable envelope mapping helpers")]
     fn error_code(&self) -> ErrorCode {
         match self {
+            Self::Cancelled { .. } => ErrorCode::new("dfrr", "build_cancelled"),
             Self::NodeLevelOutOfBounds { .. } => {
                 ErrorCode::new("dfrr", "build_node_level_out_of_bounds")
             },
@@ -911,67 +931,101 @@ impl BuildError {
 
 impl From<BuildError> for ErrorEnvelope {
     fn from(error: BuildError) -> Self {
-        let mut envelope = Self::unexpected(
-            error.error_code(),
-            error.to_string(),
-            ErrorClass::NonRetriable,
-        );
         match error {
+            BuildError::Cancelled { stage } => {
+                Self::cancelled(format!("DFRR build cancelled during {stage}"))
+                    .with_metadata("stage", stage)
+            },
             BuildError::NodeLevelOutOfBounds {
                 node,
                 level,
                 max_level,
             } => {
+                let mut envelope = Self::unexpected(
+                    ErrorCode::new("dfrr", "build_node_level_out_of_bounds"),
+                    BuildError::NodeLevelOutOfBounds {
+                        node,
+                        level,
+                        max_level,
+                    }
+                    .to_string(),
+                    ErrorClass::NonRetriable,
+                );
                 envelope = envelope
                     .with_metadata("node", node.to_string())
                     .with_metadata("level", level.to_string())
                     .with_metadata("max_level", max_level.to_string());
+                envelope
             },
-            BuildError::LevelCountMismatch { expected, found } => {
-                envelope = envelope
-                    .with_metadata("expected", expected.to_string())
-                    .with_metadata("found", found.to_string());
-            },
+            BuildError::LevelCountMismatch { expected, found } => Self::unexpected(
+                ErrorCode::new("dfrr", "build_level_count_mismatch"),
+                BuildError::LevelCountMismatch { expected, found }.to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("expected", expected.to_string())
+            .with_metadata("found", found.to_string()),
             BuildError::GraphLayoutMismatch {
                 context,
                 found,
                 expected,
-            } => {
-                envelope = envelope
-                    .with_metadata("context", context.to_string())
-                    .with_metadata("found", found.to_string())
-                    .with_metadata("expected", expected.to_string());
-            },
+            } => Self::unexpected(
+                ErrorCode::new("dfrr", "build_graph_layout_mismatch"),
+                BuildError::GraphLayoutMismatch {
+                    context,
+                    found,
+                    expected,
+                }
+                .to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("context", context.to_string())
+            .with_metadata("found", found.to_string())
+            .with_metadata("expected", expected.to_string()),
             BuildError::VectorGraphCountMismatch {
                 vector_count,
                 node_count,
-            } => {
-                envelope = envelope
-                    .with_metadata("vector_count", vector_count.to_string())
-                    .with_metadata("node_count", node_count.to_string());
-            },
-            BuildError::BuildTaskJoinFailure { message } => {
-                envelope = envelope.with_metadata("message", message);
-            },
-            BuildError::CapacityOverflow { context, value } => {
-                envelope = envelope
-                    .with_metadata("context", context.to_string())
-                    .with_metadata("value", value.to_string());
-            },
-            BuildError::InvalidConfig(inner) => {
-                envelope = envelope.with_metadata("dfrr_config_error", inner.to_string());
-            },
-            BuildError::NodeId(inner) => {
-                envelope = envelope.with_metadata("node_id_error", inner.to_string());
-            },
-            BuildError::Graph(inner) => {
-                envelope = Self::from(inner);
-            },
-            BuildError::VectorStore(inner) => {
-                envelope = Self::from(inner);
-            },
+            } => Self::unexpected(
+                ErrorCode::new("dfrr", "build_vector_graph_count_mismatch"),
+                BuildError::VectorGraphCountMismatch {
+                    vector_count,
+                    node_count,
+                }
+                .to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("vector_count", vector_count.to_string())
+            .with_metadata("node_count", node_count.to_string()),
+            BuildError::BuildTaskJoinFailure { message } => Self::unexpected(
+                ErrorCode::new("dfrr", "build_task_join_failure"),
+                BuildError::BuildTaskJoinFailure {
+                    message: message.clone(),
+                }
+                .to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("message", message),
+            BuildError::CapacityOverflow { context, value } => Self::unexpected(
+                ErrorCode::new("dfrr", "build_capacity_overflow"),
+                BuildError::CapacityOverflow { context, value }.to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("context", context.to_string())
+            .with_metadata("value", value.to_string()),
+            BuildError::InvalidConfig(inner) => Self::unexpected(
+                ErrorCode::new("dfrr", "build_config_invalid"),
+                BuildError::InvalidConfig(inner.clone()).to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("dfrr_config_error", inner.to_string()),
+            BuildError::NodeId(inner) => Self::unexpected(
+                ErrorCode::new("dfrr", "build_node_id_invalid"),
+                BuildError::NodeId(inner.clone()).to_string(),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata("node_id_error", inner.to_string()),
+            BuildError::Graph(inner) => Self::from(inner),
+            BuildError::VectorStore(inner) => Self::from(inner),
         }
-        envelope
     }
 }
 
@@ -1108,8 +1162,10 @@ impl From<RankIndexError> for ErrorEnvelope {
 }
 
 impl ClusteringError {
+    #[expect(dead_code, reason = "kept for future stable envelope mapping helpers")]
     fn error_code(&self) -> ErrorCode {
         match self {
+            Self::Cancelled { .. } => ErrorCode::new("dfrr", "clustering_cancelled"),
             Self::EmptyVectorStore => ErrorCode::new("dfrr", "clustering_empty_vector_store"),
             Self::InvalidClusterCount { .. } => {
                 ErrorCode::new("dfrr", "clustering_invalid_cluster_count")
@@ -1127,19 +1183,32 @@ impl ClusteringError {
 impl From<ClusteringError> for ErrorEnvelope {
     fn from(error: ClusteringError) -> Self {
         match error {
-            ClusteringError::EmptyVectorStore => {
-                Self::invariant(error.error_code(), error.to_string())
+            ClusteringError::Cancelled { stage } => {
+                Self::cancelled(format!("DFRR clustering cancelled during {stage}"))
+                    .with_metadata("stage", stage)
             },
-            ClusteringError::InvalidClusterCount { count } => {
-                Self::expected(error.error_code(), error.to_string())
-                    .with_metadata("cluster_count", count.to_string())
-            },
+            ClusteringError::EmptyVectorStore => Self::invariant(
+                ErrorCode::new("dfrr", "clustering_empty_vector_store"),
+                ClusteringError::EmptyVectorStore.to_string(),
+            ),
+            ClusteringError::InvalidClusterCount { count } => Self::expected(
+                ErrorCode::new("dfrr", "clustering_invalid_cluster_count"),
+                ClusteringError::InvalidClusterCount { count }.to_string(),
+            )
+            .with_metadata("cluster_count", count.to_string()),
             ClusteringError::DimensionMismatch {
                 centroid_dim,
                 vector_dim,
-            } => Self::invariant(error.error_code(), error.to_string())
-                .with_metadata("centroid_dim", centroid_dim.to_string())
-                .with_metadata("vector_dim", vector_dim.to_string()),
+            } => Self::invariant(
+                ErrorCode::new("dfrr", "clustering_dimension_mismatch"),
+                ClusteringError::DimensionMismatch {
+                    centroid_dim,
+                    vector_dim,
+                }
+                .to_string(),
+            )
+            .with_metadata("centroid_dim", centroid_dim.to_string())
+            .with_metadata("vector_dim", vector_dim.to_string()),
             ClusteringError::VectorStore(inner) => Self::from(inner),
             ClusteringError::RankIndex(inner) => Self::from(inner),
             ClusteringError::NodeId(inner) => {
