@@ -151,6 +151,28 @@ impl ReadyEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EntryPhase {
+    Restoring,
+    Building,
+}
+
+impl EntryPhase {
+    const fn into_state(self) -> EntryState {
+        match self {
+            Self::Restoring => EntryState::Restoring,
+            Self::Building => EntryState::Building,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum EntryWork {
+    Ready(Arc<DfrrReadyState>),
+    Wait,
+    Leader,
+}
+
 impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
@@ -348,38 +370,45 @@ impl DfrrKernel {
         let entry = self.entry_for_key(&binding.ready_key)?;
 
         loop {
-            let state_guard = entry
-                .state
-                .lock()
-                .map_err(|_| kernel_lock_error("entry_state_lock"))?;
-            match &*state_guard {
-                EntryState::Ready(state) => return Ok(Arc::clone(state)),
-                EntryState::Restoring | EntryState::Building => {
-                    let guard = wait_for_entry_state(&entry, state_guard, cancellation)?;
-                    drop(guard);
-                    continue;
-                },
-                EntryState::Absent | EntryState::Failed | EntryState::Cancelled => {
-                    drop(state_guard);
-                },
-            }
-
             if binding.snapshot_dir.is_some() {
-                Self::transition_entry(&entry, EntryState::Restoring)?;
+                match Self::claim_terminal_phase(&entry, EntryPhase::Restoring)? {
+                    EntryWork::Ready(state) => return Ok(state),
+                    EntryWork::Wait => {
+                        Self::wait_for_ready_state(&entry, cancellation)?;
+                        continue;
+                    },
+                    EntryWork::Leader => {},
+                }
+
                 match Self::try_restore_ready_state(binding, cancellation) {
                     Ok(Some(state)) => {
                         self.publish_ready_state(&entry, binding, &state)?;
                         return Ok(state);
                     },
-                    Ok(None) => {},
+                    Ok(None) => match Self::promote_restore_to_building(&entry)? {
+                        EntryWork::Ready(state) => return Ok(state),
+                        EntryWork::Wait => {
+                            Self::wait_for_ready_state(&entry, cancellation)?;
+                            continue;
+                        },
+                        EntryWork::Leader => {},
+                    },
                     Err(error) => {
                         Self::publish_error_state(&entry, &error)?;
                         return Err(error);
                     },
                 }
+            } else {
+                match Self::claim_terminal_phase(&entry, EntryPhase::Building)? {
+                    EntryWork::Ready(state) => return Ok(state),
+                    EntryWork::Wait => {
+                        Self::wait_for_ready_state(&entry, cancellation)?;
+                        continue;
+                    },
+                    EntryWork::Leader => {},
+                }
             }
 
-            Self::transition_entry(&entry, EntryState::Building)?;
             match self.build_ready_state(index, binding, cancellation) {
                 Ok(state) => {
                     self.publish_ready_state(&entry, binding, &state)?;
@@ -393,14 +422,66 @@ impl DfrrKernel {
         }
     }
 
-    fn transition_entry(entry: &ReadyEntry, next: EntryState) -> Result<(), ErrorEnvelope> {
+    fn claim_terminal_phase(
+        entry: &ReadyEntry,
+        phase: EntryPhase,
+    ) -> Result<EntryWork, ErrorEnvelope> {
         let mut guard = entry
             .state
             .lock()
             .map_err(|_| kernel_lock_error("entry_state_lock"))?;
-        *guard = next;
+
+        let outcome = match &*guard {
+            EntryState::Ready(state) => EntryWork::Ready(Arc::clone(state)),
+            EntryState::Restoring | EntryState::Building => EntryWork::Wait,
+            EntryState::Absent | EntryState::Failed | EntryState::Cancelled => {
+                *guard = phase.into_state();
+                EntryWork::Leader
+            },
+        };
+
         drop(guard);
-        entry.notify.notify_all();
+        if matches!(outcome, EntryWork::Leader) {
+            entry.notify.notify_all();
+        }
+        Ok(outcome)
+    }
+
+    fn promote_restore_to_building(entry: &ReadyEntry) -> Result<EntryWork, ErrorEnvelope> {
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+
+        let outcome = match &*guard {
+            EntryState::Ready(state) => EntryWork::Ready(Arc::clone(state)),
+            EntryState::Restoring => {
+                *guard = EntryState::Building;
+                EntryWork::Leader
+            },
+            EntryState::Building
+            | EntryState::Absent
+            | EntryState::Failed
+            | EntryState::Cancelled => EntryWork::Wait,
+        };
+
+        drop(guard);
+        if matches!(outcome, EntryWork::Leader) {
+            entry.notify.notify_all();
+        }
+        Ok(outcome)
+    }
+
+    fn wait_for_ready_state(
+        entry: &ReadyEntry,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), ErrorEnvelope> {
+        let guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        let guard = wait_for_entry_state(entry, guard, cancellation)?;
+        drop(guard);
         Ok(())
     }
 
@@ -431,9 +512,14 @@ impl DfrrKernel {
             .state
             .lock()
             .map_err(|_| kernel_lock_error("entry_state_lock"))?;
-        *guard = next;
+        let publish = !matches!(&*guard, EntryState::Ready(_));
+        if publish {
+            *guard = next;
+        }
         drop(guard);
-        entry.notify.notify_all();
+        if publish {
+            entry.notify.notify_all();
+        }
         Ok(())
     }
 
@@ -1073,6 +1159,87 @@ mod tests {
         kernel.warm(&index, &context, None)?;
         let output = kernel.search(&index, &[1.0, 0.0], 1, VectorSearchBackend::F32Hnsw)?;
         assert_eq!(output.matches[0].id.as_ref(), "doc_a");
+        Ok(())
+    }
+
+    #[test]
+    fn claim_terminal_phase_allows_only_one_leader() -> semantic_code_shared::Result<()> {
+        let entry = ReadyEntry::new();
+
+        assert!(matches!(
+            DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Building)?,
+            EntryWork::Leader
+        ));
+        assert!(matches!(
+            DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Building)?,
+            EntryWork::Wait
+        ));
+
+        let state = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        assert!(matches!(&*state, EntryState::Building));
+        Ok(())
+    }
+
+    #[test]
+    fn promote_restore_to_building_preserves_ready_state() -> semantic_code_shared::Result<()> {
+        let entry = ReadyEntry::new();
+        let ready = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        {
+            let mut state = entry
+                .state
+                .lock()
+                .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+            *state = EntryState::Ready(Arc::clone(&ready));
+        }
+
+        match DfrrKernel::promote_restore_to_building(&entry)? {
+            EntryWork::Ready(state) => assert!(Arc::ptr_eq(&state, &ready)),
+            EntryWork::Wait | EntryWork::Leader => {
+                panic!("ready entry must not be downgraded to building")
+            },
+        }
+
+        let state = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        match &*state {
+            EntryState::Ready(state) => assert!(Arc::ptr_eq(state, &ready)),
+            other => panic!("expected ready state after guarded transition, found {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn publish_error_state_preserves_ready_state() -> semantic_code_shared::Result<()> {
+        let entry = ReadyEntry::new();
+        let ready = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        {
+            let mut state = entry
+                .state
+                .lock()
+                .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+            *state = EntryState::Ready(Arc::clone(&ready));
+        }
+
+        let error = ErrorEnvelope::unexpected(
+            ErrorCode::new("vector", "dfrr_test"),
+            "simulated build failure",
+            ErrorClass::NonRetriable,
+        );
+        DfrrKernel::publish_error_state(&entry, &error)?;
+
+        let state = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        match &*state {
+            EntryState::Ready(state) => assert!(Arc::ptr_eq(state, &ready)),
+            other => panic!("expected ready state after late error publication, found {other:?}"),
+        }
         Ok(())
     }
 }

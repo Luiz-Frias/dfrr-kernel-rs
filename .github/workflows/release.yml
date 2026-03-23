@@ -1,0 +1,186 @@
+# =============================================================================
+# Release Workflow — Validate tag + Create GitHub Release from CHANGELOG
+# =============================================================================
+#
+# Triggered on `v*` tag pushes. Validates the tag points at `main` HEAD,
+# runs CI checks (clippy, nextest, audit), extracts the matching CHANGELOG
+# section, and publishes a GitHub Release.
+#
+# This crate is a library (`publish = false`), so there are no binary
+# artifacts to build. The heavy test suite (miri, loom, bench regression)
+# runs locally via pre-push hooks; CI covers the fast-feedback subset.
+#
+# Requires:
+#   - SCA_DEPLOY_KEY secret: SSH deploy key for the SCA repo checkout
+#     (needed because [patch.crates-io] references ../semantic-code-agents-rs)
+#
+# =============================================================================
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Preflight — tag policy gate
+  # ---------------------------------------------------------------------------
+  preflight:
+    name: Preflight (final tags only; must be main HEAD)
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout (tag)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag policy
+        id: check
+        run: |
+          set -euo pipefail
+
+          TAG_SHA="$(git rev-parse HEAD)"
+          TAG_NAME="${GITHUB_REF_NAME}"
+          VERSION="${TAG_NAME#v}"
+
+          # RC tags: track but don't release.
+          if [[ "${TAG_NAME}" == *-rc.* ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "Release preflight: SKIPPED"
+              echo ""
+              echo "RC tag detected; this workflow only publishes final releases from \`main\`."
+              echo ""
+              echo "- Tag: \`${TAG_NAME}\`"
+              echo "- Tag commit: \`${TAG_SHA}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git fetch origin main --depth=1
+          MAIN_SHA="$(git rev-parse origin/main)"
+
+          if [[ "${TAG_SHA}" != "${MAIN_SHA}" ]]; then
+            {
+              echo "Release preflight: FAILED"
+              echo ""
+              echo "This workflow only publishes releases for tags that point to \`main\` HEAD."
+              echo ""
+              echo "- Tag: \`${TAG_NAME}\`"
+              echo "- Tag commit: \`${TAG_SHA}\`"
+              echo "- main head: \`${MAIN_SHA}\`"
+              echo ""
+              echo "Fix:"
+              echo "1) Merge to \`main\`"
+              echo "2) Pull latest \`main\`"
+              echo "3) Create and push the tag from \`main\` HEAD"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          {
+            echo "Release preflight: OK"
+            echo ""
+            echo "- Tag: \`${TAG_NAME}\`"
+            echo "- Tag commit: \`${TAG_SHA}\`"
+            echo "- main head: \`${MAIN_SHA}\`"
+            echo ""
+            echo "Proceeding with CI + release."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # CI — clippy, nextest (lib), cargo-audit
+  # ---------------------------------------------------------------------------
+  ci:
+    name: CI (clippy + test + audit)
+    needs: preflight
+    if: needs.preflight.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dfrr-kernel-rs
+        uses: actions/checkout@v6
+
+      - name: Checkout SCA (for [patch.crates-io] paths)
+        uses: actions/checkout@v6
+        with:
+          repository: Luiz-Frias/semantic-code-agents-rs
+          ref: main
+          path: ../semantic-code-agents-rs
+          ssh-key: ${{ secrets.SCA_DEPLOY_KEY }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Tests (lib)
+        run: cargo nextest run --lib --all-features
+
+      - name: Audit (CVE scan)
+        run: cargo audit
+
+  # ---------------------------------------------------------------------------
+  # Release — extract CHANGELOG section + publish GitHub Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: [preflight, ci]
+    if: needs.preflight.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Extract changelog for this version
+        id: changelog
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight.outputs.version }}"
+
+          # Extract the section between ## [VERSION] and the next ## [
+          # Uses awk: start printing at the version header, stop at the next one.
+          BODY=$(awk -v ver="## [${VERSION}]" '
+            $0 ~ ver { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md)
+
+          if [[ -z "${BODY}" ]]; then
+            echo "::warning::No CHANGELOG section found for version ${VERSION}"
+            BODY="Release ${VERSION} — see [CHANGELOG.md](CHANGELOG.md) for details."
+          fi
+
+          # Write to file to avoid quoting issues in multiline output.
+          echo "${BODY}" > /tmp/release-body.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ github.ref_name }}" \
+            --title "${{ github.ref_name }}" \
+            --notes-file /tmp/release-body.md
