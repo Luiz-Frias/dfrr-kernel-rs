@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-03-23
+
+### Breaking Changes
+- `DfrrKernel` state model replaced: `OnceLock`-based lazy init → keyed FSM with per-collection identity. One kernel instance now serves multiple collections with isolated ready-state entries; callers that assumed single-collection affinity need no changes but should be aware the internal locking model changed.
+- `BuildError`, `ClusteringError`, and `SnapshotError` gain a `Cancelled { stage }` variant — exhaustive matches must handle it.
+- `ClusteringConfig` gains `algorithm: ClusteringAlgorithm` and `balance_constraint: f64` fields; direct struct-literal initializers must set them or use `..Default::default()`.
+- `DfrrStateMeta` gains `collection_identity` and `state_fingerprint` fields (`#[serde(default)]` for deserialization compat, but the type shape changed).
+- `write_dfrr_state()` and `load_dfrr_state()` signatures now require a `DfrrStateIdentity` parameter; `load_dfrr_state()` also takes an optional `CancellationToken`.
+- Clippy MSRV bumped to 1.96.0.
+
+### Added
+- K-means++ centroid initialization with spherical Lloyd's refinement (`ClusteringAlgorithm::KMeansPlusPlus`), fully deterministic via `splitmix64` seeded with `CLUSTERING_SEED`. Replaces geometry-unaware stride selection as the default.
+- Soft balanced cluster constraint that penalizes over-populated centroids during Lloyd's assignment, preventing degenerate cluster sizes without hard caps.
+- `cosine_distance_precomputed()` that accepts pre-computed norms, eliminating redundant `sum_squares_f32()` in hot assignment loops.
+- `VectorKernel::warm()` for explicit pre-search state materialization with binding promotion and stale-key eviction.
+- `DfrrStateIdentity` for snapshot identity validation — persisted state cannot be restored against a mismatched collection or fingerprint.
+- Cooperative cancellation via `CancellationToken` threaded through build, clustering, reorder, and snapshot restore at ~256-node check intervals.
+- Documentation: Carriere-Cazals lookahead hook point noted for future k-means++ improvement.
+
+### Changed
+- `ClusteringConfig::default()` now uses `KMeansPlusPlus` algorithm instead of `Stride`.
+- `set_snapshot_dir()` uses `RwLock` instead of `OnceLock`, allowing runtime updates.
+- Snapshot identity validation rejects cross-collection restore with structured tracing diagnostics instead of silently loading mismatched state.
+
+### Performance
+- Precomputed centroid norms in assignment loops eliminate n×k redundant O(d) norm computations per pass. At n=380K, d=384, k=8, this saves ~4.7B floating-point ops across 4 assignment passes.
+
+### Migration Notes
+- If you construct `ClusteringConfig` directly, add `algorithm: ClusteringAlgorithm::default()` and `balance_constraint: 0.1` (or use `..Default::default()`).
+- Handle the new `Cancelled` variant in any exhaustive match on `BuildError`, `ClusteringError`, or `SnapshotError`.
+- Existing persisted DFRR snapshots without `collection_identity`/`state_fingerprint` in `dfrr_state.json` will still load (fields default to empty/zero), but the kernel will rebuild once to backfill the identity metadata.
+- Callers using `VectorKernel::warm()` get explicit control over state materialization timing rather than relying on first-search lazy init.
+
+[0.6.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.5.0...v0.6.0
+
 ## [0.5.0] - 2026-03-20
 
 ### Added
@@ -45,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [0.5.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.3.0...v0.4.0
+
 
 ## [0.3.0] - 2026-03-18
 
