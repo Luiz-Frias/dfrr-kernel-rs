@@ -1,7 +1,20 @@
 use semantic_code_dfrr_hnsw::DfrrKernel;
 use semantic_code_vector::{
-    HnswParams, VectorIndex, VectorKernel, VectorKernelKind, VectorRecord, VectorSearchBackend,
+    HnswParams, VectorIndex, VectorKernel, VectorKernelKind, VectorKernelWarmContext, VectorRecord,
+    VectorSearchBackend,
 };
+
+fn warm_default_kernel(
+    kernel: &DfrrKernel,
+    index: &VectorIndex,
+    collection_identity: &str,
+) -> semantic_code_shared::Result<()> {
+    kernel.warm(
+        index,
+        &VectorKernelWarmContext::new(collection_identity, None, false),
+        None,
+    )
+}
 
 #[test]
 fn dfrr_kernel_reports_correct_kind() {
@@ -13,6 +26,7 @@ fn dfrr_kernel_reports_correct_kind() {
 fn dfrr_kernel_empty_index_returns_empty() -> semantic_code_shared::Result<()> {
     let kernel = DfrrKernel::with_defaults();
     let index = VectorIndex::new(2, HnswParams::default())?;
+    warm_default_kernel(&kernel, &index, "unit-empty")?;
     let results = kernel.search(&index, &[1.0, 0.0], 5, VectorSearchBackend::F32Hnsw)?;
     assert!(results.matches.is_empty());
     Ok(())
@@ -41,6 +55,8 @@ fn dfrr_kernel_finds_nearest_neighbor() -> semantic_code_shared::Result<()> {
         },
     ])?;
 
+    warm_default_kernel(&kernel, &index, "unit-nearest")?;
+
     let results = kernel.search(&index, &[0.95, 0.05], 2, VectorSearchBackend::F32Hnsw)?;
 
     assert!(
@@ -67,7 +83,7 @@ fn dfrr_kernel_finds_nearest_neighbor() -> semantic_code_shared::Result<()> {
 }
 
 #[test]
-fn dfrr_kernel_lazy_init_is_idempotent() -> semantic_code_shared::Result<()> {
+fn dfrr_kernel_search_requires_ready_state() -> semantic_code_shared::Result<()> {
     let kernel = DfrrKernel::with_defaults();
     let mut index = VectorIndex::new(2, HnswParams::default())?;
     index.insert(vec![
@@ -81,32 +97,10 @@ fn dfrr_kernel_lazy_init_is_idempotent() -> semantic_code_shared::Result<()> {
         },
     ])?;
 
-    let r1 = kernel.search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)?;
-    let r2 = kernel.search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)?;
-    assert_eq!(
-        r1.matches, r2.matches,
-        "repeated searches should produce identical matches"
-    );
-    assert_eq!(
-        r1.stats.expansions, r2.stats.expansions,
-        "repeated searches should produce identical expansion counts"
-    );
-    assert_eq!(
-        r1.stats.kernel, r2.stats.kernel,
-        "repeated searches should report the same kernel kind"
-    );
-    assert_eq!(
-        r1.stats.extra, r2.stats.extra,
-        "repeated searches should produce identical deterministic metrics"
-    );
-    assert!(
-        r1.stats.kernel_search_duration_ns.is_some(),
-        "kernel_search_duration_ns should be populated"
-    );
-    assert!(
-        r2.stats.kernel_search_duration_ns.is_some(),
-        "kernel_search_duration_ns should be populated"
-    );
+    let error = kernel
+        .search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)
+        .expect_err("search should fail before warm or restore");
+    assert_eq!(error.code.to_string(), "vector:dfrr_ready_state_missing");
     Ok(())
 }
 
@@ -132,6 +126,8 @@ fn dfrr_kernel_populates_extra_metrics() -> semantic_code_shared::Result<()> {
             vector: vec![0.3, 0.7],
         },
     ])?;
+
+    warm_default_kernel(&kernel, &index, "unit-metrics")?;
 
     let results = kernel.search(&index, &[0.95, 0.05], 2, VectorSearchBackend::F32Hnsw)?;
     let extra = &results.stats.extra;

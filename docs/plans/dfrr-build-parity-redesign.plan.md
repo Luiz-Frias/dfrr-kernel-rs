@@ -5,6 +5,10 @@
 > **Date**: 2026-03-24
 > **Branch context**: `refactor/dfrr-build-parity-redesign-plan`
 
+> **Benchmark dedupe rule**
+> Prewarm must dedupe by ready-state fingerprint, not blindly build once per sweep config.
+> In `canonical-bq1-sweep`, identical `graph_config + clustering` should collapse to one DFRR ready-state build, while the 12 `loop_config` variants reuse that state at query time.
+
 ---
 
 ## Executive Summary

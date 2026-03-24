@@ -28,7 +28,7 @@ pub mod errors;
 pub mod graph;
 /// Three-lane index state architecture (staging/building/ready).
 pub mod index_state;
-/// Real DFRR kernel (`VectorKernel` implementation with lazy state).
+/// Real DFRR kernel (`VectorKernel` implementation with explicit warm + restore-only search).
 pub mod kernel;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;

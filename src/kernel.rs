@@ -1,9 +1,9 @@
 //! Real DFRR kernel implementation with keyed ready-state orchestration.
 //!
 //! The kernel owns a runtime FSM keyed by collection/snapshot identity. Ready
-//! state is coalesced across concurrent warm/search callers, while explicit
-//! warm/materialize calls register collection bindings so search can behave as
-//! "load + run" instead of hiding a heavyweight first-query build.
+//! state is coalesced across concurrent warm/search callers. Explicit
+//! warm/materialize calls may restore or build ready state, while search is
+//! restore-only and never hides a heavyweight first-query build.
 
 use crate::build::build_graph_cancellable;
 use crate::config::{ClusteringConfig, DfrrReadyStateConfigFingerprint, QueryRankStrategyKind};
@@ -50,8 +50,8 @@ pub struct DfrrKernel {
     config_fingerprint: DfrrReadyStateConfigFingerprint,
     entries: RwLock<HashMap<KernelStateKey, Arc<ReadyEntry>>>,
     bindings: RwLock<HashMap<VectorIndexStateKey, WarmBinding>>,
-    /// Optional legacy/default snapshot directory used only when search is
-    /// called without a prior explicit warm binding.
+    /// Optional snapshot directory consulted by restore-only search when no
+    /// explicit warm binding exists for the current process.
     default_snapshot_dir: RwLock<Option<PathBuf>>,
 }
 
@@ -176,6 +176,13 @@ enum EntryWork {
     Leader,
 }
 
+#[derive(Debug)]
+enum SearchEntryWork {
+    Ready(Arc<DfrrReadyState>),
+    Wait,
+    Missing,
+}
+
 impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
@@ -283,14 +290,14 @@ impl DfrrKernel {
         })
     }
 
-    /// Ensure the DFRR state is initialized from the given `VectorIndex`.
+    /// Ensure the DFRR state is ready for search without triggering a build.
     ///
-    /// Explicit warm bindings are preferred; when absent, search falls back to
-    /// a best-effort binding derived from the legacy default snapshot dir or
-    /// the live index identity.
+    /// Explicit warm bindings are preferred; when absent, search may attempt a
+    /// restore-only path from the configured snapshot root. If no persisted
+    /// ready state exists, search fails fast instead of lazily building.
     fn ensure_ready(&self, index: &VectorIndex) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
         let binding = self.binding_for_search(index);
-        self.ensure_ready_for(index, &binding, None)
+        self.ensure_search_ready_for(&binding, None)
     }
 
     fn binding_for_search(&self, index: &VectorIndex) -> WarmBinding {
@@ -369,7 +376,47 @@ impl DfrrKernel {
         ))
     }
 
-    fn ensure_ready_for(
+    fn ensure_search_ready_for(
+        &self,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let entry = self.entry_for_key(&binding.ready_key)?;
+
+        loop {
+            match Self::inspect_entry_for_search(&entry)? {
+                SearchEntryWork::Ready(state) => return Ok(state),
+                SearchEntryWork::Wait => {
+                    Self::wait_for_ready_state(&entry, cancellation)?;
+                    continue;
+                },
+                SearchEntryWork::Missing => {},
+            }
+
+            if binding.snapshot_dir.is_none() {
+                return Err(missing_ready_state_error(binding));
+            }
+
+            match Self::claim_restore_phase(&entry)? {
+                EntryWork::Ready(state) => return Ok(state),
+                EntryWork::Wait => {
+                    Self::wait_for_ready_state(&entry, cancellation)?;
+                    continue;
+                },
+                EntryWork::Leader => {},
+            }
+
+            if let Some(state) = Self::restore_ready_state_strict(binding, cancellation)? {
+                self.publish_ready_state(&entry, binding, &state)?;
+                return Ok(state);
+            }
+
+            Self::publish_entry_state(&entry, EntryState::Absent)?;
+            return Err(missing_ready_state_error(binding));
+        }
+    }
+
+    fn ensure_warm_ready_for(
         &self,
         index: &VectorIndex,
         binding: &WarmBinding,
@@ -456,6 +503,26 @@ impl DfrrKernel {
         Ok(outcome)
     }
 
+    fn inspect_entry_for_search(entry: &ReadyEntry) -> Result<SearchEntryWork, ErrorEnvelope> {
+        let guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        let outcome = match &*guard {
+            EntryState::Ready(state) => SearchEntryWork::Ready(Arc::clone(state)),
+            EntryState::Restoring | EntryState::Building => SearchEntryWork::Wait,
+            EntryState::Absent | EntryState::Failed | EntryState::Cancelled => {
+                SearchEntryWork::Missing
+            },
+        };
+        drop(guard);
+        Ok(outcome)
+    }
+
+    fn claim_restore_phase(entry: &ReadyEntry) -> Result<EntryWork, ErrorEnvelope> {
+        Self::claim_terminal_phase(entry, EntryPhase::Restoring)
+    }
+
     fn promote_restore_to_building(entry: &ReadyEntry) -> Result<EntryWork, ErrorEnvelope> {
         let mut guard = entry
             .state
@@ -511,6 +578,17 @@ impl DfrrKernel {
         Ok(())
     }
 
+    fn publish_entry_state(entry: &ReadyEntry, next: EntryState) -> Result<(), ErrorEnvelope> {
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        *guard = next;
+        drop(guard);
+        entry.notify.notify_all();
+        Ok(())
+    }
+
     fn publish_error_state(entry: &ReadyEntry, error: &ErrorEnvelope) -> Result<(), ErrorEnvelope> {
         let next = if error.is_cancelled() {
             EntryState::Cancelled
@@ -557,6 +635,37 @@ impl DfrrKernel {
         }
     }
 
+    fn restore_ready_state_strict(
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<Arc<DfrrReadyState>>, ErrorEnvelope> {
+        let Some(snapshot_dir) = binding.snapshot_dir.as_deref() else {
+            return Ok(None);
+        };
+        let identity = persisted_identity(binding)?;
+        match crate::snapshot::load_dfrr_state(snapshot_dir, &identity, cancellation) {
+            Ok(Some(state)) => Ok(Some(Arc::new(state))),
+            Ok(None) => Ok(None),
+            Err(crate::errors::SnapshotError::Cancelled { stage }) => {
+                Err(cancelled_ready_state_error(stage))
+            },
+            Err(error) => Err(ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
+                format!("failed to restore DFRR ready state: {error}"),
+                ErrorClass::NonRetriable,
+            )
+            .with_metadata(
+                "collectionIdentity",
+                binding.ready_key.collection_identity.to_string(),
+            )
+            .with_metadata(
+                "configFingerprint",
+                binding.ready_key.config_fingerprint.to_string(),
+            )
+            .with_metadata("snapshotDir", snapshot_dir.display().to_string())),
+        }
+    }
+
     fn build_ready_state(
         &self,
         index: &VectorIndex,
@@ -596,7 +705,7 @@ impl VectorKernel for DfrrKernel {
         cancellation: Option<&CancellationToken>,
     ) -> semantic_code_shared::Result<()> {
         let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
-        self.ensure_ready_for(index, &binding, cancellation)
+        self.ensure_warm_ready_for(index, &binding, cancellation)
             .map(|_| ())
     }
 
@@ -748,6 +857,27 @@ fn kernel_lock_error(operation: &'static str) -> ErrorEnvelope {
         ErrorClass::NonRetriable,
     )
     .with_metadata("operation", operation)
+}
+
+fn missing_ready_state_error(binding: &WarmBinding) -> ErrorEnvelope {
+    let mut error = ErrorEnvelope::expected(
+        ErrorCode::new("vector", "dfrr_ready_state_missing"),
+        "DFRR ready state is missing; run warm/publish before search",
+    )
+    .with_metadata(
+        "collectionIdentity",
+        binding.ready_key.collection_identity.to_string(),
+    )
+    .with_metadata(
+        "configFingerprint",
+        binding.ready_key.config_fingerprint.to_string(),
+    );
+
+    if let Some(snapshot_dir) = binding.snapshot_dir.as_ref() {
+        error = error.with_metadata("snapshotDir", snapshot_dir.display().to_string());
+    }
+
+    error
 }
 
 fn cancelled_ready_state_error(stage: &'static str) -> ErrorEnvelope {
