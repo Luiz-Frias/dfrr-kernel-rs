@@ -15,8 +15,8 @@
 
 1. **The current DFRR kernel still allows lazy heavyweight work on search open.** That is the wrong contract now that SCA has moved to `stage -> seal -> warm -> publish -> search`.
 2. **`ensure_ready()` is still carrying two roles at once:** restore/build orchestration and search-time availability. Those must be split.
-3. **Search should not build.** It should only restore and validate ready state for a specific published generation plus DFRR config fingerprint.
-4. **Benchmark Phase 4 must gain an explicit prewarm stage per DFRR config.** If a config is not prewarmed, search must fail fast with a typed “ready state missing” error rather than spending minutes building under the loader.
+3. **Search should not build, and benchmarked search should not rely on opportunistic restore.** It should consume explicitly prewarmed ready state for a specific published generation plus DFRR config fingerprint.
+4. **Benchmark Phase 4 must gain an explicit prewarm stage per DFRR ready-state fingerprint.** If a config is not prewarmed, search must fail fast with a typed “ready state missing” error rather than spending minutes building under the loader.
 5. **Config identity must become first-class.** DFRR ready state must be keyed by:
    - collection identity
    - base-generation fingerprint
@@ -138,7 +138,7 @@ SCA publish path
 
 Search path
   -> resolve published generation + requested DFRR config fingerprint
-  -> restore + validate ready state only
+  -> require explicit warmed binding / ready state
   -> search
   -> fail fast if ready state missing
 ```
@@ -210,8 +210,9 @@ If DFRR is active and the exact config fingerprint is not ready:
 
 - benchmark mode: return a typed non-retriable “dfrr_ready_state_missing” error immediately
 - CLI search mode: same typed error, plus a user-facing warning/hint if the caller is interactive
+- prewarm orchestration must happen before opening search sessions, and should dedupe by ready-state fingerprint rather than loop-config count
 
-Do **not** hide this behind a lazy build.
+Do **not** hide this behind a lazy build or implicit search-time restore.
 
 ---
 
@@ -291,7 +292,7 @@ Current `warm()` remains the correct contract surface, but the behavior behind i
   - must register config-specific ready state
 
 - `search(index, query, ...)`
-  - may only restore/validate already-persisted state for the effective config
+  - may only consume already-warmed state for the effective config
   - must fail if missing
 
 ### 5.2 Binding Model
@@ -487,7 +488,7 @@ This plan is intentionally aligned with SCA’s redesign:
 
 After this repo lands the new contract, SCA should add:
 
-- explicit Phase 4 prewarm per DFRR config in the benchmark path
+- explicit Phase 4 prewarm per DFRR ready-state fingerprint in the benchmark path
 - a hard gate before `sca search` when DFRR ready state for the requested config is absent
 
 That SCA work is not implemented by this doc, but this repo’s contract is designed to make it straightforward.

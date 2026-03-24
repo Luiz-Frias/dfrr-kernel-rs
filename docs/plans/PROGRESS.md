@@ -41,8 +41,21 @@
   - `mise exec -- env -u RUSTUP_TOOLCHAIN cargo test --test unit dfrr_kernel_ -- --nocapture`
   - `mise exec -- env -u RUSTUP_TOOLCHAIN cargo test --test clustering_integration -- --nocapture`
 
+### Commit 3
+
+- Scope: require explicit warm bindings for search, tighten the missing-ready-state contract around benchmark prewarm, and lock the FSM boundary so search never creates build state
+- Status: implemented and validated
+- Key files:
+  - [kernel.rs](/Users/luizfrias/CursorAI/dfrr-kernel-rs/src/kernel.rs)
+  - [kernel.rs](/Users/luizfrias/CursorAI/dfrr-kernel-rs/tests/unit/kernel.rs)
+  - [dfrr-build-parity-redesign.plan.md](/Users/luizfrias/CursorAI/dfrr-kernel-rs/docs/plans/dfrr-build-parity-redesign.plan.md)
+  - [proof-lanes.md](/Users/luizfrias/CursorAI/dfrr-kernel-rs/docs/proof-lanes.md)
+- Validation:
+  - `mise exec -- env -u RUSTUP_TOOLCHAIN cargo test --test unit dfrr_kernel_ -- --nocapture`
+  - `mise exec -- env -u RUSTUP_TOOLCHAIN cargo test --test clustering_integration -- --nocapture`
+  - `mise exec -- env -u RUSTUP_TOOLCHAIN cargo test warm_is_idempotent_for_same_binding -- --nocapture`
+  - `mise exec -- env -u RUSTUP_TOOLCHAIN cargo test kernel::tests::search_ -- --nocapture`
+
 ## Next
 
-- Commit 3: strengthen the missing-ready-state contract and error surface for restore-only search
-- Commit 4: tighten FSM so search never promotes `Absent` into `Building`
-- Commit 5+: proof lanes, docs, and repo-wide gates
+- Final repo-wide gates and any residual doc drift cleanup

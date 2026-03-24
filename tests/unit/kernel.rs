@@ -3,6 +3,7 @@ use semantic_code_vector::{
     HnswParams, VectorIndex, VectorKernel, VectorKernelKind, VectorKernelWarmContext, VectorRecord,
     VectorSearchBackend,
 };
+use tempfile::TempDir;
 
 fn warm_default_kernel(
     kernel: &DfrrKernel,
@@ -101,6 +102,37 @@ fn dfrr_kernel_search_requires_ready_state() -> semantic_code_shared::Result<()>
         .search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)
         .expect_err("search should fail before warm or restore");
     assert_eq!(error.code.to_string(), "vector:dfrr_ready_state_missing");
+    assert!(error.metadata.contains_key("configFingerprint"));
+    Ok(())
+}
+
+#[test]
+fn dfrr_kernel_search_requires_explicit_warm_even_with_snapshot_dir()
+-> semantic_code_shared::Result<()> {
+    let kernel = DfrrKernel::with_defaults();
+    let mut index = VectorIndex::new(2, HnswParams::default())?;
+    index.insert(vec![
+        VectorRecord {
+            id: "x".into(),
+            vector: vec![1.0, 0.0],
+        },
+        VectorRecord {
+            id: "y".into(),
+            vector: vec![0.0, 1.0],
+        },
+    ])?;
+    let temp = TempDir::new().map_err(semantic_code_shared::ErrorEnvelope::from)?;
+    kernel.set_snapshot_dir(temp.path());
+
+    let error = kernel
+        .search(&index, &[1.0, 0.0], 2, VectorSearchBackend::F32Hnsw)
+        .expect_err("search should still require an explicit warm binding");
+    assert_eq!(error.code.to_string(), "vector:dfrr_ready_state_missing");
+    let expected_snapshot_dir = temp.path().display().to_string();
+    assert_eq!(
+        error.metadata.get("snapshotDir").map(String::as_str),
+        Some(expected_snapshot_dir.as_str())
+    );
     Ok(())
 }
 
