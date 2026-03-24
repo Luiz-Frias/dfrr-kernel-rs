@@ -1,5 +1,6 @@
 //! DFRR snapshot manifest and persistence helpers.
 
+use crate::config::DfrrReadyStateConfigFingerprint;
 use crate::dfrr::rank::{QueryRankStrategy, RankIndex};
 use crate::errors::{GraphError, SnapshotError};
 use crate::graph::FlatGraph;
@@ -623,6 +624,9 @@ fn write_manifest(path: &Path, manifest: &SnapshotManifest) -> Result<(), Snapsh
 /// Subdirectory name for persisted DFRR kernel state within a V2 snapshot.
 pub const DFRR_STATE_DIR_NAME: &str = "dfrr";
 
+/// Subdirectory name that scopes DFRR state by ready-state config fingerprint.
+const DFRR_STATE_CONFIGS_DIR_NAME: &str = "configs";
+
 /// Metadata file for the DFRR kernel state snapshot.
 const DFRR_STATE_META_FILE_NAME: &str = "dfrr_state.json";
 
@@ -654,6 +658,8 @@ pub(crate) struct DfrrStateMetadata {
     /// Stable fingerprint of the collection payload in canonical origin order.
     #[serde(default)]
     pub state_fingerprint: u64,
+    /// Stable fingerprint of config that affects persisted ready-state shape.
+    pub config_fingerprint: DfrrReadyStateConfigFingerprint,
     /// Query-aware routing strategy.
     pub query_strategy: QueryRankStrategy,
     /// `BinaryVectors` dimension.
@@ -675,6 +681,8 @@ pub(crate) struct DfrrStateIdentity {
     pub collection_identity: Box<str>,
     /// Stable fingerprint of the collection payload.
     pub state_fingerprint: u64,
+    /// Stable fingerprint of config that shapes persisted ready state.
+    pub config_fingerprint: DfrrReadyStateConfigFingerprint,
     /// Expected node count for the state.
     pub node_count: u32,
     /// Expected vector dimension for the state.
@@ -690,8 +698,11 @@ struct DfrrStatePaths {
 }
 
 impl DfrrStatePaths {
-    fn new(v2_dir: &Path) -> Self {
-        let root = v2_dir.join(DFRR_STATE_DIR_NAME);
+    fn new(v2_dir: &Path, config_fingerprint: DfrrReadyStateConfigFingerprint) -> Self {
+        let root = v2_dir
+            .join(DFRR_STATE_DIR_NAME)
+            .join(DFRR_STATE_CONFIGS_DIR_NAME)
+            .join(config_fingerprint.to_string());
         Self {
             meta: root.join(DFRR_STATE_META_FILE_NAME),
             binary_vectors: root.join(BINARY_VECTORS_FILE_NAME),
@@ -702,8 +713,11 @@ impl DfrrStatePaths {
 }
 
 /// Check whether persisted DFRR state exists in the given V2 snapshot directory.
-pub fn dfrr_state_exists(v2_dir: &Path) -> bool {
-    let paths = DfrrStatePaths::new(v2_dir);
+pub fn dfrr_state_exists(
+    v2_dir: &Path,
+    config_fingerprint: DfrrReadyStateConfigFingerprint,
+) -> bool {
+    let paths = DfrrStatePaths::new(v2_dir, config_fingerprint);
     paths.meta.exists()
         && paths.binary_vectors.exists()
         && paths.rank_index.exists()
@@ -719,12 +733,15 @@ pub(crate) fn write_dfrr_state(
     state: &DfrrReadyState,
     identity: &DfrrStateIdentity,
 ) -> Result<(), SnapshotError> {
-    let dfrr_dir = v2_dir.join(DFRR_STATE_DIR_NAME);
+    let paths = DfrrStatePaths::new(v2_dir, identity.config_fingerprint);
+    let Some(dfrr_dir) = paths.meta.parent() else {
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: "DFRR state metadata path is missing a parent directory".to_string(),
+        });
+    };
 
     // Write graph + f32 vectors using existing infrastructure.
-    write_f32_snapshot(&dfrr_dir, &state.graph, &state.vectors)?;
-
-    let paths = DfrrStatePaths::new(v2_dir);
+    write_f32_snapshot(dfrr_dir, &state.graph, &state.vectors)?;
 
     // Write binary vectors as raw LE u64 bytes.
     let bv_payload = binary_vectors_to_bytes(&state.binary_vectors);
@@ -776,6 +793,7 @@ pub(crate) fn write_dfrr_state(
         dimension,
         collection_identity: identity.collection_identity.clone(),
         state_fingerprint: identity.state_fingerprint,
+        config_fingerprint: identity.config_fingerprint,
         query_strategy: state.query_strategy,
         binary_vectors_dimension: bv_dimension,
         binary_vectors_words_per_vector: bv_words,
@@ -794,6 +812,7 @@ pub(crate) fn write_dfrr_state(
     tracing::info!(
         node_count,
         dimension,
+        config_fingerprint = %identity.config_fingerprint,
         dfrr_dir = %dfrr_dir.display(),
         "persisted DFRR kernel state"
     );
@@ -810,7 +829,7 @@ pub(crate) fn load_dfrr_state(
     expected: &DfrrStateIdentity,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<DfrrReadyState>, SnapshotError> {
-    let paths = DfrrStatePaths::new(v2_dir);
+    let paths = DfrrStatePaths::new(v2_dir, expected.config_fingerprint);
 
     if !paths.meta.exists() {
         return Ok(None);
@@ -835,6 +854,8 @@ pub(crate) fn load_dfrr_state(
             stored_collection = %meta.collection_identity,
             requested_fingerprint = expected.state_fingerprint,
             stored_fingerprint = meta.state_fingerprint,
+            requested_config_fingerprint = %expected.config_fingerprint,
+            stored_config_fingerprint = %meta.config_fingerprint,
             requested_nodes = expected.node_count,
             stored_nodes = meta.node_count,
             requested_dim = expected.dimension,
@@ -845,9 +866,13 @@ pub(crate) fn load_dfrr_state(
     }
 
     // Load graph + f32 vectors via existing infrastructure.
-    let dfrr_dir = v2_dir.join(DFRR_STATE_DIR_NAME);
+    let Some(dfrr_dir) = paths.meta.parent() else {
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: "DFRR state metadata path is missing a parent directory".to_string(),
+        });
+    };
     check_restore_cancelled(cancellation, "restore-graph-snapshot")?;
-    let snapshot = SnapshotFiles::open(&dfrr_dir)?;
+    let snapshot = SnapshotFiles::open(dfrr_dir)?;
 
     // Reconstruct FlatGraph from snapshot.
     check_restore_cancelled(cancellation, "restore-graph")?;
@@ -874,6 +899,7 @@ pub(crate) fn load_dfrr_state(
     tracing::info!(
         node_count = node_to_id.len(),
         dimension,
+        config_fingerprint = %expected.config_fingerprint,
         dfrr_dir = %dfrr_dir.display(),
         "restored DFRR kernel state from persisted snapshot"
     );
@@ -902,6 +928,7 @@ fn load_dfrr_state_metadata(paths: &DfrrStatePaths) -> Result<DfrrStateMetadata,
 fn dfrr_state_identity_matches(meta: &DfrrStateMetadata, expected: &DfrrStateIdentity) -> bool {
     meta.collection_identity.as_ref() == expected.collection_identity.as_ref()
         && meta.state_fingerprint == expected.state_fingerprint
+        && meta.config_fingerprint == expected.config_fingerprint
         && meta.node_count == expected.node_count
         && meta.dimension == expected.dimension
 }
@@ -1405,6 +1432,7 @@ mod tests {
         let identity = DfrrStateIdentity {
             collection_identity: "snapshot-roundtrip".into(),
             state_fingerprint: 42,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xabc),
             node_count: 8,
             dimension: 4,
         };
@@ -1415,7 +1443,7 @@ mod tests {
         write_dfrr_state(&v2_dir, &state, &identity)?;
 
         // Verify files exist.
-        assert!(dfrr_state_exists(&v2_dir));
+        assert!(dfrr_state_exists(&v2_dir, identity.config_fingerprint));
 
         // Load it back.
         let loaded = load_dfrr_state(&v2_dir, &identity, None)?;
@@ -1452,13 +1480,18 @@ mod tests {
         let identity = DfrrStateIdentity {
             collection_identity: "cancelled-restore".into(),
             state_fingerprint: 7,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xdef),
             node_count: 1,
             dimension: 2,
         };
         let v2_dir = temp_root();
-        fs::create_dir_all(v2_dir.join(DFRR_STATE_DIR_NAME))?;
+        let state_paths = DfrrStatePaths::new(&v2_dir, identity.config_fingerprint);
+        let Some(parent) = state_paths.meta.parent() else {
+            return Err("expected DFRR state metadata parent directory".into());
+        };
+        fs::create_dir_all(parent)?;
         fs::write(
-            v2_dir.join(DFRR_STATE_DIR_NAME).join(DFRR_STATE_META_FILE_NAME),
+            &state_paths.meta,
             br#"{"version":1,"collectionIdentity":"cancelled-restore","stateFingerprint":7,"nodeCount":1,"dimension":2}"#,
         )?;
         let cancellation = CancellationToken::new();
@@ -1466,6 +1499,78 @@ mod tests {
 
         let error = load_dfrr_state(&v2_dir, &identity, Some(&cancellation)).unwrap_err();
         assert!(matches!(error, SnapshotError::Cancelled { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn dfrr_state_namespaces_multiple_config_fingerprints_under_one_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors};
+
+        let raw_vectors: Vec<Vec<f32>> = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+        ];
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(Vec::as_slice).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let _ = build_graph(&mut graph, &vectors, config)?;
+        let clustered = build_clustered_rank_index(&vectors, 2)?;
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+
+        let state = DfrrReadyState {
+            graph,
+            vectors,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id: (0..raw_vectors.len())
+                .map(|i| format!("node_{i}").into_boxed_str())
+                .collect(),
+        };
+        let v2_dir = temp_root();
+        fs::create_dir_all(&v2_dir)?;
+        let first = DfrrStateIdentity {
+            collection_identity: "config-a".into(),
+            state_fingerprint: 99,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xaaa),
+            node_count: 4,
+            dimension: 4,
+        };
+        let second = DfrrStateIdentity {
+            collection_identity: "config-a".into(),
+            state_fingerprint: 99,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xbbb),
+            node_count: 4,
+            dimension: 4,
+        };
+
+        write_dfrr_state(&v2_dir, &state, &first)?;
+        write_dfrr_state(&v2_dir, &state, &second)?;
+
+        assert!(dfrr_state_exists(&v2_dir, first.config_fingerprint));
+        assert!(dfrr_state_exists(&v2_dir, second.config_fingerprint));
+        let first_root = DfrrStatePaths::new(&v2_dir, first.config_fingerprint);
+        let second_root = DfrrStatePaths::new(&v2_dir, second.config_fingerprint);
+        assert_ne!(first_root.meta, second_root.meta);
+        assert!(load_dfrr_state(&v2_dir, &first, None)?.is_some());
+        assert!(load_dfrr_state(&v2_dir, &second, None)?.is_some());
+
+        fs::remove_dir_all(&v2_dir)?;
         Ok(())
     }
 }

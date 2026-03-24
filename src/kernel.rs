@@ -6,7 +6,7 @@
 //! "load + run" instead of hiding a heavyweight first-query build.
 
 use crate::build::build_graph_cancellable;
-use crate::config::{ClusteringConfig, DfrrConfig, QueryRankStrategyKind};
+use crate::config::{ClusteringConfig, DfrrReadyStateConfigFingerprint, QueryRankStrategyKind};
 use crate::dfrr::clustering::build_clustered_rank_index_with_algorithm_cancellable;
 use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
@@ -25,16 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 use tracing::instrument;
 
-/// Configuration for the DFRR kernel.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DfrrKernelConfig {
-    /// Loop configuration for the DFRR search.
-    pub loop_config: DfrrLoopConfig,
-    /// Graph build configuration.
-    pub graph_config: DfrrConfig,
-    /// Clustering configuration for rank-based frontier pruning.
-    pub clustering: ClusteringConfig,
-}
+pub use crate::config::DfrrKernelConfig;
 
 /// Lazily-initialized DFRR state built from a `VectorIndex`.
 #[derive(Debug)]
@@ -56,6 +47,7 @@ pub(crate) struct DfrrReadyState {
 /// collections can safely share one `Arc<dyn VectorKernel>`.
 pub struct DfrrKernel {
     config: DfrrKernelConfig,
+    config_fingerprint: DfrrReadyStateConfigFingerprint,
     entries: RwLock<HashMap<KernelStateKey, Arc<ReadyEntry>>>,
     bindings: RwLock<HashMap<VectorIndexStateKey, WarmBinding>>,
     /// Optional legacy/default snapshot directory used only when search is
@@ -67,6 +59,7 @@ impl std::fmt::Debug for DfrrKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DfrrKernel")
             .field("config", &self.config)
+            .field("config_fingerprint", &self.config_fingerprint)
             .field(
                 "entry_count",
                 &self.entries.read().map(|guard| guard.len()).ok(),
@@ -91,15 +84,21 @@ impl std::fmt::Debug for DfrrKernel {
 struct KernelStateKey {
     collection_identity: Arc<str>,
     state_fingerprint: u64,
+    config_fingerprint: DfrrReadyStateConfigFingerprint,
     dimension: u32,
     active_count: usize,
 }
 
 impl KernelStateKey {
-    fn from_index(index: &VectorIndex, collection_identity: Arc<str>) -> Self {
+    fn from_index(
+        index: &VectorIndex,
+        collection_identity: Arc<str>,
+        config_fingerprint: DfrrReadyStateConfigFingerprint,
+    ) -> Self {
         Self {
             collection_identity,
             state_fingerprint: index.state_fingerprint(),
+            config_fingerprint,
             dimension: index.dimension(),
             active_count: index.active_count(),
         }
@@ -115,11 +114,15 @@ struct WarmBinding {
 }
 
 impl WarmBinding {
-    fn from_context(index: &VectorIndex, context: &VectorKernelWarmContext) -> Self {
+    fn from_context(
+        index: &VectorIndex,
+        context: &VectorKernelWarmContext,
+        config_fingerprint: DfrrReadyStateConfigFingerprint,
+    ) -> Self {
         let collection_identity = Arc::<str>::from(context.collection_identity.clone());
         Self {
             index_state: index.state_key(),
-            ready_key: KernelStateKey::from_index(index, collection_identity),
+            ready_key: KernelStateKey::from_index(index, collection_identity, config_fingerprint),
             snapshot_dir: context.snapshot_dir.clone(),
             allow_persist: context.allow_persist,
         }
@@ -177,8 +180,10 @@ impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
     pub fn new(config: DfrrKernelConfig) -> Self {
+        let config_fingerprint = config.ready_state_config_fingerprint();
         Self {
             config,
+            config_fingerprint,
             entries: RwLock::new(HashMap::new()),
             bindings: RwLock::new(HashMap::new()),
             default_snapshot_dir: RwLock::new(None),
@@ -311,7 +316,11 @@ impl DfrrKernel {
         );
         WarmBinding {
             index_state: index.state_key(),
-            ready_key: KernelStateKey::from_index(index, collection_identity),
+            ready_key: KernelStateKey::from_index(
+                index,
+                collection_identity,
+                self.config_fingerprint,
+            ),
             snapshot_dir,
             allow_persist,
         }
@@ -586,7 +595,7 @@ impl VectorKernel for DfrrKernel {
         context: &VectorKernelWarmContext,
         cancellation: Option<&CancellationToken>,
     ) -> semantic_code_shared::Result<()> {
-        let binding = WarmBinding::from_context(index, context);
+        let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
         self.ensure_ready_for(index, &binding, cancellation)
             .map(|_| ())
     }
@@ -719,6 +728,7 @@ fn persisted_identity(binding: &WarmBinding) -> Result<DfrrStateIdentity, ErrorE
             .to_string()
             .into_boxed_str(),
         state_fingerprint: binding.ready_key.state_fingerprint,
+        config_fingerprint: binding.ready_key.config_fingerprint,
         node_count: u32::try_from(binding.ready_key.active_count).map_err(|_| {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_node_count_overflow"),
