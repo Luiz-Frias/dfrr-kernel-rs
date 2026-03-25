@@ -1,6 +1,6 @@
 [package]
 name = "semantic-code-dfrr-hnsw"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.96.0"
 authors = ["Luiz Frias <luizf35@gmail.com>"]
@@ -64,6 +64,7 @@ semantic-code-testkit = "0.2.0"
 semantic-code-adapters = "0.2.0"
 semantic-code-domain = "0.2.0"
 semantic-code-ports = "0.2.0"
+tracing-subscriber = "0.3"
 
 # Sibling-checkout overrides for standalone development.
 [patch.crates-io]

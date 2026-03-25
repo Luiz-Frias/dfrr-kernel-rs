@@ -592,6 +592,12 @@ pub enum ClusteringError {
 /// Errors for the per-cluster rank index used by DFRR frontiers.
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum RankIndexError {
+    /// Rank-index build was cancelled cooperatively.
+    #[error("DFRR rank-index build cancelled during {stage}")]
+    Cancelled {
+        /// Rank-index stage that observed cancellation.
+        stage: &'static str,
+    },
     /// Cluster id value exceeds the valid range.
     #[error(
         "invalid cluster id: {raw} exceeds max {}",
@@ -1072,6 +1078,7 @@ impl From<FrontierError> for ErrorEnvelope {
 impl RankIndexError {
     fn error_code(&self) -> ErrorCode {
         match self {
+            Self::Cancelled { .. } => ErrorCode::new("dfrr", "rank_index_cancelled"),
             Self::InvalidClusterId { .. } => {
                 ErrorCode::new("dfrr", "rank_index_invalid_cluster_id")
             },
@@ -1100,12 +1107,20 @@ impl RankIndexError {
 
 impl From<RankIndexError> for ErrorEnvelope {
     fn from(error: RankIndexError) -> Self {
+        if let RankIndexError::Cancelled { stage } = error {
+            return Self::cancelled(format!("DFRR rank-index build cancelled during {stage}"))
+                .with_metadata("stage", stage);
+        }
+
         let mut envelope = Self::unexpected(
             error.error_code(),
             error.to_string(),
             ErrorClass::NonRetriable,
         );
         match error {
+            RankIndexError::Cancelled { .. } => unreachable!(
+                "cancelled rank-index errors return early before envelope metadata mapping"
+            ),
             RankIndexError::InvalidClusterId { raw } => {
                 envelope = envelope.with_metadata("cluster_id", raw.to_string());
             },

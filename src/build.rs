@@ -1,5 +1,6 @@
 //! Deterministic HNSW insertion and baseline edge-trimming logic.
 
+use crate::build_telemetry::StageTelemetry;
 use crate::config::DfrrConfig;
 use crate::errors::BuildError;
 use crate::graph::FlatGraph;
@@ -57,6 +58,15 @@ impl BuildResult {
 }
 
 /// Build an HNSW graph with deterministic level assignment and fixed seed.
+pub fn build_graph(
+    graph: &mut FlatGraph,
+    vectors: &impl VectorStore,
+    config: DfrrConfig,
+) -> Result<BuildResult, BuildError> {
+    build_graph_cancellable(graph, vectors, config, None)
+}
+
+/// Build an HNSW graph with cooperative cancellation checks.
 #[instrument(
     name = "kernel.dfrr.build_graph",
     skip_all,
@@ -68,28 +78,74 @@ impl BuildResult {
         ef_construction = config.ef_construction
     )
 )]
-pub fn build_graph(
-    graph: &mut FlatGraph,
-    vectors: &impl VectorStore,
-    config: DfrrConfig,
-) -> Result<BuildResult, BuildError> {
-    build_graph_with_progress(graph, vectors, config, &mut |_| {})
-}
-
-/// Build an HNSW graph with cooperative cancellation checks.
 pub fn build_graph_cancellable(
     graph: &mut FlatGraph,
     vectors: &impl VectorStore,
     config: DfrrConfig,
     cancellation: Option<&CancellationToken>,
 ) -> Result<BuildResult, BuildError> {
+    const STAGE: &str = "graph_build";
+
+    let mut telemetry = StageTelemetry::new();
+    tracing::info!(
+        stage = STAGE,
+        elapsed_ms = 0_u64,
+        vector_count = vectors.len(),
+        dimension = vectors.dimension(),
+        max_levels = config.max_levels,
+        max_neighbors = config.max_neighbors,
+        ef_construction = config.ef_construction,
+        "dfrr graph build started"
+    );
+
     check_build_cancelled(cancellation, "graph-build")?;
-    build_graph_with_progress_control(graph, vectors, config, &mut |inserted| {
+    let result = build_graph_with_progress_control(graph, vectors, config, &mut |inserted| {
         if inserted % 256 == 0 {
             check_build_cancelled(cancellation, "graph-build")?;
+            telemetry.maybe_emit_heartbeat(|elapsed_ms| {
+                tracing::info!(
+                    stage = STAGE,
+                    elapsed_ms,
+                    inserted_nodes = inserted,
+                    vector_count = vectors.len(),
+                    "dfrr graph build still running"
+                );
+            });
         }
         Ok(())
-    })
+    });
+
+    match &result {
+        Ok(build_result) => {
+            tracing::info!(
+                stage = STAGE,
+                elapsed_ms = telemetry.elapsed_ms(),
+                vector_count = vectors.len(),
+                max_populated_level = build_result.max_populated_level(),
+                "dfrr graph build completed"
+            );
+        },
+        Err(BuildError::Cancelled {
+            stage: cancelled_stage,
+        }) => {
+            tracing::info!(
+                stage = STAGE,
+                elapsed_ms = telemetry.elapsed_ms(),
+                cancelled_stage,
+                "dfrr graph build cancelled"
+            );
+        },
+        Err(error) => {
+            tracing::warn!(
+                stage = STAGE,
+                elapsed_ms = telemetry.elapsed_ms(),
+                %error,
+                "dfrr graph build failed"
+            );
+        },
+    }
+
+    result
 }
 
 /// Build an HNSW graph with per-node progress callbacks.

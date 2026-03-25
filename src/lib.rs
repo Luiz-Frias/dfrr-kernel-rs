@@ -18,6 +18,7 @@
 mod accelerate;
 /// HNSW insertion/build helpers.
 pub mod build;
+mod build_telemetry;
 /// DFRR kernel configuration types.
 pub mod config;
 /// DFRR search kernel modules (rank, frontier, pivots, search loop).

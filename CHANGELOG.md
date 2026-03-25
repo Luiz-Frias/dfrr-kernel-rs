@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-03-25
+
+### Breaking Changes
+- `RankIndexError` gains a `Cancelled { stage }` variant — exhaustive matches must handle it. This parallels the existing `Cancelled` variants on `BuildError`, `ClusteringError`, and `SnapshotError`.
+
+### Added
+- Build telemetry: structured `tracing::info!` events for all four DFRR build stages — graph build, graph reorder, clustering, and rank-index build. Each stage emits `started`, `completed`, `cancelled`, and `failed` lifecycle events with `stage`, `elapsed_ms`, and stage-specific metadata fields.
+- Heartbeat mechanism (`StageTelemetry`): threshold-based periodic progress events (`"still running"`) during long-running build stages, with configurable initial delay and repeat interval. Missed intervals are skipped rather than replayed to avoid catch-up bursts.
+- `build_clustered_rank_index_with_algorithm()`: unified public entry point for clustered rank-index construction, parameterized by `ClusteringAlgorithm` and optional `BalanceConstraint`.
+- `RankIndex::build_cancellable()` (crate-internal): cooperative cancellation support threaded through rank-index construction at ~256-assignment check intervals.
+
+### Changed
+- Clustering pipelines consolidated: `build_clustered_rank_index` and `build_kmeans_clustered_rank_index` now delegate through a single algorithm-dispatched implementation with shared telemetry.
+- `#[instrument]` span on reorder moved from `reorder_graph` to `reorder_graph_cancellable` so cancellable callers get the tracing span.
+- Internal clustering refactored to a two-phase prepare + build-rank-index pattern, separating centroid assignment from rank-index construction for cleaner telemetry boundaries.
+
+[0.8.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.7.0...v0.8.0
+
 ## [0.7.0] - 2026-03-24
 
 ### Breaking Changes
