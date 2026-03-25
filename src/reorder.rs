@@ -20,6 +20,7 @@
 
 use std::collections::VecDeque;
 
+use crate::build_telemetry::StageTelemetry;
 use crate::errors::{BuildError, GraphError};
 use crate::graph::{EMPTY_NEIGHBOR, FlatGraph, LevelGraph};
 use crate::types::NodeId;
@@ -27,12 +28,15 @@ use crate::vectors::{BinaryVectors, Float32Vectors, VectorStore};
 use semantic_code_shared::CancellationToken;
 use tracing::instrument;
 
+const REORDER_STAGE: &str = "reorder";
+
 /// Compute the Reverse Cuthill-McKee ordering on the given level.
 ///
 /// Returns `perm` where `perm[new_id] = old_id`.
 fn rcm_ordering(
     level: &LevelGraph,
     cancellation: Option<&CancellationToken>,
+    telemetry: &mut StageTelemetry,
 ) -> Result<Vec<usize>, BuildError> {
     let n = level.node_count();
     if n == 0 {
@@ -45,6 +49,7 @@ fn rcm_ordering(
     for i in 0..n {
         if i % 256 == 0 {
             check_reorder_cancelled(cancellation, "reorder-ordering")?;
+            maybe_emit_reorder_heartbeat(telemetry, n, i, "reorder-ordering");
         }
         let node = NodeId::try_from_usize(i)?;
         let deg = level.degree(node)?;
@@ -79,6 +84,7 @@ fn rcm_ordering(
         while let Some(current) = queue.pop_front() {
             if order.len() % 256 == 0 {
                 check_reorder_cancelled(cancellation, "reorder-bfs")?;
+                maybe_emit_reorder_heartbeat(telemetry, n, order.len(), "reorder-bfs");
             }
             let current_node = NodeId::try_from_usize(current)?;
             let neighbors = level.active_neighbors(current_node)?;
@@ -203,6 +209,7 @@ fn reorder_level_cancellable(
     perm: &[usize],
     inv: &[usize],
     cancellation: Option<&CancellationToken>,
+    telemetry: &mut StageTelemetry,
 ) -> Result<(), BuildError> {
     let n = level.node_count();
     let max_n = level.max_neighbors() as usize;
@@ -215,6 +222,7 @@ fn reorder_level_cancellable(
     for new_id in 0..n {
         if new_id % 128 == 0 {
             check_reorder_cancelled(cancellation, "reorder-adjacency")?;
+            maybe_emit_reorder_heartbeat(telemetry, n, new_id, "reorder-adjacency");
         }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         #[expect(
@@ -273,6 +281,7 @@ fn reorder_f32_vectors_cancellable(
     vectors: &Float32Vectors,
     perm: &[usize],
     cancellation: Option<&CancellationToken>,
+    telemetry: &mut StageTelemetry,
 ) -> Result<Float32Vectors, BuildError> {
     let n = vectors.len();
     let dim = vectors.dimension();
@@ -286,6 +295,7 @@ fn reorder_f32_vectors_cancellable(
     for new_id in 0..n {
         if new_id % 128 == 0 {
             check_reorder_cancelled(cancellation, "reorder-vectors")?;
+            maybe_emit_reorder_heartbeat(telemetry, n, new_id, "reorder-vectors");
         }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         let src_start = old_id * dim;
@@ -305,6 +315,7 @@ fn reorder_binary_vectors_cancellable(
     binary: &BinaryVectors,
     perm: &[usize],
     cancellation: Option<&CancellationToken>,
+    telemetry: &mut StageTelemetry,
 ) -> Result<BinaryVectors, BuildError> {
     let n = binary.len();
     let wpv = binary.words_per_vector();
@@ -318,6 +329,7 @@ fn reorder_binary_vectors_cancellable(
     for new_id in 0..n {
         if new_id % 128 == 0 {
             check_reorder_cancelled(cancellation, "reorder-binary-vectors")?;
+            maybe_emit_reorder_heartbeat(telemetry, n, new_id, "reorder-binary-vectors");
         }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         let src_start = old_id * wpv;
@@ -343,11 +355,6 @@ fn reorder_binary_vectors_cancellable(
 /// - Graph entrypoints: remapped to new node IDs
 ///
 /// Call this **after** graph construction and **before** rank index building.
-#[instrument(
-    name = "kernel.dfrr.reorder_graph",
-    skip_all,
-    fields(node_count = tracing::field::Empty)
-)]
 pub fn reorder_graph(
     graph: &mut FlatGraph,
     vectors: &mut Float32Vectors,
@@ -358,6 +365,11 @@ pub fn reorder_graph(
 }
 
 /// Apply Reverse Cuthill-McKee reordering with cooperative cancellation.
+#[instrument(
+    name = "kernel.dfrr.reorder_graph",
+    skip_all,
+    fields(node_count = tracing::field::Empty)
+)]
 pub fn reorder_graph_cancellable(
     graph: &mut FlatGraph,
     vectors: &mut Float32Vectors,
@@ -365,25 +377,45 @@ pub fn reorder_graph_cancellable(
     node_to_id: &mut Vec<Box<str>>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), BuildError> {
-    check_reorder_cancelled(cancellation, "reorder-ordering")?;
+    let mut telemetry = StageTelemetry::new();
     let base_level = graph.level(0).map_err(BuildError::Graph)?;
     let n = base_level.node_count();
     let span = tracing::Span::current();
     span.record("node_count", n);
+    tracing::info!(
+        stage = REORDER_STAGE,
+        elapsed_ms = 0_u64,
+        node_count = n,
+        "dfrr graph reorder started"
+    );
+    check_reorder_cancelled(cancellation, "reorder-ordering")?;
 
     if n <= 1 {
+        tracing::info!(
+            stage = REORDER_STAGE,
+            elapsed_ms = telemetry.elapsed_ms(),
+            node_count = n,
+            "dfrr graph reorder completed"
+        );
         return Ok(());
     }
 
     // 1. Compute RCM ordering on base layer.
-    let perm = rcm_ordering(base_level, cancellation)?;
+    let perm = match rcm_ordering(base_level, cancellation, &mut telemetry) {
+        Ok(perm) => perm,
+        Err(error) => return log_reorder_outcome_and_return(error, &telemetry, n),
+    };
     debug_assert_eq!(perm.len(), n, "RCM permutation must cover all nodes");
 
     let inv = inverse_permutation(&perm);
 
     // 2. Reorder graph adjacency for every level.
     for level in &mut graph.levels {
-        reorder_level_cancellable(level, &perm, &inv, cancellation)?;
+        if let Err(error) =
+            reorder_level_cancellable(level, &perm, &inv, cancellation, &mut telemetry)
+        {
+            return log_reorder_outcome_and_return(error, &telemetry, n);
+        }
     }
 
     // 3. Remap entrypoints.
@@ -403,10 +435,21 @@ pub fn reorder_graph_cancellable(
     }
 
     // 4. Reorder vectors.
-    *vectors = reorder_f32_vectors_cancellable(vectors, &perm, cancellation)?;
+    *vectors = match reorder_f32_vectors_cancellable(vectors, &perm, cancellation, &mut telemetry) {
+        Ok(vectors) => vectors,
+        Err(error) => return log_reorder_outcome_and_return(error, &telemetry, n),
+    };
 
     // 5. Reorder binary vectors.
-    *binary_vectors = reorder_binary_vectors_cancellable(binary_vectors, &perm, cancellation)?;
+    *binary_vectors = match reorder_binary_vectors_cancellable(
+        binary_vectors,
+        &perm,
+        cancellation,
+        &mut telemetry,
+    ) {
+        Ok(binary_vectors) => binary_vectors,
+        Err(error) => return log_reorder_outcome_and_return(error, &telemetry, n),
+    };
 
     // 6. Reorder node-to-ID mapping.
     let old_node_to_id = std::mem::take(node_to_id);
@@ -414,15 +457,69 @@ pub fn reorder_graph_cancellable(
     for new_id in 0..n {
         if new_id % 128 == 0 {
             check_reorder_cancelled(cancellation, "reorder-node-mapping")?;
+            maybe_emit_reorder_heartbeat(&mut telemetry, n, new_id, "reorder-node-mapping");
         }
         let old_id = perm.get(new_id).copied().unwrap_or(new_id);
         let id = old_node_to_id.get(old_id).cloned().unwrap_or_default();
         node_to_id.push(id);
     }
 
-    tracing::info!(node_count = n, "applied RCM graph reordering");
+    tracing::info!(
+        stage = REORDER_STAGE,
+        elapsed_ms = telemetry.elapsed_ms(),
+        node_count = n,
+        "dfrr graph reorder completed"
+    );
 
     Ok(())
+}
+
+fn maybe_emit_reorder_heartbeat(
+    telemetry: &mut StageTelemetry,
+    node_count: usize,
+    processed_nodes: usize,
+    checkpoint: &'static str,
+) {
+    telemetry.maybe_emit_heartbeat(|elapsed_ms| {
+        tracing::info!(
+            stage = REORDER_STAGE,
+            elapsed_ms,
+            node_count,
+            processed_nodes,
+            checkpoint,
+            "dfrr graph reorder still running"
+        );
+    });
+}
+
+fn log_reorder_outcome_and_return(
+    error: BuildError,
+    telemetry: &StageTelemetry,
+    node_count: usize,
+) -> Result<(), BuildError> {
+    match &error {
+        BuildError::Cancelled {
+            stage: cancelled_stage,
+        } => {
+            tracing::info!(
+                stage = REORDER_STAGE,
+                elapsed_ms = telemetry.elapsed_ms(),
+                node_count,
+                cancelled_stage,
+                "dfrr graph reorder cancelled"
+            );
+        },
+        _ => {
+            tracing::warn!(
+                stage = REORDER_STAGE,
+                elapsed_ms = telemetry.elapsed_ms(),
+                node_count,
+                %error,
+                "dfrr graph reorder failed"
+            );
+        },
+    }
+    Err(error)
 }
 
 fn check_reorder_cancelled(
@@ -465,7 +562,8 @@ mod tests {
         build_graph(&mut graph, &vectors, config).unwrap();
 
         let base = graph.level(0).unwrap();
-        let perm = rcm_ordering(base, None).unwrap();
+        let mut telemetry = StageTelemetry::new();
+        let perm = rcm_ordering(base, None, &mut telemetry).unwrap();
 
         assert_eq!(perm.len(), 50);
         let mut sorted = perm.clone();
@@ -491,7 +589,8 @@ mod tests {
             .map(|i| base.degree(NodeId::try_from_usize(i).unwrap()).unwrap())
             .collect();
 
-        let perm = rcm_ordering(base, None).unwrap();
+        let mut telemetry = StageTelemetry::new();
+        let perm = rcm_ordering(base, None, &mut telemetry).unwrap();
         let inv = inverse_permutation(&perm);
 
         // Apply reorder to graph only.
