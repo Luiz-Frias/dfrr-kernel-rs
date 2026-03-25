@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-03-24
+
+### Breaking Changes
+- **Search is now restore-only**: `DfrrKernel::search()` requires an explicit `warm()` call before first use. Search no longer lazily builds or restores DFRR ready state. Callers that relied on first-search initialization must add an explicit `warm(index, context, cancellation)` call.
+- `DfrrKernelConfig` moved from `kernel.rs` to `config.rs` (re-exported from `kernel` module). Gains `Serialize`, `Deserialize`, and `PartialEq` derives.
+- `DfrrStateIdentity` and `DfrrStateMetadata` gain a `config_fingerprint: DfrrReadyStateConfigFingerprint` field; exhaustive initializers must set it.
+- `dfrr_state_exists()` now requires a `DfrrReadyStateConfigFingerprint` parameter.
+- `KernelStateKey` is keyed by config fingerprint alongside collection identity and state fingerprint.
+- Persisted DFRR state directory layout changed from `dfrr/` to `dfrr/configs/<fingerprint>/`; existing snapshots are not migrated — the kernel rebuilds once on the next `warm()` to backfill the new layout.
+
+### Added
+- `DfrrReadyStateConfigFingerprint`: FNV-1a-based stable fingerprint over graph build config + clustering config. Distinguishes persisted ready states produced by different DFRR configurations under the same snapshot generation.
+- `DfrrKernelConfig::ready_state_config_fingerprint()` computes the stable fingerprint from graph + clustering inputs (loop-only search knobs are intentionally excluded).
+- Leader election for entry state transitions: `claim_terminal_phase()` atomically claims `Absent → Building` or `Absent → Restoring`, preventing duplicate concurrent builds. `promote_restore_to_building()` transitions `Restoring → Building` when restore fails.
+- `SearchEntryWork` enum for search-specific state resolution with explicit `Missing` and `Unavailable` variants.
+- Structured error types: `vector:dfrr_ready_state_missing` (no warm binding) and `vector:dfrr_ready_state_unavailable` (failed/cancelled entry) with config fingerprint and snapshot dir metadata.
+- `publish_error_state()` preserves existing `Ready` state — a late error cannot downgrade `Ready → Failed`.
+- GitHub Actions release workflow: validates tag against `main` HEAD, runs CI (clippy + nextest + audit), extracts CHANGELOG section, and publishes GitHub Release.
+- DFRR build parity redesign plan and progress tracking under `docs/plans/`.
+- Proof lane documentation updated with restore-only search contract.
+
+### Changed
+- Search path is restore-only: removed `fallback_binding()` and all lazy build/restore code from the search path. `binding_for_search()` returns `Result` and errors immediately when no warm binding exists.
+- Snapshot directory layout namespaced by config fingerprint: `dfrr/configs/<hex-fingerprint>/dfrr_state.json` instead of `dfrr/dfrr_state.json`.
+- `DfrrKernel::new()` precomputes the config fingerprint at construction time.
+
+### Migration Notes
+- **Required**: Add an explicit `warm(index, context, cancellation)` call before the first `search()` call. Without it, search returns a `vector:dfrr_ready_state_missing` error.
+- If you construct `DfrrStateIdentity` directly, add `config_fingerprint: DfrrReadyStateConfigFingerprint::new(value)`.
+- If you call `dfrr_state_exists()`, pass the config fingerprint as the second argument.
+- Existing persisted DFRR snapshots under the old flat `dfrr/` layout will not be found by the new namespaced loader. The kernel rebuilds once during the next explicit `warm()` and persists under the new `dfrr/configs/<fingerprint>/` layout.
+
+[0.7.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.6.0...v0.7.0
+
 ## [0.6.0] - 2026-03-23
 
 ### Breaking Changes
