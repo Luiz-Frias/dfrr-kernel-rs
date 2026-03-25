@@ -23,13 +23,18 @@
 //! The scan is linear in cluster size because this baseline stores distances
 //! in an in-memory map.
 
+use crate::build_telemetry::StageTelemetry;
 use crate::dfrr::distance::cosine_distance_from_components;
 use crate::errors::RankIndexError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
+use semantic_code_shared::CancellationToken;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use tracing::instrument;
+
+const RANK_INDEX_BUILD_STAGE: &str = "rank_index_build";
 
 // ---------------------------------------------------------------------------
 // ClusterId
@@ -474,9 +479,43 @@ impl RankIndex {
     ///
     /// Returns `RankIndexError::InvalidDistance` if any distance is non-finite.
     pub fn build(assignments: &[ClusterAssignment]) -> Result<Self, RankIndexError> {
+        Self::build_cancellable(assignments, None)
+    }
+
+    /// Build a rank index with cooperative cancellation checks and telemetry.
+    #[instrument(
+        name = "kernel.dfrr.build_rank_index",
+        skip_all,
+        fields(assignment_count = assignments.len(), cluster_count = tracing::field::Empty)
+    )]
+    pub(crate) fn build_cancellable(
+        assignments: &[ClusterAssignment],
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, RankIndexError> {
+        let mut telemetry = StageTelemetry::new();
+        tracing::info!(
+            stage = RANK_INDEX_BUILD_STAGE,
+            elapsed_ms = 0_u64,
+            assignment_count = assignments.len(),
+            "dfrr rank-index build started"
+        );
+
         let mut clusters: HashMap<ClusterId, ClusterDistribution> = HashMap::new();
 
-        for assignment in assignments {
+        for (index, assignment) in assignments.iter().enumerate() {
+            if index % 256 == 0 {
+                check_rank_build_cancelled(cancellation, "rank-build")?;
+                telemetry.maybe_emit_heartbeat(|elapsed_ms| {
+                    tracing::info!(
+                        stage = RANK_INDEX_BUILD_STAGE,
+                        elapsed_ms,
+                        assignment_count = assignments.len(),
+                        processed_assignments = index,
+                        checkpoint = "rank-build",
+                        "dfrr rank-index build still running"
+                    );
+                });
+            }
             if !assignment.distance.is_finite() {
                 return Err(RankIndexError::InvalidDistance {
                     node: assignment.node,
@@ -501,14 +540,37 @@ impl RankIndex {
         }
 
         // Precompute CDFs for O(log K) percentile_rank lookups.
-        for dist in clusters.values_mut() {
+        for (index, dist) in clusters.values_mut().enumerate() {
+            if index % 64 == 0 {
+                check_rank_build_cancelled(cancellation, "rank-cdf-build")?;
+                telemetry.maybe_emit_heartbeat(|elapsed_ms| {
+                    tracing::info!(
+                        stage = RANK_INDEX_BUILD_STAGE,
+                        elapsed_ms,
+                        assignment_count = assignments.len(),
+                        processed_clusters = index,
+                        checkpoint = "rank-cdf-build",
+                        "dfrr rank-index build still running"
+                    );
+                });
+            }
             dist.rebuild_cdf();
         }
 
-        Ok(Self {
+        let rank_index = Self {
             clusters,
             centroids: HashMap::new(),
-        })
+        };
+        let cluster_count = rank_index.cluster_count();
+        tracing::Span::current().record("cluster_count", cluster_count);
+        tracing::info!(
+            stage = RANK_INDEX_BUILD_STAGE,
+            elapsed_ms = telemetry.elapsed_ms(),
+            assignment_count = assignments.len(),
+            cluster_count,
+            "dfrr rank-index build completed"
+        );
+        Ok(rank_index)
     }
 
     /// Compute the percentile rank of `raw_distance` within `cluster_id`.
@@ -719,6 +781,16 @@ impl ClusterCdfHandle<'_> {
 
         Some(percentile.clamp(0.0, 1.0))
     }
+}
+
+fn check_rank_build_cancelled(
+    cancellation: Option<&CancellationToken>,
+    stage: &'static str,
+) -> Result<(), RankIndexError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RankIndexError::Cancelled { stage });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
