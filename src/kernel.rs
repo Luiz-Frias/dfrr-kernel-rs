@@ -1119,8 +1119,49 @@ fn build_binary_vectors(vectors: &Float32Vectors) -> Result<BinaryVectors, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_telemetry::{StageTelemetryConfig, with_stage_telemetry_config};
     use semantic_code_vector::{HnswParams, VectorRecord};
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedLogBuffer {
+        fn contents(&self) -> String {
+            let bytes = self.0.lock().map(|guard| guard.clone()).unwrap_or_default();
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedLogBuffer {
+        type Writer = SharedLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    impl Write for SharedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut guard = self
+                .0
+                .lock()
+                .map_err(|_| io::Error::other("telemetry log buffer poisoned"))?;
+            guard.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn make_index(records: &[(&str, Vec<f32>)]) -> semantic_code_shared::Result<VectorIndex> {
         let mut index = VectorIndex::new(2, HnswParams::default())?;
@@ -1134,6 +1175,49 @@ mod tests {
                 .collect(),
         )?;
         Ok(index)
+    }
+
+    fn make_generated_index(
+        record_count: usize,
+        dimension: usize,
+    ) -> semantic_code_shared::Result<VectorIndex> {
+        let dimension = u32::try_from(dimension).map_err(|_| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_test_dimension_overflow"),
+                "test dimension overflow while building generated index",
+                ErrorClass::NonRetriable,
+            )
+        })?;
+        let mut index = VectorIndex::new(dimension, HnswParams::default())?;
+        let records = (0..record_count)
+            .map(|row| {
+                let vector = (0..usize::try_from(dimension).unwrap_or_default())
+                    .map(|column| {
+                        let angle = (row as f32 + 1.0) * (column as f32 + 1.0);
+                        (angle.sin() + (angle * 0.5).cos()) * 0.5
+                    })
+                    .collect();
+                VectorRecord {
+                    id: format!("doc_{row}").into_boxed_str(),
+                    vector,
+                }
+            })
+            .collect();
+        index.insert(records)?;
+        Ok(index)
+    }
+
+    fn capture_tracing_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let buffer = SharedLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(Level::INFO)
+            .without_time()
+            .with_target(false)
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        (result, buffer.contents())
     }
 
     fn temp_snapshot_dir(name: &str) -> PathBuf {
@@ -1412,6 +1496,69 @@ mod tests {
         match &*state {
             EntryState::Ready(state) => assert!(Arc::ptr_eq(state, &ready)),
             other => panic!("expected ready state after late error publication, found {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_emits_stage_start_and_completion_telemetry() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index = make_generated_index(64, 8)?;
+        let context = VectorKernelWarmContext::new("telemetry-stage-events", None, false);
+
+        let (result, logs) = capture_tracing_logs(|| kernel.warm(&index, &context, None));
+        result?;
+
+        for expected in [
+            "dfrr graph build started",
+            "dfrr graph build completed",
+            "dfrr graph reorder started",
+            "dfrr graph reorder completed",
+            "dfrr clustering started",
+            "dfrr clustering completed",
+            "dfrr rank-index build started",
+            "dfrr rank-index build completed",
+        ] {
+            assert!(
+                logs.contains(expected),
+                "expected telemetry event `{expected}` in logs:\n{logs}"
+            );
+        }
+        assert!(
+            logs.contains("cluster_count="),
+            "clustering completion should include cluster_count:\n{logs}"
+        );
+        assert!(
+            logs.contains("elapsed_ms="),
+            "stage telemetry should include elapsed_ms:\n{logs}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn warm_emits_heartbeat_when_threshold_is_zero() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index = make_generated_index(320, 8)?;
+        let context = VectorKernelWarmContext::new("telemetry-heartbeat-events", None, false);
+
+        let (result, logs) = capture_tracing_logs(|| {
+            with_stage_telemetry_config(
+                StageTelemetryConfig::new(Duration::ZERO, Duration::ZERO),
+                || kernel.warm(&index, &context, None),
+            )
+        });
+        result?;
+
+        for expected in [
+            "dfrr graph build still running",
+            "dfrr graph reorder still running",
+            "dfrr clustering still running",
+            "dfrr rank-index build still running",
+        ] {
+            assert!(
+                logs.contains(expected),
+                "expected heartbeat event `{expected}` in logs:\n{logs}"
+            );
         }
         Ok(())
     }

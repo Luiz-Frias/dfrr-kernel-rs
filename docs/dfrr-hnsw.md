@@ -154,12 +154,21 @@ node count + dimension still match the active `VectorIndex`. Missing, stale, or
 invalid cached state falls back to a rebuild, then persists the refreshed state
 for later processes.
 
-### Tracing spans
+### Tracing spans and build events
 
 - `kernel.dfrr.search` — per-query span with `dfrr.expansions`, `dfrr.pulls`,
   `dfrr.rank_pruned`, `dfrr.peak_bucket_util`, `dfrr.splits`, `dfrr.levels`
 - `kernel.dfrr.build_state` — one-time initialization span with
   `active_records` and `dimension`
+- `kernel.dfrr.build_graph` — graph-build span plus explicit
+  `started` / `still running` / `completed` events with `elapsed_ms`
+- `kernel.dfrr.reorder_graph` — reorder span plus explicit
+  `started` / `still running` / `completed` events with `elapsed_ms`
+- clustering build events — explicit `started` / `still running` /
+  `completed` events with `elapsed_ms`, and clustering completion includes
+  `cluster_count`
+- `kernel.dfrr.build_rank_index` — rank-index build span plus explicit
+  `started` / `still running` / `completed` events with `elapsed_ms`
 - `vector.snapshot.read_v2_with_options` — snapshot load timing (`load_ms`)
 
 ## Phase 06 C1 — Profile-driven borrowing + typestate hotpath
