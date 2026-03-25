@@ -43,6 +43,9 @@ Why this is used now:
 - Keep typestate and sealing contracts compile-time enforced.
 - Catch UB early with interpreter checks.
 - Model visibility/order invariants in `IndexState` publication paths.
+- Keep the DFRR kernel contract honest: search must not create build state, and
+  missing prewarm must remain a fast explicit failure instead of a hidden
+  rebuild.
 
 ## Stabilization / Exit Path
 

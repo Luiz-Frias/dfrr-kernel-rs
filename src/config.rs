@@ -1,5 +1,6 @@
 //! DFRR configuration types.
 
+use crate::dfrr::search::DfrrLoopConfig;
 use crate::errors::DfrrConfigError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -328,5 +329,188 @@ impl Default for ClusteringConfig {
             algorithm: ClusteringAlgorithm::default(),
             balance_constraint: default_balance_constraint(),
         }
+    }
+}
+
+/// Stable fingerprint for config that affects persisted DFRR ready state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DfrrReadyStateConfigFingerprint(u64);
+
+impl DfrrReadyStateConfigFingerprint {
+    /// Create a fingerprint from a raw stable hash value.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Return the raw fingerprint value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for DfrrReadyStateConfigFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+/// Full DFRR kernel config.
+///
+/// `loop_config` affects runtime search behavior but does not change persisted
+/// ready-state bytes. The config fingerprint intentionally covers only the
+/// graph + clustering inputs that shape persisted state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DfrrKernelConfig {
+    /// Loop configuration for the DFRR search.
+    pub loop_config: DfrrLoopConfig,
+    /// Graph build configuration.
+    pub graph_config: DfrrConfig,
+    /// Clustering configuration for rank-based frontier pruning.
+    pub clustering: ClusteringConfig,
+}
+
+impl DfrrKernelConfig {
+    /// Compute the stable fingerprint for the persisted ready-state shape.
+    #[must_use]
+    pub fn ready_state_config_fingerprint(self) -> DfrrReadyStateConfigFingerprint {
+        let mut hasher = StableFingerprint64::new();
+        hasher.write_u8(1);
+        hasher.write_dfrr_config(self.graph_config);
+        hasher.write_clustering_config(self.clustering);
+        DfrrReadyStateConfigFingerprint::new(hasher.finish())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StableFingerprint64 {
+    state: u64,
+}
+
+impl StableFingerprint64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self {
+            state: Self::OFFSET_BASIS,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.state ^= u64::from(*byte);
+            self.state = self.state.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_bool(&mut self, value: bool) {
+        self.write_u8(u8::from(value));
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        self.write_u32(value.to_bits());
+    }
+
+    fn write_dfrr_config(&mut self, config: DfrrConfig) {
+        self.write_u32(config.max_neighbors);
+        self.write_u32(config.ef_construction);
+        self.write_u32(config.ef_search);
+        self.write_u8(config.max_levels);
+    }
+
+    fn write_clustering_config(&mut self, config: ClusteringConfig) {
+        self.write_u64(config.cluster_count.value() as u64);
+        match config.query_strategy {
+            QueryRankStrategyKind::Static => self.write_u8(0),
+            QueryRankStrategyKind::NearestCentroid => self.write_u8(1),
+            QueryRankStrategyKind::NearestCentroidMultiProbe {
+                probe_count,
+                min_cluster_size,
+            } => {
+                self.write_u8(2);
+                self.write_u64(probe_count as u64);
+                self.write_u64(min_cluster_size as u64);
+            },
+        }
+        match config.algorithm {
+            ClusteringAlgorithm::Stride => self.write_u8(0),
+            ClusteringAlgorithm::KMeansPlusPlus => self.write_u8(1),
+        }
+        match config.balance_constraint {
+            Some(balance) => {
+                self.write_bool(true);
+                self.write_f32(balance.max_imbalance_ratio);
+            },
+            None => self.write_bool(false),
+        }
+    }
+
+    const fn finish(self) -> u64 {
+        self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_state_fingerprint_changes_with_persisted_state_inputs() {
+        let base = DfrrKernelConfig::default();
+        let changed_neighbors = DfrrKernelConfig {
+            graph_config: DfrrConfig {
+                max_neighbors: base.graph_config.max_neighbors + 1,
+                ..base.graph_config
+            },
+            ..base
+        };
+        let changed_clusters = DfrrKernelConfig {
+            clustering: ClusteringConfig {
+                cluster_count: ClusterCount::try_from(16).unwrap_or(ClusterCount::DEFAULT),
+                ..base.clustering
+            },
+            ..base
+        };
+
+        assert_ne!(
+            base.ready_state_config_fingerprint(),
+            changed_neighbors.ready_state_config_fingerprint()
+        );
+        assert_ne!(
+            base.ready_state_config_fingerprint(),
+            changed_clusters.ready_state_config_fingerprint()
+        );
+    }
+
+    #[test]
+    fn ready_state_fingerprint_ignores_loop_only_search_knobs() {
+        let base = DfrrKernelConfig::default();
+        let changed_loop = DfrrKernelConfig {
+            loop_config: DfrrLoopConfig {
+                ef_search: EfSearch::try_from(128).unwrap_or(EfSearch::DEFAULT),
+                ..base.loop_config
+            },
+            ..base
+        };
+
+        assert_eq!(
+            base.ready_state_config_fingerprint(),
+            changed_loop.ready_state_config_fingerprint()
+        );
     }
 }

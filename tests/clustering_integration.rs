@@ -44,7 +44,8 @@ use semantic_code_dfrr_hnsw::kernel::{DfrrKernel, DfrrKernelConfig};
 use semantic_code_dfrr_hnsw::types::NodeId;
 use semantic_code_dfrr_hnsw::vectors::Float32Vectors;
 use semantic_code_vector::{
-    HnswParams, VectorIndex, VectorKernel, VectorRecord, VectorSearchBackend,
+    HnswParams, VectorIndex, VectorKernel, VectorKernelWarmContext, VectorRecord,
+    VectorSearchBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -82,6 +83,16 @@ fn generate_test_vectors(count: usize, dim: usize) -> Vec<Vec<f32>> {
     }
 
     vectors
+}
+
+fn warm_default_kernel(kernel: &DfrrKernel, index: &VectorIndex, collection_identity: &str) {
+    kernel
+        .warm(
+            index,
+            &VectorKernelWarmContext::new(collection_identity, None, false),
+            None,
+        )
+        .expect("DfrrKernel::warm should succeed");
 }
 
 /// Build a multi-cluster rank index with centroid routing support.
@@ -268,8 +279,8 @@ fn clustered_rank_index_enables_pruning() {
 /// Verify that a `DfrrKernel` produces valid search output with kernel-level
 /// stats, exercising the full `VectorKernel` trait integration.
 ///
-/// The kernel lazily initializes DFRR structures from a `VectorIndex` and
-/// reports extra metrics (expansions, rank pruning counts) in the output stats.
+/// The kernel reports extra metrics after explicit warm has prepared the ready
+/// state for search.
 #[test]
 fn dfrr_kernel_with_clustering_config() {
     let dim = 16;
@@ -296,6 +307,7 @@ fn dfrr_kernel_with_clustering_config() {
 
     let kernel = DfrrKernel::new(DfrrKernelConfig::default());
     assert_eq!(kernel.kind(), semantic_code_vector::VectorKernelKind::Dfrr);
+    warm_default_kernel(&kernel, &index, "clustering-config");
 
     let query = &raw_vectors[0];
     let output = kernel
@@ -399,6 +411,7 @@ fn fewer_expansions_than_corpus() {
     }
 
     let kernel = DfrrKernel::new(DfrrKernelConfig::default());
+    warm_default_kernel(&kernel, &index, "fewer-expansions");
 
     let query = &raw_vectors[0];
     let output = kernel
@@ -434,7 +447,7 @@ fn fewer_expansions_than_corpus() {
 // ---------------------------------------------------------------------------
 
 /// Verify that `DfrrKernelConfig::default()` produces a valid kernel that can
-/// search without errors and returns meaningful results.
+/// be warmed and then searched without errors.
 ///
 /// This tests backward compatibility: existing code that constructs a kernel
 /// with default configuration should continue to work after clustering
@@ -464,6 +477,7 @@ fn default_config_backward_compatible() {
     // Use exactly the default config — no custom clustering or loop settings.
     let config = DfrrKernelConfig::default();
     let kernel = DfrrKernel::new(config);
+    warm_default_kernel(&kernel, &index, "default-config");
 
     let query = &raw_vectors[5];
     let output = kernel
