@@ -184,6 +184,33 @@ enum SearchEntryWork {
     Unavailable(&'static str),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DfrrSearchVariant {
+    query_strategy: QueryRankStrategy,
+    loop_config: DfrrLoopConfig,
+}
+
+struct DfrrSearchVariantFactory;
+
+impl DfrrSearchVariantFactory {
+    const fn from_ready_state(
+        state: &DfrrReadyState,
+        loop_config: DfrrLoopConfig,
+    ) -> DfrrSearchVariant {
+        DfrrSearchVariant {
+            query_strategy: state.query_strategy,
+            loop_config,
+        }
+    }
+
+    const fn from_kernel_defaults(
+        kernel: &DfrrKernel,
+        state: &DfrrReadyState,
+    ) -> DfrrSearchVariant {
+        Self::from_ready_state(state, kernel.config.loop_config)
+    }
+}
+
 impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
@@ -233,62 +260,9 @@ impl DfrrKernel {
         loop_config: DfrrLoopConfig,
     ) -> semantic_code_shared::Result<VectorSearchOutput> {
         let state = self.ensure_ready(index)?;
-        let search_start = std::time::Instant::now();
-        let result = dfrr_search_with_strategy(
-            &state.graph,
-            &state.vectors,
-            Some(&state.binary_vectors),
-            query,
-            limit,
-            &state.rank_index,
-            state.query_strategy,
-            loop_config,
-        )
-        .map_err(|error| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_search"),
-                format!("DFRR search failed: {error}"),
-                ErrorClass::NonRetriable,
-            )
-        })?;
-        let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
-        let expansions = u64::try_from(result.expansions).map_err(|_| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_expansions_overflow"),
-                "DFRR expansion count overflowed u64",
-                ErrorClass::NonRetriable,
-            )
-            .with_metadata("expansions", result.expansions.to_string())
-        })?;
-
-        let matches = result
-            .results
-            .iter()
-            .filter_map(|sr| {
-                let idx = sr.node.as_u32() as usize;
-                let id = state.node_to_id.get(idx)?;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
-                )]
-                Some(VectorMatch {
-                    id: id.clone(),
-                    score: sr.score as f32,
-                })
-            })
-            .collect();
-
-        let extra = build_extra_metrics(&result.metrics);
-
-        Ok(VectorSearchOutput {
-            matches,
-            stats: KernelSearchStats {
-                expansions: Some(expansions),
-                kernel: VectorKernelKind::Dfrr,
-                extra,
-                kernel_search_duration_ns,
-            },
-        })
+        let variant = DfrrSearchVariantFactory::from_ready_state(&state, loop_config);
+        let (result, elapsed) = self.execute_search_variant(&state, query, limit, variant)?;
+        build_vector_search_output(&state, result, elapsed)
     }
 
     /// Ensure the DFRR state is ready for search without triggering a build.
@@ -609,6 +583,34 @@ impl DfrrKernel {
         }
         Ok(state)
     }
+
+    fn execute_search_variant(
+        &self,
+        state: &DfrrReadyState,
+        query: &[f32],
+        limit: usize,
+        variant: DfrrSearchVariant,
+    ) -> semantic_code_shared::Result<(crate::dfrr::search::DfrrSearchResult, Duration)> {
+        let search_start = std::time::Instant::now();
+        let result = dfrr_search_with_strategy(
+            &state.graph,
+            &state.vectors,
+            Some(&state.binary_vectors),
+            query,
+            limit,
+            &state.rank_index,
+            variant.query_strategy,
+            variant.loop_config,
+        )
+        .map_err(|error| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_search"),
+                format!("DFRR search failed: {error}"),
+                ErrorClass::NonRetriable,
+            )
+        })?;
+        Ok((result, search_start.elapsed()))
+    }
 }
 
 impl VectorKernel for DfrrKernel {
@@ -672,65 +674,56 @@ impl VectorKernel for DfrrKernel {
         let span = tracing::Span::current();
         span.record("active_records", state.node_to_id.len());
 
-        let search_start = std::time::Instant::now();
-        let result = dfrr_search_with_strategy(
-            &state.graph,
-            &state.vectors,
-            Some(&state.binary_vectors),
-            query,
-            limit,
-            &state.rank_index,
-            state.query_strategy,
-            self.config.loop_config,
-        )
-        .map_err(|error| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_search"),
-                format!("DFRR search failed: {error}"),
-                ErrorClass::NonRetriable,
-            )
-        })?;
-        let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
-
+        let variant = DfrrSearchVariantFactory::from_kernel_defaults(self, &state);
+        let (result, elapsed) = self.execute_search_variant(&state, query, limit, variant)?;
         span.record("dfrr.expansions", result.expansions);
-        let expansions = u64::try_from(result.expansions).map_err(|_| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_expansions_overflow"),
-                "DFRR expansion count overflowed u64",
-                ErrorClass::NonRetriable,
-            )
-            .with_metadata("expansions", result.expansions.to_string())
-        })?;
-
-        let matches = result
-            .results
-            .iter()
-            .filter_map(|sr| {
-                let idx = sr.node.as_u32() as usize;
-                let id = state.node_to_id.get(idx)?;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
-                )]
-                Some(VectorMatch {
-                    id: id.clone(),
-                    score: sr.score as f32,
-                })
-            })
-            .collect();
-
-        let extra = build_extra_metrics(&result.metrics);
-
-        Ok(VectorSearchOutput {
-            matches,
-            stats: KernelSearchStats {
-                expansions: Some(expansions),
-                kernel: VectorKernelKind::Dfrr,
-                extra,
-                kernel_search_duration_ns,
-            },
-        })
+        build_vector_search_output(&state, result, elapsed)
     }
+}
+
+fn build_vector_search_output(
+    state: &DfrrReadyState,
+    result: crate::dfrr::search::DfrrSearchResult,
+    elapsed: Duration,
+) -> semantic_code_shared::Result<VectorSearchOutput> {
+    let kernel_search_duration_ns = u64::try_from(elapsed.as_nanos()).ok();
+    let expansions = u64::try_from(result.expansions).map_err(|_| {
+        ErrorEnvelope::unexpected(
+            ErrorCode::new("vector", "dfrr_expansions_overflow"),
+            "DFRR expansion count overflowed u64",
+            ErrorClass::NonRetriable,
+        )
+        .with_metadata("expansions", result.expansions.to_string())
+    })?;
+
+    let matches = result
+        .results
+        .iter()
+        .filter_map(|sr| {
+            let idx = sr.node.as_u32() as usize;
+            let id = state.node_to_id.get(idx)?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
+            )]
+            Some(VectorMatch {
+                id: id.clone(),
+                score: sr.score as f32,
+            })
+        })
+        .collect();
+
+    let extra = build_extra_metrics(&result.metrics);
+
+    Ok(VectorSearchOutput {
+        matches,
+        stats: KernelSearchStats {
+            expansions: Some(expansions),
+            kernel: VectorKernelKind::Dfrr,
+            extra,
+            kernel_search_duration_ns,
+        },
+    })
 }
 
 fn wait_for_entry_state<'a>(
@@ -1228,6 +1221,26 @@ mod tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ))
+    }
+
+    #[test]
+    fn search_variant_factory_uses_kernel_defaults_and_override_loop_config()
+    -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let state = empty_dfrr_state(DfrrKernelConfig::default())?;
+        let override_loop = DfrrLoopConfig {
+            max_iterations: crate::dfrr::search::MaxIterations::new_unchecked(7),
+            ..DfrrLoopConfig::default()
+        };
+
+        let default_variant = DfrrSearchVariantFactory::from_kernel_defaults(&kernel, &state);
+        assert_eq!(default_variant.query_strategy, state.query_strategy);
+        assert_eq!(default_variant.loop_config, kernel.config.loop_config);
+
+        let override_variant = DfrrSearchVariantFactory::from_ready_state(&state, override_loop);
+        assert_eq!(override_variant.query_strategy, state.query_strategy);
+        assert_eq!(override_variant.loop_config, override_loop);
+        Ok(())
     }
 
     #[test]
