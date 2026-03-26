@@ -436,6 +436,56 @@ impl<'a> SearchRankContext<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchRuntimePhase {
+    TraversingLevel { level: u8 },
+    Finalizing,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SearchRuntimeFsm {
+    phase: SearchRuntimePhase,
+}
+
+impl SearchRuntimeFsm {
+    fn new(level_count: usize) -> Result<Self, SearchError> {
+        let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
+            SearchError::CapacityOverflow {
+                context: "runtime level count conversion",
+                value: level_count,
+            }
+        })?;
+        Ok(Self {
+            phase: SearchRuntimePhase::TraversingLevel { level: top_level },
+        })
+    }
+
+    const fn phase(self) -> SearchRuntimePhase {
+        self.phase
+    }
+
+    const fn current_level(self) -> Option<u8> {
+        match self.phase {
+            SearchRuntimePhase::TraversingLevel { level } => Some(level),
+            SearchRuntimePhase::Finalizing => None,
+        }
+    }
+
+    const fn is_base_level(self) -> bool {
+        matches!(self.phase, SearchRuntimePhase::TraversingLevel { level: 0 })
+    }
+
+    fn advance_after_level(&mut self) {
+        self.phase = match self.phase {
+            SearchRuntimePhase::TraversingLevel { level: 0 } => SearchRuntimePhase::Finalizing,
+            SearchRuntimePhase::TraversingLevel { level } => {
+                SearchRuntimePhase::TraversingLevel { level: level - 1 }
+            },
+            SearchRuntimePhase::Finalizing => SearchRuntimePhase::Finalizing,
+        };
+    }
+}
+
 /// Deterministic candidate key (distance, then node id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateKey {
@@ -935,14 +985,10 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
 impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
     /// Execute DFRR search and transition plan into rerank/finalize phase.
     pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
-        let level_count = self.graph.effective_level_count();
         let mut pivots = self.pivots;
+        let mut runtime = SearchRuntimeFsm::new(self.graph.effective_level_count())?;
 
-        for level_idx in (0..level_count).rev() {
-            let level = u8::try_from(level_idx).map_err(|_| SearchError::CapacityOverflow {
-                context: "level index conversion",
-                value: level_idx,
-            })?;
+        while let Some(level) = runtime.current_level() {
             // Reset visited set per level — prevents upper-level traversal
             // from permanently blocking base-level candidate evaluation.
             self.state.visited.clear();
@@ -950,7 +996,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             // Only accumulate candidates at the base level (level 0).
             // Upper-level candidates are coarse-proximity and evict true
             // top-k results via the bounded heap.
-            if level_idx == 0 {
+            if runtime.is_base_level() {
                 self.state.best_results.clear();
             }
 
@@ -967,7 +1013,10 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
                 &mut self.state,
             )?;
             self.state.metrics.levels_traversed += 1;
+            runtime.advance_after_level();
         }
+
+        debug_assert_eq!(runtime.phase(), SearchRuntimePhase::Finalizing);
 
         self.pivots = pivots;
         Ok(DfrrSearchPlan {
@@ -2313,6 +2362,49 @@ mod tests {
             !result.results.is_empty(),
             "typestate pipeline should return results"
         );
+    }
+
+    #[test]
+    fn runtime_fsm_walks_levels_top_to_base_then_finalizes() {
+        let mut runtime =
+            SearchRuntimeFsm::new(3).unwrap_or_else(|error| panic!("runtime init: {error:?}"));
+
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 2 }
+        );
+        assert!(!runtime.is_base_level());
+
+        runtime.advance_after_level();
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 1 }
+        );
+        assert!(!runtime.is_base_level());
+
+        runtime.advance_after_level();
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 0 }
+        );
+        assert!(runtime.is_base_level());
+
+        runtime.advance_after_level();
+        assert_eq!(runtime.phase(), SearchRuntimePhase::Finalizing);
+        assert_eq!(runtime.current_level(), None);
+    }
+
+    #[test]
+    fn runtime_fsm_single_level_enters_base_immediately() {
+        let runtime =
+            SearchRuntimeFsm::new(1).unwrap_or_else(|error| panic!("runtime init: {error:?}"));
+
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 0 }
+        );
+        assert!(runtime.is_base_level());
+        assert_eq!(runtime.current_level(), Some(0));
     }
 
     // P07.M2.05 — all metrics counters populate during real search
