@@ -211,6 +211,210 @@ impl DfrrSearchVariantFactory {
     }
 }
 
+struct DfrrReadyStateCoordinator<'a> {
+    kernel: &'a DfrrKernel,
+}
+
+impl<'a> DfrrReadyStateCoordinator<'a> {
+    const fn new(kernel: &'a DfrrKernel) -> Self {
+        Self { kernel }
+    }
+
+    fn ensure_ready(&self, index: &VectorIndex) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let binding = self.binding_for_search(index)?;
+        self.ensure_search_ready_for(&binding, None)
+    }
+
+    fn binding_for_search(&self, index: &VectorIndex) -> Result<WarmBinding, ErrorEnvelope> {
+        let state_key = index.state_key();
+        if let Ok(guard) = self.kernel.bindings.read()
+            && let Some(binding) = guard.get(&state_key)
+        {
+            return Ok(binding.clone());
+        }
+        Err(missing_search_binding_error(
+            index,
+            self.kernel
+                .default_snapshot_dir
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .as_deref(),
+            self.kernel.config_fingerprint,
+        ))
+    }
+
+    fn register_binding(&self, binding: WarmBinding) -> Result<(), ErrorEnvelope> {
+        self.kernel
+            .bindings
+            .write()
+            .map_err(|_| kernel_lock_error("bindings_write"))?
+            .insert(binding.index_state, binding);
+        Ok(())
+    }
+
+    fn promote_binding(&self, binding: &WarmBinding) -> Result<(), ErrorEnvelope> {
+        {
+            let mut guard = self
+                .kernel
+                .bindings
+                .write()
+                .map_err(|_| kernel_lock_error("bindings_write"))?;
+            guard.retain(|state_key, existing| {
+                existing.ready_key.collection_identity.as_ref()
+                    != binding.ready_key.collection_identity.as_ref()
+                    || *state_key == binding.index_state
+            });
+            guard.insert(binding.index_state, binding.clone());
+        }
+        self.kernel
+            .entries
+            .write()
+            .map_err(|_| kernel_lock_error("entries_write"))?
+            .retain(|key, _| {
+                key.collection_identity.as_ref() != binding.ready_key.collection_identity.as_ref()
+                    || *key == binding.ready_key
+            });
+        Ok(())
+    }
+
+    fn entry_for_key(&self, key: &KernelStateKey) -> Result<Arc<ReadyEntry>, ErrorEnvelope> {
+        let mut guard = self
+            .kernel
+            .entries
+            .write()
+            .map_err(|_| kernel_lock_error("entries_write"))?;
+        Ok(Arc::clone(
+            guard
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(ReadyEntry::new())),
+        ))
+    }
+
+    fn ensure_search_ready_for(
+        &self,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let entry = self.entry_for_key(&binding.ready_key)?;
+
+        loop {
+            match DfrrKernel::inspect_entry_for_search(&entry)? {
+                SearchEntryWork::Ready(state) => return Ok(state),
+                SearchEntryWork::Wait => DfrrKernel::wait_for_ready_state(&entry, cancellation)?,
+                SearchEntryWork::Missing => return Err(missing_ready_state_error(binding)),
+                SearchEntryWork::Unavailable(state) => {
+                    return Err(unavailable_ready_state_error(binding, state));
+                },
+            }
+        }
+    }
+
+    fn ensure_warm_ready_for(
+        &self,
+        index: &VectorIndex,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let entry = self.entry_for_key(&binding.ready_key)?;
+
+        loop {
+            if binding.snapshot_dir.is_some() {
+                let work = DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
+                self.register_binding(binding.clone())?;
+                match work {
+                    EntryWork::Ready(state) => return Ok(state),
+                    EntryWork::Wait => {
+                        DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                        continue;
+                    },
+                    EntryWork::Leader => {},
+                }
+
+                match DfrrKernel::try_restore_ready_state(binding, cancellation) {
+                    Ok(Some(state)) => {
+                        self.publish_ready_state(&entry, binding, &state)?;
+                        return Ok(state);
+                    },
+                    Ok(None) => match DfrrKernel::promote_restore_to_building(&entry)? {
+                        EntryWork::Ready(state) => return Ok(state),
+                        EntryWork::Wait => {
+                            DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                            continue;
+                        },
+                        EntryWork::Leader => {},
+                    },
+                    Err(error) => {
+                        DfrrKernel::publish_error_state(&entry, &error)?;
+                        return Err(error);
+                    },
+                }
+            } else {
+                let work = DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Building)?;
+                self.register_binding(binding.clone())?;
+                match work {
+                    EntryWork::Ready(state) => return Ok(state),
+                    EntryWork::Wait => {
+                        DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                        continue;
+                    },
+                    EntryWork::Leader => {},
+                }
+            }
+
+            match self.build_ready_state(index, binding, cancellation) {
+                Ok(state) => {
+                    self.publish_ready_state(&entry, binding, &state)?;
+                    return Ok(state);
+                },
+                Err(error) => {
+                    DfrrKernel::publish_error_state(&entry, &error)?;
+                    return Err(error);
+                },
+            }
+        }
+    }
+
+    fn publish_ready_state(
+        &self,
+        entry: &ReadyEntry,
+        binding: &WarmBinding,
+        state: &Arc<DfrrReadyState>,
+    ) -> Result<(), ErrorEnvelope> {
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        *guard = EntryState::Ready(Arc::clone(state));
+        drop(guard);
+        entry.notify.notify_all();
+        self.promote_binding(binding)?;
+        Ok(())
+    }
+
+    fn build_ready_state(
+        &self,
+        index: &VectorIndex,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let state = Arc::new(build_dfrr_state(index, self.kernel.config, cancellation)?);
+        if binding.allow_persist
+            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
+        {
+            let identity = persisted_identity(binding)?;
+            if let Err(error) = crate::snapshot::write_dfrr_state(snapshot_dir, &state, &identity) {
+                tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
+                    %error,
+                    "failed to persist DFRR state (non-fatal)"
+                );
+            }
+        }
+        Ok(state)
+    }
+}
+
 impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
@@ -271,88 +475,15 @@ impl DfrrKernel {
     /// been warmed for this `VectorIndexStateKey`, search fails fast instead of
     /// lazily restoring or building state.
     fn ensure_ready(&self, index: &VectorIndex) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let binding = self.binding_for_search(index)?;
-        self.ensure_search_ready_for(&binding, None)
-    }
-
-    fn binding_for_search(&self, index: &VectorIndex) -> Result<WarmBinding, ErrorEnvelope> {
-        let state_key = index.state_key();
-        if let Ok(guard) = self.bindings.read()
-            && let Some(binding) = guard.get(&state_key)
-        {
-            return Ok(binding.clone());
-        }
-        Err(missing_search_binding_error(
-            index,
-            self.default_snapshot_dir
-                .read()
-                .ok()
-                .and_then(|guard| guard.clone())
-                .as_deref(),
-            self.config_fingerprint,
-        ))
+        DfrrReadyStateCoordinator::new(self).ensure_ready(index)
     }
 
     fn register_binding(&self, binding: WarmBinding) -> Result<(), ErrorEnvelope> {
-        self.bindings
-            .write()
-            .map_err(|_| kernel_lock_error("bindings_write"))?
-            .insert(binding.index_state, binding);
-        Ok(())
-    }
-
-    fn promote_binding(&self, binding: &WarmBinding) -> Result<(), ErrorEnvelope> {
-        {
-            let mut guard = self
-                .bindings
-                .write()
-                .map_err(|_| kernel_lock_error("bindings_write"))?;
-            guard.retain(|state_key, existing| {
-                existing.ready_key.collection_identity.as_ref()
-                    != binding.ready_key.collection_identity.as_ref()
-                    || *state_key == binding.index_state
-            });
-            guard.insert(binding.index_state, binding.clone());
-        }
-        self.entries
-            .write()
-            .map_err(|_| kernel_lock_error("entries_write"))?
-            .retain(|key, _| {
-                key.collection_identity.as_ref() != binding.ready_key.collection_identity.as_ref()
-                    || *key == binding.ready_key
-            });
-        Ok(())
+        DfrrReadyStateCoordinator::new(self).register_binding(binding)
     }
 
     fn entry_for_key(&self, key: &KernelStateKey) -> Result<Arc<ReadyEntry>, ErrorEnvelope> {
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| kernel_lock_error("entries_write"))?;
-        Ok(Arc::clone(
-            guard
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(ReadyEntry::new())),
-        ))
-    }
-
-    fn ensure_search_ready_for(
-        &self,
-        binding: &WarmBinding,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let entry = self.entry_for_key(&binding.ready_key)?;
-
-        loop {
-            match Self::inspect_entry_for_search(&entry)? {
-                SearchEntryWork::Ready(state) => return Ok(state),
-                SearchEntryWork::Wait => Self::wait_for_ready_state(&entry, cancellation)?,
-                SearchEntryWork::Missing => return Err(missing_ready_state_error(binding)),
-                SearchEntryWork::Unavailable(state) => {
-                    return Err(unavailable_ready_state_error(binding, state));
-                },
-            }
-        }
+        DfrrReadyStateCoordinator::new(self).entry_for_key(key)
     }
 
     fn ensure_warm_ready_for(
@@ -361,63 +492,7 @@ impl DfrrKernel {
         binding: &WarmBinding,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let entry = self.entry_for_key(&binding.ready_key)?;
-
-        loop {
-            if binding.snapshot_dir.is_some() {
-                let work = Self::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
-                self.register_binding(binding.clone())?;
-                match work {
-                    EntryWork::Ready(state) => return Ok(state),
-                    EntryWork::Wait => {
-                        Self::wait_for_ready_state(&entry, cancellation)?;
-                        continue;
-                    },
-                    EntryWork::Leader => {},
-                }
-
-                match Self::try_restore_ready_state(binding, cancellation) {
-                    Ok(Some(state)) => {
-                        self.publish_ready_state(&entry, binding, &state)?;
-                        return Ok(state);
-                    },
-                    Ok(None) => match Self::promote_restore_to_building(&entry)? {
-                        EntryWork::Ready(state) => return Ok(state),
-                        EntryWork::Wait => {
-                            Self::wait_for_ready_state(&entry, cancellation)?;
-                            continue;
-                        },
-                        EntryWork::Leader => {},
-                    },
-                    Err(error) => {
-                        Self::publish_error_state(&entry, &error)?;
-                        return Err(error);
-                    },
-                }
-            } else {
-                let work = Self::claim_terminal_phase(&entry, EntryPhase::Building)?;
-                self.register_binding(binding.clone())?;
-                match work {
-                    EntryWork::Ready(state) => return Ok(state),
-                    EntryWork::Wait => {
-                        Self::wait_for_ready_state(&entry, cancellation)?;
-                        continue;
-                    },
-                    EntryWork::Leader => {},
-                }
-            }
-
-            match self.build_ready_state(index, binding, cancellation) {
-                Ok(state) => {
-                    self.publish_ready_state(&entry, binding, &state)?;
-                    return Ok(state);
-                },
-                Err(error) => {
-                    Self::publish_error_state(&entry, &error)?;
-                    return Err(error);
-                },
-            }
-        }
+        DfrrReadyStateCoordinator::new(self).ensure_warm_ready_for(index, binding, cancellation)
     }
 
     fn claim_terminal_phase(
@@ -499,23 +574,6 @@ impl DfrrKernel {
         Ok(())
     }
 
-    fn publish_ready_state(
-        &self,
-        entry: &ReadyEntry,
-        binding: &WarmBinding,
-        state: &Arc<DfrrReadyState>,
-    ) -> Result<(), ErrorEnvelope> {
-        let mut guard = entry
-            .state
-            .lock()
-            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
-        *guard = EntryState::Ready(Arc::clone(state));
-        drop(guard);
-        entry.notify.notify_all();
-        self.promote_binding(binding)?;
-        Ok(())
-    }
-
     fn publish_error_state(entry: &ReadyEntry, error: &ErrorEnvelope) -> Result<(), ErrorEnvelope> {
         let next = if error.is_cancelled() {
             EntryState::Cancelled
@@ -560,28 +618,6 @@ impl DfrrKernel {
                 Ok(None)
             },
         }
-    }
-
-    fn build_ready_state(
-        &self,
-        index: &VectorIndex,
-        binding: &WarmBinding,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let state = Arc::new(build_dfrr_state(index, self.config, cancellation)?);
-        if binding.allow_persist
-            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
-        {
-            let identity = persisted_identity(binding)?;
-            if let Err(error) = crate::snapshot::write_dfrr_state(snapshot_dir, &state, &identity) {
-                tracing::warn!(
-                    snapshot_dir = %snapshot_dir.display(),
-                    %error,
-                    "failed to persist DFRR state (non-fatal)"
-                );
-            }
-        }
-        Ok(state)
     }
 
     fn execute_search_variant(
