@@ -23,10 +23,13 @@ use semantic_code_vector::{
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
 use std::time::Duration;
 use tracing::instrument;
 
 pub use crate::config::DfrrKernelConfig;
+
+const DEFERRED_PERSIST_MAX_IN_FLIGHT: usize = 2;
 
 /// Lazily-initialized DFRR state built from a `VectorIndex`.
 #[derive(Debug)]
@@ -51,6 +54,7 @@ pub struct DfrrKernel {
     config_fingerprint: DfrrReadyStateConfigFingerprint,
     entries: RwLock<HashMap<KernelStateKey, Arc<ReadyEntry>>>,
     bindings: RwLock<HashMap<VectorIndexStateKey, WarmBinding>>,
+    deferred_persist: DeferredPersistRuntime,
     /// Optional snapshot directory retained for explicit warm / error metadata.
     default_snapshot_dir: RwLock<Option<PathBuf>>,
 }
@@ -67,6 +71,10 @@ impl std::fmt::Debug for DfrrKernel {
             .field(
                 "binding_count",
                 &self.bindings.read().map(|guard| guard.len()).ok(),
+            )
+            .field(
+                "deferred_persist",
+                &self.deferred_persist.snapshot_counts().ok(),
             )
             .field(
                 "default_snapshot_dir",
@@ -213,6 +221,211 @@ impl DfrrSearchVariantFactory {
 
 struct DfrrReadyStateCoordinator<'a> {
     kernel: &'a DfrrKernel,
+}
+
+#[derive(Debug, Clone)]
+struct DeferredPersistRuntime {
+    max_in_flight: usize,
+    state: Arc<DeferredPersistState>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DeferredPersistCounts {
+    in_flight: usize,
+    scheduled: u64,
+    completed: u64,
+    failed: u64,
+    cancelled: u64,
+}
+
+#[derive(Debug)]
+struct DeferredPersistState {
+    counts: Mutex<DeferredPersistCounts>,
+    notify: Condvar,
+}
+
+#[derive(Debug)]
+struct DeferredPersistTask {
+    snapshot_dir: PathBuf,
+    state: Arc<DfrrReadyState>,
+    identity: DfrrStateIdentity,
+}
+
+impl DeferredPersistRuntime {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            max_in_flight: max_in_flight.max(1),
+            state: Arc::new(DeferredPersistState {
+                counts: Mutex::new(DeferredPersistCounts::default()),
+                notify: Condvar::new(),
+            }),
+        }
+    }
+
+    fn schedule(
+        &self,
+        task: DeferredPersistTask,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), ErrorEnvelope> {
+        let Some(cancellation) = cancellation.cloned() else {
+            return self.schedule_uncancellable(task);
+        };
+
+        let mut counts = self
+            .state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))?;
+        while counts.in_flight >= self.max_in_flight {
+            if cancellation.is_cancelled() {
+                counts.cancelled = counts.cancelled.saturating_add(1);
+                return Err(cancelled_ready_state_error("deferred-persist-wait"));
+            }
+            let (next_counts, _) = self
+                .state
+                .notify
+                .wait_timeout(counts, Duration::from_millis(25))
+                .map_err(|_| kernel_lock_error("deferred_persist_counts_wait"))?;
+            counts = next_counts;
+        }
+        counts.in_flight = counts.in_flight.saturating_add(1);
+        counts.scheduled = counts.scheduled.saturating_add(1);
+        drop(counts);
+
+        let shared = Arc::clone(&self.state);
+        thread::spawn(move || {
+            if cancellation.is_cancelled() {
+                finish_deferred_persist(shared, DeferredPersistOutcome::Cancelled, None);
+                return;
+            }
+
+            let result =
+                crate::snapshot::write_dfrr_state(&task.snapshot_dir, &task.state, &task.identity);
+            match result {
+                Ok(()) => finish_deferred_persist(
+                    shared,
+                    DeferredPersistOutcome::Completed,
+                    Some(task.snapshot_dir),
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        snapshot_dir = %task.snapshot_dir.display(),
+                        %error,
+                        "failed to persist DFRR state on deferred lane (non-fatal)"
+                    );
+                    finish_deferred_persist(
+                        shared,
+                        DeferredPersistOutcome::Failed,
+                        Some(task.snapshot_dir),
+                    );
+                },
+            }
+        });
+        Ok(())
+    }
+
+    fn schedule_uncancellable(&self, task: DeferredPersistTask) -> Result<(), ErrorEnvelope> {
+        let mut counts = self
+            .state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))?;
+        while counts.in_flight >= self.max_in_flight {
+            let (next_counts, _) = self
+                .state
+                .notify
+                .wait_timeout(counts, Duration::from_millis(25))
+                .map_err(|_| kernel_lock_error("deferred_persist_counts_wait"))?;
+            counts = next_counts;
+        }
+        counts.in_flight = counts.in_flight.saturating_add(1);
+        counts.scheduled = counts.scheduled.saturating_add(1);
+        drop(counts);
+
+        let shared = Arc::clone(&self.state);
+        thread::spawn(move || {
+            let result =
+                crate::snapshot::write_dfrr_state(&task.snapshot_dir, &task.state, &task.identity);
+            match result {
+                Ok(()) => finish_deferred_persist(
+                    shared,
+                    DeferredPersistOutcome::Completed,
+                    Some(task.snapshot_dir),
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        snapshot_dir = %task.snapshot_dir.display(),
+                        %error,
+                        "failed to persist DFRR state on deferred lane (non-fatal)"
+                    );
+                    finish_deferred_persist(
+                        shared,
+                        DeferredPersistOutcome::Failed,
+                        Some(task.snapshot_dir),
+                    );
+                },
+            }
+        });
+        Ok(())
+    }
+
+    fn wait_for_idle(&self) -> Result<(), ErrorEnvelope> {
+        let mut counts = self
+            .state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))?;
+        while counts.in_flight > 0 {
+            let (next_counts, _) = self
+                .state
+                .notify
+                .wait_timeout(counts, Duration::from_millis(25))
+                .map_err(|_| kernel_lock_error("deferred_persist_counts_wait"))?;
+            counts = next_counts;
+        }
+        Ok(())
+    }
+
+    fn snapshot_counts(&self) -> Result<DeferredPersistCounts, ErrorEnvelope> {
+        self.state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))
+            .map(|counts| *counts)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DeferredPersistOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+fn finish_deferred_persist(
+    shared: Arc<DeferredPersistState>,
+    outcome: DeferredPersistOutcome,
+    snapshot_dir: Option<PathBuf>,
+) {
+    let mut counts = match shared.counts.lock() {
+        Ok(counts) => counts,
+        Err(_) => return,
+    };
+    counts.in_flight = counts.in_flight.saturating_sub(1);
+    match outcome {
+        DeferredPersistOutcome::Completed => counts.completed = counts.completed.saturating_add(1),
+        DeferredPersistOutcome::Failed => counts.failed = counts.failed.saturating_add(1),
+        DeferredPersistOutcome::Cancelled => counts.cancelled = counts.cancelled.saturating_add(1),
+    }
+    drop(counts);
+    if let Some(snapshot_dir) = snapshot_dir {
+        tracing::info!(
+            snapshot_dir = %snapshot_dir.display(),
+            outcome = ?outcome,
+            "finished deferred DFRR persistence task"
+        );
+    }
+    shared.notify.notify_all();
 }
 
 impl<'a> DfrrReadyStateCoordinator<'a> {
@@ -403,11 +616,16 @@ impl<'a> DfrrReadyStateCoordinator<'a> {
             && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
         {
             let identity = persisted_identity(binding)?;
-            if let Err(error) = crate::snapshot::write_dfrr_state(snapshot_dir, &state, &identity) {
+            let task = DeferredPersistTask {
+                snapshot_dir: snapshot_dir.to_path_buf(),
+                state: Arc::clone(&state),
+                identity,
+            };
+            if let Err(error) = self.kernel.deferred_persist.schedule(task, cancellation) {
                 tracing::warn!(
                     snapshot_dir = %snapshot_dir.display(),
                     %error,
-                    "failed to persist DFRR state (non-fatal)"
+                    "failed to schedule deferred DFRR persistence (non-fatal)"
                 );
             }
         }
@@ -425,6 +643,7 @@ impl DfrrKernel {
             config_fingerprint,
             entries: RwLock::new(HashMap::new()),
             bindings: RwLock::new(HashMap::new()),
+            deferred_persist: DeferredPersistRuntime::new(DEFERRED_PERSIST_MAX_IN_FLIGHT),
             default_snapshot_dir: RwLock::new(None),
         }
     }
@@ -648,6 +867,11 @@ impl DfrrKernel {
             )
         })?;
         Ok((result, search_start.elapsed()))
+    }
+
+    #[cfg(test)]
+    fn wait_for_deferred_persist_idle(&self) -> Result<(), ErrorEnvelope> {
+        self.deferred_persist.wait_for_idle()
     }
 }
 
@@ -1278,6 +1502,110 @@ mod tests {
         let override_variant = DfrrSearchVariantFactory::from_ready_state(&state, override_loop);
         assert_eq!(override_variant.query_strategy, state.query_strategy);
         assert_eq!(override_variant.loop_config, override_loop);
+        Ok(())
+    }
+
+    #[test]
+    fn warm_search_does_not_depend_on_deferred_persist_completion()
+    -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let snapshot_dir = temp_snapshot_dir("deferred-persist-critical-path");
+        std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
+        let context = VectorKernelWarmContext::new(
+            "deferred-persist-critical-path",
+            Some(snapshot_dir.clone()),
+            true,
+        );
+
+        kernel.warm(&index, &context, None)?;
+        let output = kernel.search(&index, &[1.0, 0.0], 1, VectorSearchBackend::F32Hnsw)?;
+        assert_eq!(output.matches[0].id.as_ref(), "doc_a");
+
+        kernel.wait_for_deferred_persist_idle()?;
+        let binding = kernel
+            .bindings
+            .read()
+            .map_err(|_| kernel_lock_error("bindings_read"))?
+            .get(&index.state_key())
+            .cloned()
+            .ok_or_else(|| kernel_lock_error("binding_missing"))?;
+        assert!(crate::snapshot::dfrr_state_exists(
+            &snapshot_dir,
+            binding.ready_key.config_fingerprint
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_persist_runtime_cancels_task_before_write() -> semantic_code_shared::Result<()> {
+        let runtime = DeferredPersistRuntime::new(1);
+        let state = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        let snapshot_dir = temp_snapshot_dir("deferred-persist-cancelled");
+        std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
+        let identity = DfrrStateIdentity {
+            collection_identity: "deferred-persist-cancelled".into(),
+            state_fingerprint: 7,
+            config_fingerprint: DfrrKernelConfig::default().ready_state_config_fingerprint(),
+            node_count: 0,
+            dimension: 0,
+        };
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        runtime.schedule(
+            DeferredPersistTask {
+                snapshot_dir: snapshot_dir.clone(),
+                state,
+                identity: identity.clone(),
+            },
+            Some(&cancellation),
+        )?;
+        runtime.wait_for_idle()?;
+
+        let counts = runtime.snapshot_counts()?;
+        assert_eq!(counts.in_flight, 0);
+        assert_eq!(counts.completed, 0);
+        assert_eq!(counts.cancelled, 1);
+        assert!(!crate::snapshot::dfrr_state_exists(
+            &snapshot_dir,
+            identity.config_fingerprint
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_persist_fan_out_fan_in_tracks_completed_tasks() -> semantic_code_shared::Result<()>
+    {
+        let kernel = Arc::new(DfrrKernel::with_defaults());
+        let index_a = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let index_b = make_index(&[("doc_x", vec![0.0, 1.0]), ("doc_y", vec![1.0, 0.0])])?;
+        let snapshot_a = temp_snapshot_dir("deferred-persist-fanout-a");
+        let snapshot_b = temp_snapshot_dir("deferred-persist-fanout-b");
+        std::fs::create_dir_all(&snapshot_a).map_err(ErrorEnvelope::from)?;
+        std::fs::create_dir_all(&snapshot_b).map_err(ErrorEnvelope::from)?;
+        let context_a = VectorKernelWarmContext::new("fanout-a", Some(snapshot_a.clone()), true);
+        let context_b = VectorKernelWarmContext::new("fanout-b", Some(snapshot_b.clone()), true);
+
+        let kernel_a = Arc::clone(&kernel);
+        let worker_a = thread::spawn(move || kernel_a.warm(&index_a, &context_a, None));
+        let kernel_b = Arc::clone(&kernel);
+        let worker_b = thread::spawn(move || kernel_b.warm(&index_b, &context_b, None));
+        worker_a
+            .join()
+            .map_err(|_| kernel_lock_error("deferred_fanout_join_a"))??;
+        worker_b
+            .join()
+            .map_err(|_| kernel_lock_error("deferred_fanout_join_b"))??;
+
+        kernel.wait_for_deferred_persist_idle()?;
+        let counts = kernel.deferred_persist.snapshot_counts()?;
+        assert_eq!(counts.in_flight, 0);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(counts.cancelled, 0);
+        assert_eq!(counts.scheduled, counts.completed);
+        assert!(counts.completed >= 2);
+
         Ok(())
     }
 
