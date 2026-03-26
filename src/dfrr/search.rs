@@ -308,9 +308,14 @@ struct SearchState {
     best_results: BestCandidates,
     metrics: DfrrSearchMetrics,
     scratch: Vec<f32>,
-    bq1: Bq1State,
+    bq1_policy: Bq1Policy,
     /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
     neighbor_buf: Vec<NodeId>,
+}
+
+enum Bq1Policy {
+    Disabled,
+    Enabled(Bq1State),
 }
 
 struct Bq1State {
@@ -347,6 +352,262 @@ const BQ1_ALPHA_RATIO: f32 = 0.60;
 const BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO: f32 = 0.05;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
+
+impl Bq1Policy {
+    fn from_config(
+        query_context: QueryContext<'_>,
+        binary_vectors: Option<&BinaryVectors>,
+        rank_index: &RankIndex,
+        query_cluster: ClusterId,
+        config: DfrrLoopConfig,
+    ) -> Result<Self, SearchError> {
+        let Some(threshold) = config.bq1_threshold else {
+            return Ok(Self::Disabled);
+        };
+
+        let query_word_count = bq1_query_word_count(query_context.dimension(), binary_vectors)?;
+        let mut query_binary = vec![0_u64; query_word_count];
+        quantize_query_to_binary(query_context.values, &mut query_binary)
+            .map_err(map_bq1_quantize_error)?;
+        let max_hamming = compute_max_hamming(threshold.value(), query_context.dimension())?;
+        let query_word_weights = build_query_word_weights(query_context.values, query_word_count);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "query dimension is bounded by practical embedding sizes in this branch"
+        )]
+        let weighted_cutoff = threshold.value() * query_context.dimension() as f32;
+        let percentile_assist_sample_count =
+            resolve_bq1_percentile_assist_sample_count(config, Some(weighted_cutoff));
+        let percentile_assist_target_rank =
+            resolve_bq1_percentile_assist_target_rank(config, Some(weighted_cutoff));
+        let cluster_scale = rank_index
+            .cluster_scale(query_cluster)
+            .map_err(rank_index_to_search_error)?;
+
+        Ok(Self::Enabled(Bq1State {
+            query_dimension: query_context.dimension(),
+            query_binary,
+            base_max_hamming: Some(max_hamming),
+            max_hamming: Some(max_hamming),
+            base_max_weighted: Some(weighted_cutoff),
+            max_weighted: Some(weighted_cutoff),
+            alpha_weighted: Some(weighted_cutoff * BQ1_ALPHA_RATIO),
+            cluster_scale,
+            query_word_weights,
+            percentile_assist_sample_count,
+            percentile_assist_target_rank,
+            percentile_sampled: 0,
+        }))
+    }
+
+    fn compute_hamming(
+        &self,
+        binary_vectors: Option<&BinaryVectors>,
+        node: NodeId,
+    ) -> Result<Option<Bq1Distance>, SearchError> {
+        let Self::Enabled(state) = self else {
+            return Ok(None);
+        };
+        if state.max_hamming.is_none() {
+            return Ok(None);
+        }
+        let Some(binary_vectors) = binary_vectors else {
+            return Ok(None);
+        };
+        if state.query_binary.is_empty() {
+            return Ok(None);
+        }
+
+        let raw = binary_vectors.hamming_distance(node, &state.query_binary)?;
+        let weighted = compute_weighted_hamming(binary_vectors, node, &state.query_binary, state)?;
+        Ok(Some(Bq1Distance { raw, weighted }))
+    }
+
+    fn decide(
+        &mut self,
+        hamming: Option<Bq1Distance>,
+        metrics: &mut DfrrSearchMetrics,
+    ) -> Bq1Decision {
+        let Some(hamming) = hamming else {
+            return Bq1Decision::NotApplicable;
+        };
+        metrics.hamming_considered += 1;
+
+        let Self::Enabled(state) = self else {
+            metrics.hamming_kept += 1;
+            return Bq1Decision::Disabled;
+        };
+
+        if bq1_sampling_active(state) {
+            metrics.hamming_kept += 1;
+            return Bq1Decision::SamplingBypass;
+        }
+
+        let Some(max_weighted) = state.max_weighted else {
+            metrics.hamming_kept += 1;
+            return Bq1Decision::Disabled;
+        };
+        if hamming.weighted > max_weighted {
+            metrics.hamming_skipped += 1;
+            return Bq1Decision::Skipped;
+        }
+        metrics.hamming_kept += 1;
+        Bq1Decision::Kept
+    }
+
+    fn frontier_quality(&self, hamming: Option<Bq1Distance>) -> FrontierQuality {
+        let Some(hamming) = hamming else {
+            return FrontierQuality::Unclassified;
+        };
+        let Self::Enabled(state) = self else {
+            return FrontierQuality::Unclassified;
+        };
+        if bq1_sampling_active(state) {
+            return FrontierQuality::Unclassified;
+        }
+        let Some(alpha_weighted) = state.alpha_weighted else {
+            return FrontierQuality::Unclassified;
+        };
+        let Some(base_weighted) = state.base_max_weighted else {
+            return FrontierQuality::Unclassified;
+        };
+        if alpha_weighted <= f32::EPSILON {
+            return FrontierQuality::Unclassified;
+        }
+        let alpha_delta = base_weighted - alpha_weighted;
+        if alpha_delta <= f32::EPSILON {
+            return FrontierQuality::Unclassified;
+        }
+        if (alpha_delta / base_weighted.max(f32::EPSILON)) < BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO {
+            return FrontierQuality::Unclassified;
+        }
+        if hamming.weighted <= alpha_weighted {
+            FrontierQuality::Alpha
+        } else {
+            FrontierQuality::Beta
+        }
+    }
+
+    fn record_percentile_observation(
+        &mut self,
+        hamming: Option<Bq1Distance>,
+        distance: f32,
+        rank_context: SearchRankContext<'_>,
+        metrics: &mut DfrrSearchMetrics,
+    ) -> Result<(), SearchError> {
+        let Some(hamming) = hamming else {
+            return Ok(());
+        };
+        let Self::Enabled(state) = self else {
+            return Ok(());
+        };
+        let Some(target_rank) = state.percentile_assist_target_rank else {
+            return Ok(());
+        };
+        if state.percentile_sampled >= state.percentile_assist_sample_count {
+            return Ok(());
+        }
+
+        state.percentile_sampled += 1;
+        metrics.bq1_percentile_sampled += 1;
+
+        let Some(rank) = rank_context.percentile_rank(distance) else {
+            return Ok(());
+        };
+        let normalized_rank = (rank * state.cluster_scale).clamp(0.0, 1.0);
+        if normalized_rank > target_rank {
+            return Ok(());
+        }
+
+        metrics.bq1_percentile_good_samples += 1;
+        let Some(base_cutoff) = state.base_max_hamming else {
+            return Ok(());
+        };
+        let hamming_u32 =
+            u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
+                context: "bq1 sampled hamming conversion",
+                value: hamming.raw,
+            })?;
+        if hamming_u32 <= base_cutoff {
+            return Ok(());
+        }
+
+        let Some(base_weighted) = state.base_max_weighted else {
+            return Ok(());
+        };
+        if hamming.weighted <= base_weighted {
+            return Ok(());
+        }
+
+        let next_cutoff = match state.max_weighted {
+            Some(current) if current > base_weighted => current.min(hamming.weighted),
+            _ => hamming.weighted,
+        };
+        if state.max_weighted != Some(next_cutoff) {
+            let previous = state.max_weighted;
+            state.max_weighted = Some(next_cutoff);
+            metrics.bq1_percentile_cutoff_updates += 1;
+            trace!(
+                phase = "bq1_percentile_update",
+                sampled_hamming = hamming_u32,
+                sampled_weighted = hamming.weighted,
+                rank,
+                normalized_rank,
+                target_rank,
+                previous_cutoff = previous.unwrap_or(base_weighted),
+                next_cutoff,
+                "dfrr updated bq1 cutoff from percentile assist"
+            );
+        }
+
+        let learned_alpha = state
+            .max_weighted
+            .unwrap_or(base_weighted)
+            .min(hamming.weighted);
+        if state
+            .alpha_weighted
+            .is_none_or(|current| learned_alpha > current)
+        {
+            let previous_alpha = state.alpha_weighted;
+            state.alpha_weighted = Some(learned_alpha);
+            trace!(
+                phase = "bq1_alpha_update",
+                sampled_weighted = hamming.weighted,
+                rank,
+                normalized_rank,
+                target_rank,
+                previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
+                next_alpha = learned_alpha,
+                "dfrr updated adaptive alpha threshold from sampled good candidate"
+            );
+        }
+
+        Ok(())
+    }
+
+    const fn alpha_weighted(&self) -> Option<f32> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(state) => state.alpha_weighted,
+        }
+    }
+
+    #[cfg(test)]
+    const fn state(&self) -> Option<&Bq1State> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(state) => Some(state),
+        }
+    }
+
+    #[cfg(test)]
+    fn state_mut(&mut self) -> Option<&mut Bq1State> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(state) => Some(state),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -906,59 +1167,19 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         )
         .map_err(pivot_to_search_error)?;
 
-        let (query_binary, bq1_max_hamming, bq1_max_weighted, bq1_query_word_weights) =
-            if let Some(threshold) = self.config.bq1_threshold {
-                let query_word_count =
-                    bq1_query_word_count(self.query_context.dimension(), self.binary_vectors)?;
-                let mut query_binary = vec![0_u64; query_word_count];
-                quantize_query_to_binary(self.query_context.values, &mut query_binary)
-                    .map_err(map_bq1_quantize_error)?;
-                let max_hamming =
-                    compute_max_hamming(threshold.value(), self.query_context.dimension())?;
-                let query_word_weights =
-                    build_query_word_weights(self.query_context.values, query_word_count);
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "query dimension is bounded by practical embedding sizes in this branch"
-                )]
-                let weighted_cutoff = threshold.value() * self.query_context.dimension() as f32;
-                (
-                    query_binary,
-                    Some(max_hamming),
-                    Some(weighted_cutoff),
-                    query_word_weights,
-                )
-            } else {
-                (Vec::new(), None, None, Vec::new())
-            };
-
-        let bq1_percentile_assist_sample_count =
-            resolve_bq1_percentile_assist_sample_count(self.config, bq1_max_weighted);
-        let bq1_percentile_assist_target_rank =
-            resolve_bq1_percentile_assist_target_rank(self.config, bq1_max_weighted);
-        let bq1_cluster_scale = self
-            .rank_index
-            .cluster_scale(self.cluster_state.0)
-            .map_err(rank_index_to_search_error)?;
+        let bq1_policy = Bq1Policy::from_config(
+            self.query_context,
+            self.binary_vectors,
+            self.rank_index,
+            self.cluster_state.0,
+            self.config,
+        )?;
         let state = SearchState {
             visited: BitVec::new(self.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
             scratch: vec![0.0_f32; self.vectors.dimension()],
-            bq1: Bq1State {
-                query_dimension: self.query_context.dimension(),
-                query_binary,
-                base_max_hamming: bq1_max_hamming,
-                max_hamming: bq1_max_hamming,
-                base_max_weighted: bq1_max_weighted,
-                max_weighted: bq1_max_weighted,
-                alpha_weighted: bq1_max_weighted.map(|weighted| weighted * BQ1_ALPHA_RATIO),
-                cluster_scale: bq1_cluster_scale,
-                query_word_weights: bq1_query_word_weights,
-                percentile_assist_sample_count: bq1_percentile_assist_sample_count,
-                percentile_assist_target_rank: bq1_percentile_assist_target_rank,
-                percentile_sampled: 0,
-            },
+            bq1_policy,
             neighbor_buf: Vec::with_capacity(
                 self.graph
                     .level(0)
@@ -1424,7 +1645,7 @@ fn expand_batch_neighbors(
                 bq1 = ?bq1_decision,
                 distance,
                 base_rank,
-                alpha_weighted = state.bq1.alpha_weighted.unwrap_or_default(),
+                alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,
                 frontier_size = frontier.len(),
@@ -1513,7 +1734,7 @@ fn run_exhaustion_guard(
                 bq1 = ?bq1_decision,
                 distance,
                 base_rank,
-                alpha_weighted = state.bq1.alpha_weighted.unwrap_or_default(),
+                alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,
                 seeded,
@@ -1645,29 +1866,17 @@ fn compute_bq1_hamming(
     node: NodeId,
     state: &SearchState,
 ) -> Result<Option<Bq1Distance>, SearchError> {
-    if state.bq1.max_hamming.is_none() {
-        return Ok(None);
-    }
-    let Some(binary_vectors) = binary_vectors else {
-        return Ok(None);
-    };
-    if state.bq1.query_binary.is_empty() {
-        return Ok(None);
-    }
-
-    let raw = binary_vectors.hamming_distance(node, &state.bq1.query_binary)?;
-    let weighted = compute_weighted_hamming(binary_vectors, node, &state.bq1.query_binary, state)?;
-    Ok(Some(Bq1Distance { raw, weighted }))
+    state.bq1_policy.compute_hamming(binary_vectors, node)
 }
 
 fn compute_weighted_hamming(
     binary_vectors: &BinaryVectors,
     node: NodeId,
     query_binary: &[u64],
-    state: &SearchState,
+    state: &Bq1State,
 ) -> Result<f32, SearchError> {
     let stored = binary_vectors.binary_slice(node)?;
-    let remainder = state.bq1.query_dimension % BINARY_WORD_BITS;
+    let remainder = state.query_dimension % BINARY_WORD_BITS;
     let last_word_mask = if remainder == 0 {
         u64::MAX
     } else {
@@ -1687,7 +1896,6 @@ fn compute_weighted_hamming(
         )]
         let mismatches = xor.count_ones() as f32;
         let weight = state
-            .bq1
             .query_word_weights
             .get(word_index)
             .copied()
@@ -1747,64 +1955,19 @@ fn resolve_bq1_percentile_assist_target_rank(
     )
 }
 
-const fn bq1_sampling_active(state: &SearchState) -> bool {
-    state.bq1.max_hamming.is_some()
-        && state.bq1.percentile_assist_sample_count > 0
-        && state.bq1.percentile_assist_target_rank.is_some()
-        && state.bq1.percentile_sampled < state.bq1.percentile_assist_sample_count
+const fn bq1_sampling_active(state: &Bq1State) -> bool {
+    state.max_hamming.is_some()
+        && state.percentile_assist_sample_count > 0
+        && state.percentile_assist_target_rank.is_some()
+        && state.percentile_sampled < state.percentile_assist_sample_count
 }
 
 fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> Bq1Decision {
-    let Some(hamming) = hamming else {
-        return Bq1Decision::NotApplicable;
-    };
-    state.metrics.hamming_considered += 1;
-
-    if bq1_sampling_active(state) {
-        state.metrics.hamming_kept += 1;
-        return Bq1Decision::SamplingBypass;
-    }
-
-    let Some(max_weighted) = state.bq1.max_weighted else {
-        state.metrics.hamming_kept += 1;
-        return Bq1Decision::Disabled;
-    };
-    if hamming.weighted > max_weighted {
-        state.metrics.hamming_skipped += 1;
-        return Bq1Decision::Skipped;
-    }
-    state.metrics.hamming_kept += 1;
-    Bq1Decision::Kept
+    state.bq1_policy.decide(hamming, &mut state.metrics)
 }
 
 fn frontier_quality_from_bq1(hamming: Option<Bq1Distance>, state: &SearchState) -> FrontierQuality {
-    let Some(hamming) = hamming else {
-        return FrontierQuality::Unclassified;
-    };
-    if bq1_sampling_active(state) {
-        return FrontierQuality::Unclassified;
-    }
-    let Some(alpha_weighted) = state.bq1.alpha_weighted else {
-        return FrontierQuality::Unclassified;
-    };
-    let Some(base_weighted) = state.bq1.base_max_weighted else {
-        return FrontierQuality::Unclassified;
-    };
-    if alpha_weighted <= f32::EPSILON {
-        return FrontierQuality::Unclassified;
-    }
-    let alpha_delta = base_weighted - alpha_weighted;
-    if alpha_delta <= f32::EPSILON {
-        return FrontierQuality::Unclassified;
-    }
-    if (alpha_delta / base_weighted.max(f32::EPSILON)) < BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO {
-        return FrontierQuality::Unclassified;
-    }
-    if hamming.weighted <= alpha_weighted {
-        FrontierQuality::Alpha
-    } else {
-        FrontierQuality::Beta
-    }
+    state.bq1_policy.frontier_quality(hamming)
 }
 
 fn record_bq1_percentile_observation(
@@ -1813,92 +1976,12 @@ fn record_bq1_percentile_observation(
     rank_context: SearchRankContext<'_>,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    let Some(hamming) = hamming else {
-        return Ok(());
-    };
-    let Some(target_rank) = state.bq1.percentile_assist_target_rank else {
-        return Ok(());
-    };
-    if state.bq1.percentile_sampled >= state.bq1.percentile_assist_sample_count {
-        return Ok(());
-    }
-
-    state.bq1.percentile_sampled += 1;
-    state.metrics.bq1_percentile_sampled += 1;
-
-    let Some(rank) = rank_context.percentile_rank(distance) else {
-        return Ok(());
-    };
-    let normalized_rank = (rank * state.bq1.cluster_scale).clamp(0.0, 1.0);
-    if normalized_rank > target_rank {
-        return Ok(());
-    }
-
-    state.metrics.bq1_percentile_good_samples += 1;
-    let Some(base_cutoff) = state.bq1.base_max_hamming else {
-        return Ok(());
-    };
-    let hamming_u32 = u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
-        context: "bq1 sampled hamming conversion",
-        value: hamming.raw,
-    })?;
-    if hamming_u32 <= base_cutoff {
-        return Ok(());
-    }
-
-    let Some(base_weighted) = state.bq1.base_max_weighted else {
-        return Ok(());
-    };
-    if hamming.weighted <= base_weighted {
-        return Ok(());
-    }
-
-    let next_cutoff = match state.bq1.max_weighted {
-        Some(current) if current > base_weighted => current.min(hamming.weighted),
-        _ => hamming.weighted,
-    };
-    if state.bq1.max_weighted != Some(next_cutoff) {
-        let previous = state.bq1.max_weighted;
-        state.bq1.max_weighted = Some(next_cutoff);
-        state.metrics.bq1_percentile_cutoff_updates += 1;
-        trace!(
-            phase = "bq1_percentile_update",
-            sampled_hamming = hamming_u32,
-            sampled_weighted = hamming.weighted,
-            rank,
-            normalized_rank,
-            target_rank,
-            previous_cutoff = previous.unwrap_or(base_weighted),
-            next_cutoff,
-            "dfrr updated bq1 cutoff from percentile assist"
-        );
-    }
-
-    let learned_alpha = state
-        .bq1
-        .max_weighted
-        .unwrap_or(base_weighted)
-        .min(hamming.weighted);
-    if state
-        .bq1
-        .alpha_weighted
-        .is_none_or(|current| learned_alpha > current)
-    {
-        let previous_alpha = state.bq1.alpha_weighted;
-        state.bq1.alpha_weighted = Some(learned_alpha);
-        trace!(
-            phase = "bq1_alpha_update",
-            sampled_weighted = hamming.weighted,
-            rank,
-            normalized_rank,
-            target_rank,
-            previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
-            next_alpha = learned_alpha,
-            "dfrr updated adaptive alpha threshold from sampled good candidate"
-        );
-    }
-
-    Ok(())
+    state.bq1_policy.record_percentile_observation(
+        hamming,
+        distance,
+        rank_context,
+        &mut state.metrics,
+    )
 }
 
 /// Convert best candidates to final `DfrrSearchResult`.
@@ -2512,7 +2595,7 @@ mod tests {
             best_results: BestCandidates::new(4),
             metrics: DfrrSearchMetrics::default(),
             scratch: Vec::new(),
-            bq1: Bq1State {
+            bq1_policy: Bq1Policy::Enabled(Bq1State {
                 query_dimension: 64,
                 query_binary: vec![0_u64],
                 base_max_hamming: Some(1),
@@ -2525,21 +2608,30 @@ mod tests {
                 percentile_assist_sample_count: 2,
                 percentile_assist_target_rank: Some(0.5),
                 percentile_sampled: 0,
-            },
+            }),
             neighbor_buf: Vec::new(),
         }
     }
 
     fn make_bq1_penalty_state() -> SearchState {
         let mut state = make_bq1_assist_state();
-        state.bq1.percentile_sampled = state.bq1.percentile_assist_sample_count;
+        let bq1 = state
+            .bq1_policy
+            .state_mut()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        bq1.percentile_sampled = bq1.percentile_assist_sample_count;
         state
     }
 
     #[test]
     fn bq1_sampling_bypasses_skip_before_sample_budget_is_used() {
         let mut state = make_bq1_assist_state();
-        assert!(bq1_sampling_active(&state));
+        assert!(bq1_sampling_active(
+            state
+                .bq1_policy
+                .state()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+        ));
         assert_eq!(
             apply_bq1_decision(
                 Some(Bq1Distance {
@@ -2598,8 +2690,12 @@ mod tests {
     #[test]
     fn bq1_quality_lane_requires_meaningful_alpha_movement() {
         let mut state = make_bq1_penalty_state();
-        state.bq1.base_max_weighted = Some(1.0);
-        state.bq1.alpha_weighted = Some(0.97);
+        let bq1 = state
+            .bq1_policy
+            .state_mut()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        bq1.base_max_weighted = Some(1.0);
+        bq1.alpha_weighted = Some(0.97);
         assert_eq!(
             frontier_quality_from_bq1(
                 Some(Bq1Distance {
@@ -2631,8 +2727,12 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        assert_eq!(state.bq1.max_weighted, Some(6.0));
-        assert_eq!(state.bq1.alpha_weighted, Some(6.0));
+        let bq1 = state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        assert_eq!(bq1.max_weighted, Some(6.0));
+        assert_eq!(bq1.alpha_weighted, Some(6.0));
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 4,
@@ -2643,8 +2743,12 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        assert_eq!(state.bq1.max_weighted, Some(4.0));
-        assert_eq!(state.bq1.alpha_weighted, Some(6.0));
+        let bq1 = state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        assert_eq!(bq1.max_weighted, Some(4.0));
+        assert_eq!(bq1.alpha_weighted, Some(6.0));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 2);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 2);
     }
@@ -2679,8 +2783,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(state.bq1.max_weighted, Some(1.0));
-        assert_eq!(state.bq1.alpha_weighted, Some(0.6));
+        let bq1 = state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        assert_eq!(bq1.max_weighted, Some(1.0));
+        assert_eq!(bq1.alpha_weighted, Some(0.6));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 0);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 0);
     }
@@ -2742,8 +2850,14 @@ mod tests {
         );
 
         let mut dense_state = make_bq1_assist_state();
-        dense_state.bq1.percentile_assist_target_rank = Some(0.3);
-        dense_state.bq1.cluster_scale = rank_index.cluster_scale(c0).unwrap();
+        {
+            let dense_bq1 = dense_state
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+            dense_bq1.percentile_assist_target_rank = Some(0.3);
+            dense_bq1.cluster_scale = rank_index.cluster_scale(c0).unwrap();
+        }
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 6,
@@ -2756,8 +2870,14 @@ mod tests {
         .unwrap();
 
         let mut sparse_state = make_bq1_assist_state();
-        sparse_state.bq1.percentile_assist_target_rank = Some(0.3);
-        sparse_state.bq1.cluster_scale = rank_index.cluster_scale(c1).unwrap();
+        {
+            let sparse_bq1 = sparse_state
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+            sparse_bq1.percentile_assist_target_rank = Some(0.3);
+            sparse_bq1.cluster_scale = rank_index.cluster_scale(c1).unwrap();
+        }
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 6,
@@ -2770,9 +2890,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(dense_state.metrics.bq1_percentile_good_samples, 1);
-        assert_eq!(dense_state.bq1.max_weighted, Some(6.0));
+        assert_eq!(
+            dense_state
+                .bq1_policy
+                .state()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+                .max_weighted,
+            Some(6.0)
+        );
         assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 0);
-        assert_eq!(sparse_state.bq1.max_weighted, Some(1.0));
+        assert_eq!(
+            sparse_state
+                .bq1_policy
+                .state()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+                .max_weighted,
+            Some(1.0)
+        );
     }
 
     #[test]
