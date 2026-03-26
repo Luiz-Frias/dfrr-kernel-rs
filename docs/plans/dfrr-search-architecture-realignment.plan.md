@@ -21,6 +21,11 @@
 10. **No internal backward-compatibility debt should constrain this redesign.** If the refactor requires a ready-state persistence version bump or internal snapshot/schema change, that is acceptable. Compatibility with current internal DFRR artifacts is less important than ending the strategy/implementation drift.
 11. **The target architecture is one search program with optional policies.** The regular presets (`s1..s5`) and BQ1 presets should be different policy bundles over the same search program, not different codepaths that happen to share some structs.
 12. **Accelerate-backed BLAS should be treated as a first-class distance backend where it demonstrably helps the percentile core.** It already exists partially in the repo; the redesign should finish that integration instead of leaving scalar/build/search splits to drift independently.
+13. **This redesign preserves the kmeans++ clustering and RCM locality pipeline.** The search refactor must not roll back the shift introduced by `4a42ffdcf783dd80551e0944b97568ed532f1eeb..7e12d799c19dc297f357eb40f5a017493d93676c`, and it must continue to build on:
+    - k-means++ centroid seeding,
+    - spherical Lloyd refinement,
+    - optional balance constraint,
+    - Reverse Cuthill-McKee reordering for locality.
 
 ---
 
@@ -37,6 +42,17 @@
   - pivotized and bucketed progression,
   - bounds/completeness as the primary structural win,
   - additive enhancements layered on a stable search kernel.
+- **The current build-state pipeline shape in `kernel.rs`**:
+  - graph build,
+  - RCM reorder,
+  - clustering,
+  - rank-index build,
+  as the correct preparation sequence for the search engine.
+- **The post-`4a42ffdc..7e12d799` clustering design**:
+  - k-means++ centroid selection,
+  - spherical Lloyd refinement,
+  - optional soft balance constraint,
+  - precomputed centroid norms and geometry-aware assignment.
 - **The current split between outer protocol safety and inner runtime orchestration**:
   - compile-time ordering where the protocol is fixed,
   - runtime FSMs where state is keyed, shared, or cancellation-aware.
@@ -76,6 +92,8 @@
   Shared immutable ownership is valuable at subsystem boundaries, but every additional atomic refcount op or heap-retained copy must justify itself against a borrow, move, or narrower owner.
 - **Discard defaulting to in-memory residency when the access pattern does not earn it.**
   Residency should be policy-driven and benchmark-backed, especially once the regular percentile core is stable again.
+- **Discard any “fix” that restores old recall by reverting kmeans++ or RCM.**
+  Those are not search-regression scapegoats; they are part of the intended modern build pipeline and must stay in scope as preserved prerequisites.
 
 ---
 
@@ -140,6 +158,36 @@ vs
 Those are conceptually different axes, but the current implementation lets them bleed into each other.
 
 The redesign should make them explicit and compose them intentionally.
+
+### 2.4 Scope Boundary
+
+This refactor is **primarily scoped to search architecture**:
+
+- query routing,
+- rank surface selection,
+- frontier shaping,
+- candidate admission,
+- BQ1 policy composition,
+- search-program construction and execution.
+
+It is **not** a redesign of the build pipeline fundamentals.
+
+Specifically, it should preserve:
+
+- HNSW graph build,
+- Reverse Cuthill-McKee reorder,
+- k-means++ clustering,
+- spherical Lloyd refinement,
+- balance-constrained cluster redistribution,
+- rank-index construction from clustered assignments.
+
+Allowed build-state changes are narrow and in service of the search redesign:
+
+- clearer metadata persistence,
+- more explicit routing/rank prerequisites,
+- shared distance backend cleanup,
+- benchmark/probe hooks,
+- any version bump needed to persist the refactored search metadata.
 
 ---
 
@@ -652,7 +700,27 @@ Rejected:
   - fixed-cluster routing,
   - non-BQ1 lane.
 
-### D4. Config/env selection is factory-time, not hot-path dynamic dispatch
+### D4. Kmeans++ clustering and RCM reordering remain preserved prerequisites
+
+Chosen:
+
+- preserve the current build ordering:
+  - graph build
+  - RCM reorder
+  - clustering
+  - rank-index build
+- preserve the current clustering family:
+  - k-means++ initialization,
+  - Lloyd refinement,
+  - optional balance constraint.
+
+Rejected:
+
+- reverting to stride clustering as the architectural fix,
+- removing RCM to simplify the search refactor,
+- broad build-pipeline rollback in order to recover recall.
+
+### D5. Config/env selection is factory-time, not hot-path dynamic dispatch
 
 Chosen:
 
@@ -663,7 +731,7 @@ Rejected:
 
 - `dyn Trait` strategy objects inside the hot search loop.
 
-### D5. `Arc` is boundary-scoped, not hot-loop ambient
+### D6. `Arc` is boundary-scoped, not hot-loop ambient
 
 Chosen:
 
@@ -677,7 +745,7 @@ Rejected:
 - `Arc`/clone churn in candidate evaluation or frontier operations,
 - “document later” memory-cost reasoning.
 
-### D6. Branch-boundary snapshotting is allowed only to compress wall-clock time
+### D7. Branch-boundary snapshotting is allowed only to compress wall-clock time
 
 Chosen:
 
@@ -693,7 +761,7 @@ Rejected:
 - using async/background branching as an excuse for broad clone-based design,
 - hidden task spawning without an explicit fan-out/fan-in ownership contract.
 
-### D7. Typestate is for outer construction; FSM is for runtime orchestration
+### D8. Typestate is for outer construction; FSM is for runtime orchestration
 
 Chosen:
 
@@ -705,7 +773,7 @@ Rejected:
 - deep typestate through keyed shared runtime caches,
 - boolean-driven runtime state machines.
 
-### D8. Residency choices must earn themselves against memory and latency budgets
+### D9. Residency choices must earn themselves against memory and latency budgets
 
 Chosen:
 
@@ -719,7 +787,7 @@ Rejected:
 - defaulting to disk access because it sounds architecturally pure,
 - hidden clone/cache layers without a measured justification.
 
-### D9. SCA-facing contracts are preserved; DFRR internals are free to break
+### D10. SCA-facing contracts are preserved; DFRR internals are free to break
 
 Chosen:
 
@@ -730,7 +798,7 @@ Rejected:
 
 - carrying internal compatibility debt just to preserve the current DFRR ready-state shape.
 
-### D10. Internal persistence versioning is allowed and expected
+### D11. Internal persistence versioning is allowed and expected
 
 Chosen:
 
@@ -766,6 +834,24 @@ Tests:
 
 - compile-only module wiring
 - existing search tests still pass with behavior unchanged
+
+### Commit 1A
+
+`docs(search): codify scope boundary around preserved build pipeline prerequisites`
+
+Scope:
+
+- document that this redesign preserves:
+  - k-means++ clustering,
+  - Lloyd refinement,
+  - balance constraint support,
+  - RCM reorder,
+  - current build-state sequencing,
+- link the rationale back to the `4a42ffdc..7e12d799` clustering diff and the current `kernel.rs` build sequence.
+
+Tests:
+
+- documentation and plan coherence review only.
 
 ### Commit 2
 
