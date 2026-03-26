@@ -312,6 +312,7 @@ struct SearchState {
     bq1_base_max_weighted: Option<f32>,
     bq1_max_weighted: Option<f32>,
     bq1_alpha_weighted: Option<f32>,
+    bq1_cluster_scale: f32,
     bq1_query_word_weights: Vec<f32>,
     bq1_percentile_assist_sample_count: usize,
     bq1_percentile_assist_target_rank: Option<f32>,
@@ -791,6 +792,10 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             resolve_bq1_percentile_assist_sample_count(self.config, bq1_max_weighted);
         let bq1_percentile_assist_target_rank =
             resolve_bq1_percentile_assist_target_rank(self.config, bq1_max_weighted);
+        let bq1_cluster_scale = self
+            .rank_index
+            .cluster_scale(self.cluster_state.0)
+            .map_err(rank_index_to_search_error)?;
         let state = SearchState {
             visited: BitVec::new(self.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
@@ -804,6 +809,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             bq1_base_max_weighted: bq1_max_weighted,
             bq1_max_weighted,
             bq1_alpha_weighted: bq1_max_weighted.map(|weighted| weighted * BQ1_ALPHA_RATIO),
+            bq1_cluster_scale,
             bq1_query_word_weights,
             bq1_percentile_assist_sample_count,
             bq1_percentile_assist_target_rank,
@@ -1695,7 +1701,8 @@ fn record_bq1_percentile_observation(
     let Some(rank) = cdf_handle.percentile_rank(distance) else {
         return Ok(());
     };
-    if rank > target_rank {
+    let normalized_rank = (rank * state.bq1_cluster_scale).clamp(0.0, 1.0);
+    if normalized_rank > target_rank {
         return Ok(());
     }
 
@@ -1731,6 +1738,7 @@ fn record_bq1_percentile_observation(
             sampled_hamming = hamming_u32,
             sampled_weighted = hamming.weighted,
             rank,
+            normalized_rank,
             target_rank,
             previous_cutoff = previous.unwrap_or(base_weighted),
             next_cutoff,
@@ -1752,6 +1760,7 @@ fn record_bq1_percentile_observation(
             phase = "bq1_alpha_update",
             sampled_weighted = hamming.weighted,
             rank,
+            normalized_rank,
             target_rank,
             previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
             next_alpha = learned_alpha,
@@ -2329,6 +2338,7 @@ mod tests {
             bq1_base_max_weighted: Some(1.0),
             bq1_max_weighted: Some(1.0),
             bq1_alpha_weighted: Some(0.6),
+            bq1_cluster_scale: 1.0,
             bq1_query_word_weights: vec![1.0],
             bq1_percentile_assist_sample_count: 2,
             bq1_percentile_assist_target_rank: Some(0.5),
@@ -2484,6 +2494,90 @@ mod tests {
         assert_eq!(state.bq1_alpha_weighted, Some(0.6));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 0);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 0);
+    }
+
+    #[test]
+    fn bq1_percentile_observation_normalizes_cluster_local_ranks() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+        let cdf_c0 = rank_index.cluster_cdf(c0).unwrap();
+        let cdf_c1 = rank_index.cluster_cdf(c1).unwrap();
+
+        let mut dense_state = make_bq1_assist_state();
+        dense_state.bq1_percentile_assist_target_rank = Some(0.3);
+        dense_state.bq1_cluster_scale = rank_index.cluster_scale(c0).unwrap();
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.2,
+            cdf_c0,
+            &mut dense_state,
+        )
+        .unwrap();
+
+        let mut sparse_state = make_bq1_assist_state();
+        sparse_state.bq1_percentile_assist_target_rank = Some(0.3);
+        sparse_state.bq1_cluster_scale = rank_index.cluster_scale(c1).unwrap();
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.8,
+            cdf_c1,
+            &mut sparse_state,
+        )
+        .unwrap();
+
+        assert_eq!(dense_state.metrics.bq1_percentile_good_samples, 1);
+        assert_eq!(dense_state.bq1_max_weighted, Some(6.0));
+        assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 0);
+        assert_eq!(sparse_state.bq1_max_weighted, Some(1.0));
     }
 
     #[test]

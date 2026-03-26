@@ -13,15 +13,14 @@
 //!     "snapshot_files": [{"name":"manifest.json","bytes":320}, ...],
 //!     "snapshot_total_bytes": 12345678, "raw_vector_bytes": 7680000 }
 
-use semantic_code_dfrr_hnsw::{
-    DfrrConfig, FlatGraph, Float32Vectors, build_graph,
-    snapshot::{self, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, VECTORS_FILE_NAME},
+use semantic_code_dfrr_hnsw::snapshot::{
+    self, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, VECTORS_FILE_NAME,
 };
+use semantic_code_dfrr_hnsw::{DfrrConfig, FlatGraph, Float32Vectors, build_graph};
 use semantic_code_vector::{HnswParams, VectorIndex, VectorRecord};
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
+use std::{env, fs};
 
 const DEFAULT_SEED: u64 = 0xD4F6_59DE_0A97_2B4F;
 
@@ -67,7 +66,10 @@ impl Splitmix64 {
 ///
 /// Uses `libc::getrusage` which requires a valid `rusage` struct pointer.
 /// The zeroed struct is always a valid argument, and `RUSAGE_SELF` is always valid.
-#[expect(unsafe_code, reason = "getrusage FFI is the only portable way to read peak RSS")]
+#[expect(
+    unsafe_code,
+    reason = "getrusage FFI is the only portable way to read peak RSS"
+)]
 fn peak_rss_kb() -> i64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let ret = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -112,7 +114,12 @@ fn generate_vectors(count: usize, dim: usize) -> Vec<f32> {
 
 // ── DFRR build ────────��─────────────────────────────────────────────────
 
-fn run_dfrr(flat: Vec<f32>, count: usize, dim: usize, snapshot_dir: &PathBuf) -> Result<String, String> {
+fn run_dfrr(
+    flat: Vec<f32>,
+    count: usize,
+    dim: usize,
+    snapshot_dir: &PathBuf,
+) -> Result<String, String> {
     let store = Float32Vectors::from_flat(dim, flat)
         .map_err(|e| format!("Float32Vectors::from_flat failed: {e}"))?;
 
@@ -127,8 +134,8 @@ fn run_dfrr(flat: Vec<f32>, count: usize, dim: usize, snapshot_dir: &PathBuf) ->
         .map_err(|e| format!("FlatGraph::new failed: {e}"))?;
 
     let t0 = Instant::now();
-    let build_result = build_graph(&mut graph, &store, config)
-        .map_err(|e| format!("build_graph failed: {e}"))?;
+    let build_result =
+        build_graph(&mut graph, &store, config).map_err(|e| format!("build_graph failed: {e}"))?;
     let build_ms = t0.elapsed().as_millis();
 
     let rss_after = peak_rss_kb();
@@ -141,9 +148,15 @@ fn run_dfrr(flat: Vec<f32>, count: usize, dim: usize, snapshot_dir: &PathBuf) ->
         .map_err(|e| format!("write_f32_snapshot failed: {e}"))?;
 
     // Measure file sizes.
-    let manifest_bytes = fs::metadata(snapshot_dir.join(MANIFEST_FILE_NAME)).map(|m| m.len()).unwrap_or(0);
-    let graph_bytes = fs::metadata(snapshot_dir.join(GRAPH_FILE_NAME)).map(|m| m.len()).unwrap_or(0);
-    let vectors_bytes = fs::metadata(snapshot_dir.join(VECTORS_FILE_NAME)).map(|m| m.len()).unwrap_or(0);
+    let manifest_bytes = fs::metadata(snapshot_dir.join(MANIFEST_FILE_NAME))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let graph_bytes = fs::metadata(snapshot_dir.join(GRAPH_FILE_NAME))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let vectors_bytes = fs::metadata(snapshot_dir.join(VECTORS_FILE_NAME))
+        .map(|m| m.len())
+        .unwrap_or(0);
     let total_bytes = manifest_bytes + graph_bytes + vectors_bytes;
 
     #[expect(clippy::cast_possible_truncation, reason = "count*dim*4 fits in u64")]
@@ -179,7 +192,8 @@ fn run_hnsw(flat: Vec<f32>, count: usize, dim: usize) -> Result<String, String> 
     for i in 0..count {
         let start = i * dim;
         let end = start + dim;
-        let vec_slice = flat.get(start..end)
+        let vec_slice = flat
+            .get(start..end)
             .ok_or_else(|| format!("vector slice out of bounds at index {i}"))?;
         records.push(VectorRecord {
             id: i.to_string().into_boxed_str(),
@@ -228,29 +242,27 @@ fn run() -> Result<String, String> {
         match arg.as_str() {
             "--count" => {
                 i += 1;
-                count = args.get(i)
+                count = args
+                    .get(i)
                     .ok_or("--count requires a value")?
                     .parse()
                     .map_err(|e| format!("--count parse: {e}"))?;
             },
             "--dim" => {
                 i += 1;
-                dim = args.get(i)
+                dim = args
+                    .get(i)
                     .ok_or("--dim requires a value")?
                     .parse()
                     .map_err(|e| format!("--dim parse: {e}"))?;
             },
             "--mode" => {
                 i += 1;
-                mode = args.get(i)
-                    .ok_or("--mode requires a value")?
-                    .clone();
+                mode = args.get(i).ok_or("--mode requires a value")?.clone();
             },
             "--snapshot-dir" => {
                 i += 1;
-                snapshot_dir = PathBuf::from(
-                    args.get(i).ok_or("--snapshot-dir requires a value")?
-                );
+                snapshot_dir = PathBuf::from(args.get(i).ok_or("--snapshot-dir requires a value")?);
             },
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -265,7 +277,8 @@ fn run() -> Result<String, String> {
     let t_gen = Instant::now();
     let flat = generate_vectors(count, dim);
     let gen_ms = t_gen.elapsed().as_millis();
-    eprintln!("  vector gen: {gen_ms} ms ({} floats, {} MB)",
+    eprintln!(
+        "  vector gen: {gen_ms} ms ({} floats, {} MB)",
         flat.len(),
         flat.len() * 4 / 1_048_576
     );

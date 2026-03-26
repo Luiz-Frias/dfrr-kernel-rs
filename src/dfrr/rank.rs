@@ -10,7 +10,9 @@
 //! raw distance scale.
 //!
 //! When the codebase evolves and distance distributions shift, ranks shift
-//! automatically. No anchor CDF is needed.
+//! automatically. The build now also captures a global CDF plus per-cluster
+//! normalization scales so query-time BQ1 learning can compare heterogeneous
+//! clusters on a common surface without changing cluster-local percentiles.
 //!
 //! # Implementation
 //!
@@ -19,9 +21,8 @@
 //! storing them in a `BTreeMap<OrderedFloat<f32>, Vec<NodeId>>` per cluster.
 //!
 //! At query time, `percentile_rank` converts a raw distance into a `[0.0, 1.0]`
-//! percentile by counting entries strictly below that distance in sorted order.
-//! The scan is linear in cluster size because this baseline stores distances
-//! in an in-memory map.
+//! percentile by binary-searching a precomputed CDF derived from the sorted
+//! in-memory distance map.
 
 use crate::build_telemetry::StageTelemetry;
 use crate::dfrr::distance::cosine_distance_from_components;
@@ -31,7 +32,7 @@ use ordered_float::OrderedFloat;
 use semantic_code_shared::CancellationToken;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use tracing::instrument;
 
 const RANK_INDEX_BUILD_STAGE: &str = "rank_index_build";
@@ -132,7 +133,7 @@ impl QueryRankStrategy {
 }
 
 fn fallback_to_known_cluster(
-    clusters: &HashMap<ClusterId, ClusterDistribution>,
+    clusters: &BTreeMap<ClusterId, ClusterDistribution>,
     fallback_cluster: Option<ClusterId>,
     fallback_error: RankIndexError,
 ) -> Result<ClusterId, RankIndexError> {
@@ -187,10 +188,16 @@ impl From<ClusterId> for u32 {
 #[derive(Debug, Clone, Serialize)]
 pub struct RankIndex {
     /// Per-cluster sorted distance maps.
-    clusters: HashMap<ClusterId, ClusterDistribution>,
+    clusters: BTreeMap<ClusterId, ClusterDistribution>,
+    /// Corpus-wide CDF derived from all cluster distance observations.
+    #[serde(default)]
+    global_cdf: Vec<CdfEntry>,
+    /// Deterministic cluster normalization scale factors keyed by cluster id.
+    #[serde(default)]
+    cluster_scales: BTreeMap<ClusterId, f32>,
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
-    centroids: HashMap<ClusterId, Vec<f32>>,
+    centroids: BTreeMap<ClusterId, Vec<f32>>,
 }
 
 // Custom Deserialize: rebuild precomputed CDFs from the BTreeMap distances
@@ -202,9 +209,13 @@ impl<'de> Deserialize<'de> for RankIndex {
     {
         #[derive(Deserialize)]
         struct RankIndexRaw {
-            clusters: HashMap<ClusterId, ClusterDistribution>,
+            clusters: BTreeMap<ClusterId, ClusterDistribution>,
             #[serde(default)]
-            centroids: HashMap<ClusterId, Vec<f32>>,
+            global_cdf: Vec<CdfEntry>,
+            #[serde(default)]
+            cluster_scales: BTreeMap<ClusterId, f32>,
+            #[serde(default)]
+            centroids: BTreeMap<ClusterId, Vec<f32>>,
         }
 
         let mut raw = RankIndexRaw::deserialize(deserializer)?;
@@ -214,11 +225,29 @@ impl<'de> Deserialize<'de> for RankIndex {
             dist.rebuild_cdf();
         }
 
+        if raw.global_cdf.is_empty() {
+            raw.global_cdf = build_global_cdf(&raw.clusters);
+        }
+        if raw.cluster_scales.len() != raw.clusters.len() {
+            raw.cluster_scales = build_cluster_scales(&raw.clusters, &raw.global_cdf);
+        }
+
         Ok(Self {
             clusters: raw.clusters,
+            global_cdf: raw.global_cdf,
+            cluster_scales: raw.cluster_scales,
             centroids: raw.centroids,
         })
     }
+}
+
+/// One cumulative distribution entry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct CdfEntry {
+    /// Distance threshold.
+    distance: f32,
+    /// Count of observations at or below `distance`.
+    cumulative_count: usize,
 }
 
 /// Sorted distance distribution for a single cluster.
@@ -234,7 +263,7 @@ struct ClusterDistribution {
     /// Sorted ascending by distance. Derived from `distances` `BTreeMap` at build
     /// time and after deserialization — never serialized.
     #[serde(skip)]
-    cdf: Vec<(f32, usize)>,
+    cdf: Vec<CdfEntry>,
 }
 
 impl ClusterDistribution {
@@ -245,9 +274,13 @@ impl ClusterDistribution {
         self.cdf.clear();
         self.cdf.reserve(self.distances.len());
         let mut running = 0_usize;
-        for (dist, nodes) in &self.distances {
+        for (dist, nodes) in &mut self.distances {
+            nodes.sort_unstable();
             running = running.saturating_add(nodes.len());
-            self.cdf.push((dist.into_inner(), running));
+            self.cdf.push(CdfEntry {
+                distance: dist.into_inner(),
+                cumulative_count: running,
+            });
         }
     }
 }
@@ -500,7 +533,7 @@ impl RankIndex {
             "dfrr rank-index build started"
         );
 
-        let mut clusters: HashMap<ClusterId, ClusterDistribution> = HashMap::new();
+        let mut clusters: BTreeMap<ClusterId, ClusterDistribution> = BTreeMap::new();
 
         for (index, assignment) in assignments.iter().enumerate() {
             if index % 256 == 0 {
@@ -557,9 +590,13 @@ impl RankIndex {
             dist.rebuild_cdf();
         }
 
+        let global_cdf = build_global_cdf(&clusters);
+        let cluster_scales = build_cluster_scales(&clusters, &global_cdf);
         let rank_index = Self {
             clusters,
-            centroids: HashMap::new(),
+            global_cdf,
+            cluster_scales,
+            centroids: BTreeMap::new(),
         };
         let cluster_count = rank_index.cluster_count();
         tracing::Span::current().record("cluster_count", cluster_count);
@@ -624,11 +661,15 @@ impl RankIndex {
         // `partition_point` returns the first index where `d >= raw_distance`,
         // so idx-1 is the last entry with `d < raw_distance`.
         let count_below = {
-            let idx = dist.cdf.partition_point(|&(d, _)| d < raw_distance);
+            let idx = dist
+                .cdf
+                .partition_point(|entry| entry.distance < raw_distance);
             if idx == 0 {
                 0
             } else {
-                dist.cdf.get(idx.wrapping_sub(1)).map_or(0, |&(_, cum)| cum)
+                dist.cdf
+                    .get(idx.wrapping_sub(1))
+                    .map_or(0, |entry| entry.cumulative_count)
             }
         };
 
@@ -639,6 +680,37 @@ impl RankIndex {
         let percentile = count_below as f32 / dist.total_nodes as f32;
 
         Ok(percentile.clamp(0.0, 1.0))
+    }
+
+    /// Compute the global percentile rank of `raw_distance` across the full ready state.
+    pub fn global_percentile_rank(&self, raw_distance: f32) -> Result<f32, RankIndexError> {
+        if !raw_distance.is_finite() {
+            return Err(RankIndexError::InvalidQueryDistance {
+                cluster_id: ClusterId(0),
+                distance: raw_distance,
+            });
+        }
+
+        Ok(percentile_rank_from_cdf(&self.global_cdf, raw_distance))
+    }
+
+    /// Return the deterministic normalization scale factor for a cluster.
+    pub fn cluster_scale(&self, cluster_id: ClusterId) -> Result<f32, RankIndexError> {
+        self.cluster_scales
+            .get(&cluster_id)
+            .copied()
+            .ok_or(RankIndexError::UnknownCluster { cluster_id })
+    }
+
+    /// Convert a cluster-local percentile observation to the normalized global surface.
+    pub fn normalized_percentile_rank(
+        &self,
+        cluster_id: ClusterId,
+        raw_distance: f32,
+    ) -> Result<f32, RankIndexError> {
+        let raw_rank = self.percentile_rank(cluster_id, raw_distance)?;
+        let scale = self.cluster_scale(cluster_id)?;
+        Ok((raw_rank * scale).clamp(0.0, 1.0))
     }
 
     /// Resolve a cluster's CDF handle for amortized percentile lookups.
@@ -736,10 +808,10 @@ impl ClusterCdfHandle<'_> {
                 .dist
                 .cdf
                 .iter()
-                .find(|&&(_, cum)| cum >= target_count)
+                .find(|entry| entry.cumulative_count >= target_count)
                 .map_or_else(
-                    || self.dist.cdf.last().map_or(1.0, |&(d, _)| d),
-                    |&(d, _)| d,
+                    || self.dist.cdf.last().map_or(1.0, |entry| entry.distance),
+                    |entry| entry.distance,
                 );
             boundaries.push(boundary);
         }
@@ -762,14 +834,17 @@ impl ClusterCdfHandle<'_> {
         }
 
         let count_below = {
-            let idx = self.dist.cdf.partition_point(|&(d, _)| d < raw_distance);
+            let idx = self
+                .dist
+                .cdf
+                .partition_point(|entry| entry.distance < raw_distance);
             if idx == 0 {
                 0
             } else {
                 self.dist
                     .cdf
                     .get(idx.wrapping_sub(1))
-                    .map_or(0, |&(_, cum)| cum)
+                    .map_or(0, |entry| entry.cumulative_count)
             }
         };
 
@@ -781,6 +856,99 @@ impl ClusterCdfHandle<'_> {
 
         Some(percentile.clamp(0.0, 1.0))
     }
+}
+
+fn percentile_rank_from_cdf(cdf: &[CdfEntry], raw_distance: f32) -> f32 {
+    let Some(total_nodes) = cdf.last().map(|entry| entry.cumulative_count) else {
+        return 0.0;
+    };
+    if total_nodes <= 1 {
+        return 0.0;
+    }
+
+    let count_below = {
+        let idx = cdf.partition_point(|entry| entry.distance < raw_distance);
+        if idx == 0 {
+            0
+        } else {
+            cdf.get(idx.wrapping_sub(1))
+                .map_or(0, |entry| entry.cumulative_count)
+        }
+    };
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "cluster sizes are small relative to f32 precision in this workload"
+    )]
+    let percentile = count_below as f32 / total_nodes as f32;
+
+    percentile.clamp(0.0, 1.0)
+}
+
+fn build_global_cdf(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<CdfEntry> {
+    let mut global_counts: BTreeMap<OrderedFloat<f32>, usize> = BTreeMap::new();
+
+    for distribution in clusters.values() {
+        for (distance, nodes) in &distribution.distances {
+            let count = global_counts.entry(*distance).or_default();
+            *count = count.saturating_add(nodes.len());
+        }
+    }
+
+    let mut running = 0_usize;
+    global_counts
+        .into_iter()
+        .map(|(distance, count)| {
+            running = running.saturating_add(count);
+            CdfEntry {
+                distance: distance.into_inner(),
+                cumulative_count: running,
+            }
+        })
+        .collect()
+}
+
+fn build_cluster_scales(
+    clusters: &BTreeMap<ClusterId, ClusterDistribution>,
+    global_cdf: &[CdfEntry],
+) -> BTreeMap<ClusterId, f32> {
+    let global_median = median_distance_from_cdf(global_cdf);
+    let mut scales = BTreeMap::new();
+
+    for (cluster_id, distribution) in clusters {
+        let scale = match (median_distance_from_cdf(&distribution.cdf), global_median) {
+            (Some(cluster_median), Some(global_median))
+                if global_median.is_finite() && global_median > f32::EPSILON =>
+            {
+                cluster_median / global_median
+            },
+            _ => 1.0,
+        };
+        scales.insert(*cluster_id, scale);
+    }
+
+    scales
+}
+
+fn median_distance_from_cdf(cdf: &[CdfEntry]) -> Option<f32> {
+    let total = cdf.last()?.cumulative_count;
+    if total == 0 {
+        return None;
+    }
+
+    if total % 2 == 1 {
+        return distance_at_order(cdf, (total / 2) + 1);
+    }
+
+    let lower = distance_at_order(cdf, total / 2)?;
+    let upper = distance_at_order(cdf, (total / 2) + 1)?;
+    Some((lower + upper) * 0.5)
+}
+
+fn distance_at_order(cdf: &[CdfEntry], order: usize) -> Option<f32> {
+    cdf.iter()
+        .find(|entry| entry.cumulative_count >= order)
+        .map(|entry| entry.distance)
 }
 
 fn check_rank_build_cancelled(
@@ -852,6 +1020,53 @@ mod tests {
                 node: make_node(6),
                 cluster: c1,
                 distance: 0.6,
+            },
+        ]
+    }
+
+    fn heterogeneous_assignments() -> Vec<ClusterAssignment> {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
             },
         ]
     }
@@ -996,6 +1211,60 @@ mod tests {
         let rank_original = index.percentile_rank(c0, 0.3).unwrap();
         let rank_restored = restored.percentile_rank(c0, 0.3).unwrap();
         assert!((rank_original - rank_restored).abs() < f32::EPSILON);
+        assert_eq!(
+            restored.cluster_scale(c0).unwrap(),
+            index.cluster_scale(c0).unwrap()
+        );
+    }
+
+    #[test]
+    fn p05_m1_15_global_cdf_and_cluster_scales_are_deterministic() {
+        let index = RankIndex::build(&heterogeneous_assignments()).unwrap();
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+
+        let scale_c0 = index.cluster_scale(c0).unwrap();
+        let scale_c1 = index.cluster_scale(c1).unwrap();
+        assert!(scale_c0 < 1.0, "denser cluster should scale down");
+        assert!(scale_c1 > 1.0, "sparser cluster should scale up");
+
+        let global_rank = index.global_percentile_rank(0.6).unwrap();
+        assert!(
+            (0.0..=1.0).contains(&global_rank),
+            "global rank should stay bounded"
+        );
+
+        let mut reversed = heterogeneous_assignments();
+        reversed.reverse();
+        let reversed_index = RankIndex::build(&reversed).unwrap();
+        let json = serde_json::to_string(&index).unwrap();
+        let reversed_json = serde_json::to_string(&reversed_index).unwrap();
+        assert_eq!(json, reversed_json, "serialization should be canonical");
+    }
+
+    #[test]
+    fn p05_m1_16_legacy_rank_index_deserialize_rebuilds_new_metadata() {
+        let legacy_json = r#"{
+            "clusters": {
+                "0": {
+                    "distances": {
+                        "0.0": [0],
+                        "0.5": [1]
+                    },
+                    "total_nodes": 2
+                }
+            },
+            "centroids": {}
+        }"#;
+
+        let restored: RankIndex = serde_json::from_str(legacy_json).unwrap();
+        let c0 = make_cluster(0);
+        assert_eq!(restored.cluster_count(), 1);
+        assert!(restored.cluster_scale(c0).unwrap().is_finite());
+        assert!(
+            restored.global_percentile_rank(0.5).unwrap() >= 0.0,
+            "global cdf should be rebuilt for legacy payloads"
+        );
     }
 
     // P05.M1.03 — build rejects non-finite distances

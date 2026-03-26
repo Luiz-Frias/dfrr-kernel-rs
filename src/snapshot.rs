@@ -1421,6 +1421,10 @@ mod tests {
             cluster_id: clustered.default_cluster,
         };
 
+        let default_cluster = clustered.default_cluster;
+        let original_scale = clustered.rank_index.cluster_scale(default_cluster)?;
+        let original_global_rank = clustered.rank_index.global_percentile_rank(0.7)?;
+
         let state = DfrrReadyState {
             graph,
             vectors,
@@ -1470,8 +1474,91 @@ mod tests {
         // Verify we can query the rank index (CDFs were rebuilt on deser).
         let cluster_count = loaded.rank_index.cluster_count();
         assert!(cluster_count > 0, "rank index should have clusters");
+        assert_eq!(
+            loaded.rank_index.cluster_scale(default_cluster)?,
+            original_scale
+        );
+        assert_eq!(
+            loaded.rank_index.global_percentile_rank(0.7)?,
+            original_global_rank
+        );
 
         fs::remove_dir_all(&v2_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dfrr_state_persists_rank_index_deterministically() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors};
+
+        let raw_vectors: Vec<Vec<f32>> = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.7, 0.7, 0.0, 0.0],
+        ];
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(Vec::as_slice).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph_a = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        build_graph(&mut graph_a, &vectors, config)?;
+        let clustered = build_clustered_rank_index(&vectors, 2)?;
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+        let state = DfrrReadyState {
+            graph: graph_a,
+            vectors,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id: (0..raw_vectors.len())
+                .map(|i| format!("node_{i}").into_boxed_str())
+                .collect(),
+        };
+
+        let first_dir = temp_root();
+        let second_dir = temp_root();
+        fs::create_dir_all(&first_dir)?;
+        fs::create_dir_all(&second_dir)?;
+
+        let first_identity = DfrrStateIdentity {
+            collection_identity: "deterministic-rank-a".into(),
+            state_fingerprint: 11,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x111),
+            node_count: 4,
+            dimension: 4,
+        };
+        let second_identity = DfrrStateIdentity {
+            collection_identity: "deterministic-rank-b".into(),
+            state_fingerprint: 12,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x222),
+            node_count: 4,
+            dimension: 4,
+        };
+
+        write_dfrr_state(&first_dir, &state, &first_identity)?;
+        write_dfrr_state(&second_dir, &state, &second_identity)?;
+
+        let first_paths = DfrrStatePaths::new(&first_dir, first_identity.config_fingerprint);
+        let second_paths = DfrrStatePaths::new(&second_dir, second_identity.config_fingerprint);
+        assert_eq!(
+            fs::read(&first_paths.rank_index)?,
+            fs::read(&second_paths.rank_index)?
+        );
+
+        fs::remove_dir_all(&first_dir)?;
+        fs::remove_dir_all(&second_dir)?;
         Ok(())
     }
 
