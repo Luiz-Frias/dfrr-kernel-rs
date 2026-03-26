@@ -1097,22 +1097,11 @@ fn cosine_distance_to_node(
         }
     }
 
-    // Accelerated f32 dot product + sum-of-squares, cast to f64 for final cosine.
-    let numerator = f64::from(crate::accelerate::dot_f32(query, scratch));
-    let denominator = f64::from(crate::accelerate::sum_squares_f32(scratch));
-
-    if denominator <= 0.0 {
-        return Ok(1.0);
-    }
-
-    let denom = (query_norm_squared * denominator).sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return Ok(1.0);
-    }
-
-    let mut cosine = numerator / denom;
-    cosine = cosine.clamp(-1.0, 1.0);
-    Ok(1.0 - cosine)
+    Ok(crate::accelerate::cosine_distance_with_query_norm_f64(
+        query,
+        query_norm_squared,
+        scratch,
+    ))
 }
 
 fn greedy_search_level(

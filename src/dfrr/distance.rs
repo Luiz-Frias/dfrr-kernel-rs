@@ -27,20 +27,7 @@ pub(super) fn cosine_distance_from_components(
     query_norm_sq: f32,
     vector: &[f32],
 ) -> f32 {
-    let dot = crate::accelerate::dot_f32(query, vector);
-    let vec_norm_sq = crate::accelerate::sum_squares_f32(vector);
-
-    if vec_norm_sq <= 0.0 {
-        return 1.0;
-    }
-
-    let denom = (query_norm_sq * vec_norm_sq).sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return 1.0;
-    }
-
-    let cosine = (dot / denom).clamp(-1.0, 1.0);
-    1.0 - cosine
+    crate::accelerate::cosine_distance_with_query_norm_f32(query, query_norm_sq, vector)
 }
 
 /// Compute cosine distance with both norms precomputed.
@@ -56,18 +43,7 @@ pub(super) fn cosine_distance_precomputed(
     vector: &[f32],
     vector_norm_sq: f32,
 ) -> f32 {
-    if vector_norm_sq <= 0.0 {
-        return 1.0;
-    }
-
-    let dot = crate::accelerate::dot_f32(query, vector);
-    let denom = (query_norm_sq * vector_norm_sq).sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return 1.0;
-    }
-
-    let cosine = (dot / denom).clamp(-1.0, 1.0);
-    1.0 - cosine
+    crate::accelerate::cosine_distance_with_norms_f32(query, query_norm_sq, vector, vector_norm_sq)
 }
 
 /// Compute cosine distance between a query vector and a stored node vector.
