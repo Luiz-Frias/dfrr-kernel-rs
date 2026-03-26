@@ -478,10 +478,12 @@ impl DfrrKernel {
         DfrrReadyStateCoordinator::new(self).ensure_ready(index)
     }
 
+    #[cfg(test)]
     fn register_binding(&self, binding: WarmBinding) -> Result<(), ErrorEnvelope> {
         DfrrReadyStateCoordinator::new(self).register_binding(binding)
     }
 
+    #[cfg(test)]
     fn entry_for_key(&self, key: &KernelStateKey) -> Result<Arc<ReadyEntry>, ErrorEnvelope> {
         DfrrReadyStateCoordinator::new(self).entry_for_key(key)
     }

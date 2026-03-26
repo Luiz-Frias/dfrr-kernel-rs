@@ -307,10 +307,8 @@ struct SearchState {
     visited: BitVec,
     best_results: BestCandidates,
     metrics: DfrrSearchMetrics,
-    scratch: Vec<f32>,
     bq1_policy: Bq1Policy,
-    /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
-    neighbor_buf: Vec<NodeId>,
+    workspace: SearchWorkspace,
 }
 
 enum Bq1Policy {
@@ -647,6 +645,57 @@ impl<'a> QueryContext<'a> {
 
     const fn dimension(self) -> usize {
         self.values.len()
+    }
+}
+
+#[derive(Debug)]
+struct SearchExecutionContext<'a, V: VectorStore> {
+    graph: &'a FlatGraph,
+    vectors: &'a V,
+    binary_vectors: Option<&'a BinaryVectors>,
+    query: QueryContext<'a>,
+}
+
+impl<'a, V: VectorStore> Clone for SearchExecutionContext<'a, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, V: VectorStore> Copy for SearchExecutionContext<'a, V> {}
+
+impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
+    const fn new(
+        graph: &'a FlatGraph,
+        vectors: &'a V,
+        binary_vectors: Option<&'a BinaryVectors>,
+        query: QueryContext<'a>,
+    ) -> Self {
+        Self {
+            graph,
+            vectors,
+            binary_vectors,
+            query,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SearchWorkspace {
+    /// Reused scratch for vector dequantization/distance evaluation.
+    scratch: Vec<f32>,
+    /// Reused neighbor buffer for graph expansion.
+    neighbor_buf: Vec<NodeId>,
+}
+
+impl SearchWorkspace {
+    fn new(graph: &FlatGraph, vectors: &impl VectorStore) -> Self {
+        Self {
+            scratch: vec![0.0_f32; vectors.dimension()],
+            neighbor_buf: Vec::with_capacity(
+                graph.level(0).map_or(32, |l| l.max_neighbors() as usize),
+            ),
+        }
     }
 }
 
@@ -1005,10 +1054,7 @@ pub struct SearchPlanBuilder<
     ClusterState: sealed_phase::ClusterState,
     BeamState: sealed_phase::BeamState,
 > {
-    graph: &'a FlatGraph,
-    vectors: &'a V,
-    binary_vectors: Option<&'a BinaryVectors>,
-    query_context: QueryContext<'a>,
+    execution: SearchExecutionContext<'a, V>,
     top_k: usize,
     rank_index: &'a RankIndex,
     rank_strategy: QueryRankStrategy,
@@ -1020,10 +1066,7 @@ pub struct SearchPlanBuilder<
 /// Internal DFRR typestate search plan.
 #[doc(hidden)]
 pub struct DfrrSearchPlan<'a, V: VectorStore, Phase: sealed_phase::PlanPhase> {
-    graph: &'a FlatGraph,
-    vectors: &'a V,
-    binary_vectors: Option<&'a BinaryVectors>,
-    query_context: QueryContext<'a>,
+    execution: SearchExecutionContext<'a, V>,
     top_k: usize,
     rank_index: &'a RankIndex,
     config: DfrrLoopConfig,
@@ -1073,10 +1116,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         }
 
         Ok(Self {
-            graph,
-            vectors,
-            binary_vectors,
-            query_context,
+            execution: SearchExecutionContext::new(graph, vectors, binary_vectors, query_context),
             top_k,
             rank_index,
             rank_strategy,
@@ -1096,7 +1136,7 @@ impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
     ) -> Result<SearchPlanBuilder<'a, V, QueryClusterSet, BeamState>, SearchError> {
         let query_cluster = self
             .rank_index
-            .resolve_cluster_for_query(self.query_context.values, self.rank_strategy)
+            .resolve_cluster_for_query(self.execution.query.values, self.rank_strategy)
             .map_err(rank_index_to_search_error)?;
         trace!(
             phase = "query_cluster",
@@ -1105,10 +1145,7 @@ impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
             "dfrr resolved query cluster"
         );
         Ok(SearchPlanBuilder {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query_context: self.query_context,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             rank_strategy: self.rank_strategy,
@@ -1126,10 +1163,7 @@ impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
     pub fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
         let beam_width = self.config.ef_search.as_usize().max(self.top_k);
         SearchPlanBuilder {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query_context: self.query_context,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             rank_strategy: self.rank_strategy,
@@ -1143,14 +1177,14 @@ impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
 impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
     /// Build a fully configured search plan.
     pub fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
-        let level_count = self.graph.effective_level_count();
+        let level_count = self.execution.graph.effective_level_count();
         let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
             SearchError::CapacityOverflow {
                 context: "level count conversion",
                 value: level_count,
             }
         })?;
-        let top_level_entrypoint = self.graph.entrypoint_for_level(top_level);
+        let top_level_entrypoint = self.execution.graph.entrypoint_for_level(top_level);
         trace!(
             phase = "top_level_entrypoint",
             level = top_level,
@@ -1159,39 +1193,31 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         );
 
         let pivots = choose_pivots(
-            self.query_context.values,
-            self.graph,
-            self.vectors,
+            self.execution.query.values,
+            self.execution.graph,
+            self.execution.vectors,
             top_level,
             self.config.pivots,
         )
         .map_err(pivot_to_search_error)?;
 
         let bq1_policy = Bq1Policy::from_config(
-            self.query_context,
-            self.binary_vectors,
+            self.execution.query,
+            self.execution.binary_vectors,
             self.rank_index,
             self.cluster_state.0,
             self.config,
         )?;
         let state = SearchState {
-            visited: BitVec::new(self.vectors.len()),
+            visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
-            scratch: vec![0.0_f32; self.vectors.dimension()],
             bq1_policy,
-            neighbor_buf: Vec::with_capacity(
-                self.graph
-                    .level(0)
-                    .map_or(32, |l| l.max_neighbors() as usize),
-            ),
+            workspace: SearchWorkspace::new(self.execution.graph, self.execution.vectors),
         };
 
         Ok(DfrrSearchPlan {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query_context: self.query_context,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             config: self.config,
@@ -1207,7 +1233,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
     /// Execute DFRR search and transition plan into rerank/finalize phase.
     pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
         let mut pivots = self.pivots;
-        let mut runtime = SearchRuntimeFsm::new(self.graph.effective_level_count())?;
+        let mut runtime = SearchRuntimeFsm::new(self.execution.graph.effective_level_count())?;
 
         while let Some(level) = runtime.current_level() {
             // Reset visited set per level — prevents upper-level traversal
@@ -1222,10 +1248,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             }
 
             pivots = search_level(
-                self.graph,
-                self.vectors,
-                self.binary_vectors,
-                self.query_context,
+                self.execution,
                 &pivots,
                 level,
                 self.rank_index,
@@ -1241,10 +1264,7 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
 
         self.pivots = pivots;
         Ok(DfrrSearchPlan {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query_context: self.query_context,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             config: self.config,
@@ -1360,11 +1380,8 @@ pub fn dfrr_search_with_strategy(
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
-fn search_level(
-    graph: &FlatGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query_context: QueryContext<'_>,
+fn search_level<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
     pivots: &[NodeId],
     level: u8,
     rank_index: &RankIndex,
@@ -1393,28 +1410,10 @@ fn search_level(
     }
 
     // Seed frontier from pivots.
-    seed_from_pivots(
-        &mut frontier,
-        pivots,
-        query_context,
-        vectors,
-        rank_context,
-        level,
-        state,
-    )?;
+    seed_from_pivots(&mut frontier, pivots, execution, rank_context, level, state)?;
 
     // Main expansion loop.
-    expand_level(
-        &mut frontier,
-        graph,
-        vectors,
-        binary_vectors,
-        query_context,
-        level,
-        rank_context,
-        config,
-        state,
-    )?;
+    expand_level(&mut frontier, execution, level, rank_context, config, state)?;
 
     // Select descent pivots for next level.
     // When the next level is base (level 0), use a wider pivot count.
@@ -1436,7 +1435,7 @@ fn search_level(
         });
     }
 
-    let descent_pivots = select_descent_pivots(&descent_entries, graph, descent_config);
+    let descent_pivots = select_descent_pivots(&descent_entries, execution.graph, descent_config);
     trace!(
         phase = "descent",
         level,
@@ -1448,11 +1447,10 @@ fn search_level(
 }
 
 /// Seed the frontier from the given pivot nodes.
-fn seed_from_pivots(
+fn seed_from_pivots<V: VectorStore>(
     frontier: &mut BucketedFrontier,
     pivots: &[NodeId],
-    query_context: QueryContext<'_>,
-    vectors: &impl VectorStore,
+    execution: SearchExecutionContext<'_, V>,
     rank_context: SearchRankContext<'_>,
     level: u8,
     state: &mut SearchState,
@@ -1462,7 +1460,12 @@ fn seed_from_pivots(
 
         // Always seed pivots into the frontier (even if visited at a higher
         // level) so descent pivots actually participate in lower-level expansion.
-        let distance = cosine_distance(query_context, pivot, vectors, &mut state.scratch)?;
+        let distance = cosine_distance(
+            execution.query,
+            pivot,
+            execution.vectors,
+            &mut state.workspace.scratch,
+        )?;
         state.metrics.expansions += 1;
         let rank = rank_context.frontier_rank(distance)?;
         frontier.push_with_rank(pivot, distance, rank);
@@ -1484,18 +1487,15 @@ fn seed_from_pivots(
 }
 
 /// Run the main expansion loop for one level.
-fn expand_level(
+fn expand_level<V: VectorStore>(
     frontier: &mut BucketedFrontier,
-    graph: &FlatGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query_context: QueryContext<'_>,
+    execution: SearchExecutionContext<'_, V>,
     level: u8,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    let layer = graph.level(level)?;
+    let layer = execution.graph.level(level)?;
     let mut iterations = 0;
     let mut refined = false;
 
@@ -1536,9 +1536,7 @@ fn expand_level(
         expand_batch_neighbors(
             frontier,
             layer,
-            vectors,
-            binary_vectors,
-            query_context,
+            execution,
             level,
             &batch,
             rank_context,
@@ -1561,11 +1559,8 @@ fn expand_level(
 
     run_exhaustion_guard(
         frontier,
-        graph,
+        execution,
         layer,
-        vectors,
-        binary_vectors,
-        query_context,
         level,
         rank_context,
         config,
@@ -1575,12 +1570,10 @@ fn expand_level(
     Ok(())
 }
 
-fn expand_batch_neighbors(
+fn expand_batch_neighbors<V: VectorStore>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query_context: QueryContext<'_>,
+    execution: SearchExecutionContext<'_, V>,
     level: u8,
     batch: &[FrontierEntry],
     rank_context: SearchRankContext<'_>,
@@ -1589,8 +1582,8 @@ fn expand_batch_neighbors(
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
 
     for entry in batch {
-        layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
-        let neighbors = std::mem::take(&mut state.neighbor_buf);
+        layer.active_neighbors_into(entry.node, &mut state.workspace.neighbor_buf)?;
+        let neighbors = std::mem::take(&mut state.workspace.neighbor_buf);
         for (i, neighbor) in neighbors.iter().copied().enumerate() {
             // Prefetch vector data for a neighbor PREFETCH_AHEAD positions ahead.
             // This hides DRAM latency (~100 ns) by issuing the memory load before
@@ -1598,7 +1591,7 @@ fn expand_batch_neighbors(
             // out-of-bounds or already-visited nodes (the cost of a wasted prefetch
             // is negligible compared to one cache miss saved).
             if let Some(&future_neighbor) = neighbors.get(i + PREFETCH_AHEAD) {
-                vectors.prefetch_node(future_neighbor);
+                execution.vectors.prefetch_node(future_neighbor);
             }
 
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
@@ -1613,7 +1606,7 @@ fn expand_batch_neighbors(
                 );
                 continue;
             }
-            let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
+            let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
                 trace!(
@@ -1628,7 +1621,12 @@ fn expand_batch_neighbors(
                 continue;
             }
 
-            let distance = cosine_distance(query_context, neighbor, vectors, &mut state.scratch)?;
+            let distance = cosine_distance(
+                execution.query,
+                neighbor,
+                execution.vectors,
+                &mut state.workspace.scratch,
+            )?;
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
 
@@ -1652,8 +1650,8 @@ fn expand_batch_neighbors(
                 "dfrr admitted candidate"
             );
         }
-        state.neighbor_buf = neighbors;
-        state.neighbor_buf.clear();
+        state.workspace.neighbor_buf = neighbors;
+        state.workspace.neighbor_buf.clear();
     }
 
     Ok(())
@@ -1688,13 +1686,10 @@ fn prune_with_best_rank(
     Ok(())
 }
 
-fn run_exhaustion_guard(
+fn run_exhaustion_guard<V: VectorStore>(
     frontier: &mut BucketedFrontier,
-    graph: &FlatGraph,
+    execution: SearchExecutionContext<'_, V>,
     layer: &LevelGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query_context: QueryContext<'_>,
     level: u8,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
@@ -1703,7 +1698,7 @@ fn run_exhaustion_guard(
     if config.enable_exhaustion_guard
         && frontier.is_empty()
         && state.best_results.live_count < config.ef_search.as_usize()
-        && let Some(ep) = graph.entrypoint_for_level(level)
+        && let Some(ep) = execution.graph.entrypoint_for_level(level)
     {
         let ep_neighbors = layer.active_neighbors(ep)?;
         let mut seeded = 0_usize;
@@ -1712,13 +1707,18 @@ fn run_exhaustion_guard(
             if state.visited.test_and_set(neighbor_idx) {
                 continue;
             }
-            let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
+            let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
                 continue;
             }
 
-            let distance = cosine_distance(query_context, neighbor, vectors, &mut state.scratch)?;
+            let distance = cosine_distance(
+                execution.query,
+                neighbor,
+                execution.vectors,
+                &mut state.workspace.scratch,
+            )?;
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
             let base_rank = rank_context.frontier_rank(distance)?;
@@ -1751,9 +1751,7 @@ fn run_exhaustion_guard(
             run_secondary_expansion(
                 frontier,
                 layer,
-                vectors,
-                binary_vectors,
-                query_context,
+                execution,
                 rank_context,
                 config,
                 level,
@@ -1765,12 +1763,10 @@ fn run_exhaustion_guard(
     Ok(())
 }
 
-fn run_secondary_expansion(
+fn run_secondary_expansion<V: VectorStore>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query_context: QueryContext<'_>,
+    execution: SearchExecutionContext<'_, V>,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
     level: u8,
@@ -1790,9 +1786,7 @@ fn run_secondary_expansion(
         expand_batch_neighbors(
             frontier,
             layer,
-            vectors,
-            binary_vectors,
-            query_context,
+            execution,
             level,
             &batch,
             rank_context,
@@ -2448,6 +2442,37 @@ mod tests {
     }
 
     #[test]
+    fn base_lane_build_keeps_bq1_disabled_and_reuses_only_workspace_buffers() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let plan = SearchPlanBuilder::new(
+            &graph,
+            &vectors,
+            None,
+            &query,
+            2,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|error| panic!("builder creation failed: {error:?}"))
+        .resolve_query_cluster()
+        .unwrap_or_else(|error| panic!("cluster routing failed: {error:?}"))
+        .with_beam_width()
+        .build()
+        .unwrap_or_else(|error| panic!("plan build failed: {error:?}"));
+
+        assert!(matches!(plan.state.bq1_policy, Bq1Policy::Disabled));
+        assert_eq!(plan.state.workspace.scratch.len(), vectors.dimension());
+        assert!(
+            plan.state.workspace.neighbor_buf.capacity()
+                >= graph
+                    .level(0)
+                    .map_or(0, |level| level.max_neighbors() as usize)
+        );
+    }
+
+    #[test]
     fn runtime_fsm_walks_levels_top_to_base_then_finalizes() {
         let mut runtime =
             SearchRuntimeFsm::new(3).unwrap_or_else(|error| panic!("runtime init: {error:?}"));
@@ -2594,7 +2619,6 @@ mod tests {
             visited: BitVec::new(4),
             best_results: BestCandidates::new(4),
             metrics: DfrrSearchMetrics::default(),
-            scratch: Vec::new(),
             bq1_policy: Bq1Policy::Enabled(Bq1State {
                 query_dimension: 64,
                 query_binary: vec![0_u64],
@@ -2609,7 +2633,10 @@ mod tests {
                 percentile_assist_target_rank: Some(0.5),
                 percentile_sampled: 0,
             }),
-            neighbor_buf: Vec::new(),
+            workspace: SearchWorkspace {
+                scratch: Vec::new(),
+                neighbor_buf: Vec::new(),
+            },
         }
     }
 
