@@ -57,8 +57,8 @@ pub use dfrr::rank::{
 };
 pub use dfrr::search::{
     Bq1Threshold, C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT, DfrrLoopConfig,
-    DfrrSearchMetrics, DfrrSearchResult, MaxIterations, c1_borrowing_trigger_passed, dfrr_search,
-    dfrr_search_with_strategy,
+    DfrrSearchMetrics, DfrrSearchResult, FrontierRankSurface, MaxIterations,
+    c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,

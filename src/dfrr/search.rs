@@ -133,6 +133,9 @@ impl fmt::Display for Bq1Threshold {
 pub struct DfrrLoopConfig {
     /// Frontier bucket configuration.
     pub frontier: FrontierConfig,
+    /// Canonical frontier rank surface used for ordering and initial boundaries.
+    #[serde(default)]
+    pub frontier_rank_surface: FrontierRankSurface,
     /// Pivot selection configuration.
     pub pivots: PivotConfig,
     /// Maximum number of expansion iterations per level.
@@ -173,6 +176,7 @@ impl Default for DfrrLoopConfig {
     fn default() -> Self {
         Self {
             frontier: FrontierConfig::default(),
+            frontier_rank_surface: FrontierRankSurface::default(),
             pivots: PivotConfig::default(),
             max_iterations: MaxIterations::DEFAULT,
             ef_search: EfSearch::DEFAULT,
@@ -344,9 +348,20 @@ const BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO: f32 = 0.05;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrontierRankSurface {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// Canonical surface used to order the DFRR frontier.
+pub enum FrontierRankSurface {
+    /// Order the frontier by cluster-local percentile rank.
+    ClusterPercentile,
+    /// Order the frontier by raw cosine distance for diagnostic comparison.
     RawDistance,
+}
+
+impl Default for FrontierRankSurface {
+    fn default() -> Self {
+        Self::ClusterPercentile
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,19 +390,43 @@ impl<'a> QueryContext<'a> {
 }
 
 impl<'a> SearchRankContext<'a> {
-    const fn raw_distance(cdf_handle: ClusterCdfHandle<'a>) -> Self {
+    const fn new(cdf_handle: ClusterCdfHandle<'a>, frontier_surface: FrontierRankSurface) -> Self {
         Self {
             cdf_handle,
-            frontier_surface: FrontierRankSurface::RawDistance,
+            frontier_surface,
         }
     }
 
     fn quantile_boundaries(self, bucket_count: usize) -> Vec<f32> {
-        self.cdf_handle.quantile_boundaries(bucket_count)
+        match self.frontier_surface {
+            FrontierRankSurface::ClusterPercentile => {
+                if bucket_count <= 1 {
+                    return Vec::new();
+                }
+                let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
+                for i in 1..bucket_count {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "bucket counts are small; f32 precision is sufficient"
+                    )]
+                    {
+                        boundaries.push(i as f32 / bucket_count as f32);
+                    }
+                }
+                boundaries
+            },
+            FrontierRankSurface::RawDistance => self.cdf_handle.quantile_boundaries(bucket_count),
+        }
     }
 
-    const fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
+    fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
         match self.frontier_surface {
+            FrontierRankSurface::ClusterPercentile => self
+                .cdf_handle
+                .percentile_rank(distance)
+                .ok_or(SearchError::InvalidQueryVector {
+                    reason: "non-finite distance in rank computation",
+                }),
             FrontierRankSurface::RawDistance => raw_distance_rank(distance),
         }
     }
@@ -1073,7 +1112,7 @@ fn search_level(
     let cdf_handle = rank_index
         .cluster_cdf(query_cluster)
         .map_err(rank_index_to_search_error)?;
-    let rank_context = SearchRankContext::raw_distance(cdf_handle);
+    let rank_context = SearchRankContext::new(cdf_handle, config.frontier_rank_surface);
 
     // Apply adaptive bucket boundaries if enabled.
     if config.frontier.adaptive_bucket_widths {
@@ -1835,8 +1874,8 @@ fn finalize_results(
     }
 }
 
-/// Raw-distance ranking: bypass CDF percentile mapping and use cosine distance
-/// directly as the rank value.
+/// Diagnostic raw-distance ranking: bypass CDF percentile mapping and use
+/// cosine distance directly as the rank value.
 ///
 /// For out-of-distribution queries, the CDF percentile mapping distorts
 /// distances through a non-representative distribution. Using raw distance
@@ -2076,6 +2115,10 @@ mod tests {
     fn p05_m5_13_config_struct() {
         let config = DfrrLoopConfig::default();
         assert_eq!(config.frontier.bucket_count, 8);
+        assert_eq!(
+            config.frontier_rank_surface,
+            FrontierRankSurface::ClusterPercentile
+        );
         assert_eq!(config.pivots.pivot_count, 4);
         assert_eq!(config.max_iterations.value(), 256);
         assert_eq!(config.ef_search.value(), 50);
@@ -2480,7 +2523,10 @@ mod tests {
     #[test]
     fn bq1_percentile_observation_relaxes_cutoff_minimally_upward() {
         let (_, _, _, rank_index, c0) = tiny_fixture();
-        let rank_context = SearchRankContext::raw_distance(rank_index.cluster_cdf(c0).unwrap());
+        let rank_context = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
         let mut state = make_bq1_assist_state();
 
         record_bq1_percentile_observation(
@@ -2514,7 +2560,10 @@ mod tests {
     #[test]
     fn bq1_percentile_observation_does_not_disable_without_good_samples() {
         let (_, _, _, rank_index, c0) = tiny_fixture();
-        let rank_context = SearchRankContext::raw_distance(rank_index.cluster_cdf(c0).unwrap());
+        let rank_context = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
         let mut state = make_bq1_assist_state();
 
         record_bq1_percentile_observation(
@@ -2591,8 +2640,14 @@ mod tests {
             },
         ];
         let rank_index = RankIndex::build(&assignments).unwrap();
-        let rank_context_c0 = SearchRankContext::raw_distance(rank_index.cluster_cdf(c0).unwrap());
-        let rank_context_c1 = SearchRankContext::raw_distance(rank_index.cluster_cdf(c1).unwrap());
+        let rank_context_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+        let rank_context_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
 
         let mut dense_state = make_bq1_assist_state();
         dense_state.bq1.percentile_assist_target_rank = Some(0.3);
