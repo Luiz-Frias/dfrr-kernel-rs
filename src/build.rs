@@ -806,26 +806,9 @@ fn distance(rows: &[Vec<f32>], left: NodeId, right: NodeId) -> Result<f32, Build
         value: right_index,
     })?;
 
-    if left_row.len() != right_row.len() {
-        return Ok(1.0);
-    }
-
-    // Cosine distance: 1 - (dot / (||left|| * ||right||)).
-    // Matches the search-time metric for consistent graph topology.
-    let mut dot = 0.0_f32;
-    let mut left_norm_sq = 0.0_f32;
-    let mut right_norm_sq = 0.0_f32;
-    for (l, r) in left_row.iter().zip(right_row.iter()) {
-        dot += l * r;
-        left_norm_sq += l * l;
-        right_norm_sq += r * r;
-    }
-    let denom = (left_norm_sq * right_norm_sq).sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return Ok(1.0);
-    }
-    let cosine = (dot / denom).clamp(-1.0, 1.0);
-    Ok(1.0 - cosine)
+    Ok(crate::accelerate::cosine_distance_between_f32(
+        left_row, right_row,
+    ))
 }
 
 #[cfg(test)]
