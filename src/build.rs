@@ -92,6 +92,7 @@ pub fn build_graph_cancellable(
         elapsed_ms = 0_u64,
         vector_count = vectors.len(),
         dimension = vectors.dimension(),
+        distance_backend = ?crate::accelerate::active_distance_backend(),
         max_levels = config.max_levels,
         max_neighbors = config.max_neighbors,
         ef_construction = config.ef_construction,

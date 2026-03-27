@@ -369,6 +369,7 @@ impl DeferredPersistRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn wait_for_idle(&self) -> Result<(), ErrorEnvelope> {
         let mut counts = self
             .state
