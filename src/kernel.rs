@@ -295,7 +295,7 @@ impl DeferredPersistRuntime {
         let shared = Arc::clone(&self.state);
         thread::spawn(move || {
             if cancellation.is_cancelled() {
-                finish_deferred_persist(shared, DeferredPersistOutcome::Cancelled, None);
+                finish_deferred_persist(shared.as_ref(), DeferredPersistOutcome::Cancelled, None);
                 return;
             }
 
@@ -303,7 +303,7 @@ impl DeferredPersistRuntime {
                 crate::snapshot::write_dfrr_state(&task.snapshot_dir, &task.state, &task.identity);
             match result {
                 Ok(()) => finish_deferred_persist(
-                    shared,
+                    shared.as_ref(),
                     DeferredPersistOutcome::Completed,
                     Some(task.snapshot_dir),
                 ),
@@ -314,7 +314,7 @@ impl DeferredPersistRuntime {
                         "failed to persist DFRR state on deferred lane (non-fatal)"
                     );
                     finish_deferred_persist(
-                        shared,
+                        shared.as_ref(),
                         DeferredPersistOutcome::Failed,
                         Some(task.snapshot_dir),
                     );
@@ -348,7 +348,7 @@ impl DeferredPersistRuntime {
                 crate::snapshot::write_dfrr_state(&task.snapshot_dir, &task.state, &task.identity);
             match result {
                 Ok(()) => finish_deferred_persist(
-                    shared,
+                    shared.as_ref(),
                     DeferredPersistOutcome::Completed,
                     Some(task.snapshot_dir),
                 ),
@@ -359,7 +359,7 @@ impl DeferredPersistRuntime {
                         "failed to persist DFRR state on deferred lane (non-fatal)"
                     );
                     finish_deferred_persist(
-                        shared,
+                        shared.as_ref(),
                         DeferredPersistOutcome::Failed,
                         Some(task.snapshot_dir),
                     );
@@ -404,13 +404,12 @@ enum DeferredPersistOutcome {
 }
 
 fn finish_deferred_persist(
-    shared: Arc<DeferredPersistState>,
+    shared: &DeferredPersistState,
     outcome: DeferredPersistOutcome,
     snapshot_dir: Option<PathBuf>,
 ) {
-    let mut counts = match shared.counts.lock() {
-        Ok(counts) => counts,
-        Err(_) => return,
+    let Ok(mut counts) = shared.counts.lock() else {
+        return;
     };
     counts.in_flight = counts.in_flight.saturating_sub(1);
     match outcome {
@@ -685,8 +684,8 @@ impl DfrrKernel {
     ) -> semantic_code_shared::Result<VectorSearchOutput> {
         let state = self.ensure_ready(index)?;
         let variant = DfrrSearchVariantFactory::from_ready_state(&state, loop_config);
-        let (result, elapsed) = self.execute_search_variant(&state, query, limit, variant)?;
-        build_vector_search_output(&state, result, elapsed)
+        let (result, elapsed) = Self::execute_search_variant(&state, query, limit, variant)?;
+        build_vector_search_output(&state, &result, elapsed)
     }
 
     /// Ensure the DFRR state is ready for search without triggering a build.
@@ -843,7 +842,6 @@ impl DfrrKernel {
     }
 
     fn execute_search_variant(
-        &self,
         state: &DfrrReadyState,
         query: &[f32],
         limit: usize,
@@ -938,15 +936,15 @@ impl VectorKernel for DfrrKernel {
         span.record("active_records", state.node_to_id.len());
 
         let variant = DfrrSearchVariantFactory::from_kernel_defaults(self, &state);
-        let (result, elapsed) = self.execute_search_variant(&state, query, limit, variant)?;
+        let (result, elapsed) = Self::execute_search_variant(&state, query, limit, variant)?;
         span.record("dfrr.expansions", result.expansions);
-        build_vector_search_output(&state, result, elapsed)
+        build_vector_search_output(&state, &result, elapsed)
     }
 }
 
 fn build_vector_search_output(
     state: &DfrrReadyState,
-    result: crate::dfrr::search::DfrrSearchResult,
+    result: &crate::dfrr::search::DfrrSearchResult,
     elapsed: Duration,
 ) -> semantic_code_shared::Result<VectorSearchOutput> {
     let kernel_search_duration_ns = u64::try_from(elapsed.as_nanos()).ok();

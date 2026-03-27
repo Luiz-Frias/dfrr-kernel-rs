@@ -607,20 +607,15 @@ impl Bq1Policy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 /// Canonical surface used to order the DFRR frontier.
 pub enum FrontierRankSurface {
     /// Order the frontier by cluster-local percentile rank.
     ClusterPercentile,
     /// Order the frontier by raw cosine distance for diagnostic comparison.
+    #[default]
     RawDistance,
-}
-
-impl Default for FrontierRankSurface {
-    fn default() -> Self {
-        Self::RawDistance
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -656,13 +651,13 @@ struct SearchExecutionContext<'a, V: VectorStore> {
     query: QueryContext<'a>,
 }
 
-impl<'a, V: VectorStore> Clone for SearchExecutionContext<'a, V> {
+impl<V: VectorStore> Clone for SearchExecutionContext<'_, V> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'a, V: VectorStore> Copy for SearchExecutionContext<'a, V> {}
+impl<V: VectorStore> Copy for SearchExecutionContext<'_, V> {}
 
 impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
     const fn new(
@@ -785,13 +780,14 @@ impl SearchRuntimeFsm {
         matches!(self.phase, SearchRuntimePhase::TraversingLevel { level: 0 })
     }
 
-    fn advance_after_level(&mut self) {
+    const fn advance_after_level(&mut self) {
         self.phase = match self.phase {
-            SearchRuntimePhase::TraversingLevel { level: 0 } => SearchRuntimePhase::Finalizing,
+            SearchRuntimePhase::TraversingLevel { level: 0 } | SearchRuntimePhase::Finalizing => {
+                SearchRuntimePhase::Finalizing
+            },
             SearchRuntimePhase::TraversingLevel { level } => {
                 SearchRuntimePhase::TraversingLevel { level: level - 1 }
             },
-            SearchRuntimePhase::Finalizing => SearchRuntimePhase::Finalizing,
         };
     }
 }
