@@ -619,7 +619,7 @@ pub enum FrontierRankSurface {
 
 impl Default for FrontierRankSurface {
     fn default() -> Self {
-        Self::ClusterPercentile
+        Self::RawDistance
     }
 }
 
@@ -2243,7 +2243,7 @@ mod tests {
         assert_eq!(config.frontier.bucket_count, 8);
         assert_eq!(
             config.frontier_rank_surface,
-            FrontierRankSurface::ClusterPercentile
+            FrontierRankSurface::RawDistance
         );
         assert_eq!(config.pivots.pivot_count, 4);
         assert_eq!(config.max_iterations.value(), 256);
