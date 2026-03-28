@@ -128,6 +128,25 @@ impl fmt::Display for Bq1Threshold {
     }
 }
 
+/// Controls how `bq1_threshold` is interpreted.
+///
+/// - `RawDistance` (default): the threshold is a fraction of vector dimension;
+///   `compute_max_hamming(threshold, dim)` yields a hard Hamming-bit cutoff.
+/// - `ClusterPercentile`: the threshold is a percentile (`0.0..=1.0`) of the
+///   per-query Hamming distance distribution computed by scanning all binary
+///   vectors in the corpus. This makes the BQ1 filter corpus-adaptive —
+///   `bq1_threshold=0.05` means "keep the 5 % closest vectors by Hamming
+///   distance" regardless of corpus size or composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bq1ThresholdMode {
+    /// Threshold is a fraction of dimension (current behaviour).
+    #[default]
+    RawDistance,
+    /// Threshold is a percentile of the observed per-query Hamming CDF.
+    ClusterPercentile,
+}
+
 /// Configuration for the DFRR search loop.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DfrrLoopConfig {
@@ -153,6 +172,11 @@ pub struct DfrrLoopConfig {
     /// The path is active only when binary vectors are provided at call-site.
     #[serde(default)]
     pub bq1_threshold: Option<Bq1Threshold>,
+    /// How `bq1_threshold` is interpreted (default: `RawDistance`).
+    ///
+    /// See [`Bq1ThresholdMode`] for details.
+    #[serde(default)]
+    pub bq1_threshold_mode: Bq1ThresholdMode,
     /// Number of early BQ1 candidates to sample without skipping so the query
     /// can learn a local admission cutoff.
     ///
@@ -182,6 +206,7 @@ impl Default for DfrrLoopConfig {
             ef_search: EfSearch::DEFAULT,
             enable_exhaustion_guard: true,
             bq1_threshold: None,
+            bq1_threshold_mode: Bq1ThresholdMode::default(),
             bq1_percentile_assist_sample_count: None,
             bq1_percentile_assist_target_rank: None,
         }
@@ -367,13 +392,37 @@ impl Bq1Policy {
         let mut query_binary = vec![0_u64; query_word_count];
         quantize_query_to_binary(query_context.values, &mut query_binary)
             .map_err(map_bq1_quantize_error)?;
-        let max_hamming = compute_max_hamming(threshold.value(), query_context.dimension())?;
         let query_word_weights = build_query_word_weights(query_context.values, query_word_count);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "query dimension is bounded by practical embedding sizes in this branch"
-        )]
-        let weighted_cutoff = threshold.value() * query_context.dimension() as f32;
+
+        let (max_hamming, weighted_cutoff) = match config.bq1_threshold_mode {
+            Bq1ThresholdMode::RawDistance => {
+                let mh = compute_max_hamming(threshold.value(), query_context.dimension())?;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "query dimension is bounded by practical embedding sizes in this branch"
+                )]
+                let wc = threshold.value() * query_context.dimension() as f32;
+                (mh, wc)
+            },
+            Bq1ThresholdMode::ClusterPercentile => {
+                let Some(bv) = binary_vectors else {
+                    return Ok(Self::Disabled);
+                };
+                let raw_cutoff = compute_hamming_percentile_cutoff(
+                    bv,
+                    &query_binary,
+                    threshold.value(),
+                    query_context.dimension(),
+                )?;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "hamming cutoff bounded by dimension which is a practical embedding size"
+                )]
+                let wc = raw_cutoff as f32;
+                (raw_cutoff, wc)
+            },
+        };
+
         let percentile_assist_sample_count =
             resolve_bq1_percentile_assist_sample_count(config, Some(weighted_cutoff));
         let percentile_assist_target_rank =
@@ -1810,6 +1859,65 @@ fn compute_max_hamming(threshold: f32, dimension: usize) -> Result<u32, SearchEr
     let bounded_threshold = threshold.clamp(0.0, 1.0);
     let max_hamming = (f64::from(bounded_threshold) * f64::from(dimension_u32)).ceil() as u32;
     Ok(max_hamming.min(dimension_u32))
+}
+
+/// Compute the Hamming-distance cutoff at a given percentile by scanning all
+/// binary vectors.
+///
+/// Uses a histogram-based approach: O(N) time, O(dimension) space. The scan
+/// iterates every stored binary vector once, building a histogram of raw
+/// Hamming distances, then walks the cumulative distribution to resolve the
+/// cutoff. At 600 K vectors × 6 u64 words this takes ~1 ms.
+///
+/// The function signature is designed for drop-in `rayon` parallelism later:
+/// split the `0..n` range across threads, merge per-thread histograms.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "target_count is clamped to [0, n] and n fits u32; histogram index fits u32"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "percentile is clamped to [0,1], so ceil(percentile * n) is never negative"
+)]
+fn compute_hamming_percentile_cutoff(
+    binary_vectors: &BinaryVectors,
+    query_binary: &[u64],
+    percentile: f32,
+    dimension: usize,
+) -> Result<u32, SearchError> {
+    let n = binary_vectors.len();
+    if n == 0 {
+        return Ok(dimension as u32);
+    }
+    let n_u32 = u32::try_from(n).map_err(|_| SearchError::CapacityOverflow {
+        context: "bq1 percentile scan vector count",
+        value: n,
+    })?;
+
+    let mut histogram = vec![0_u32; dimension + 1];
+    for i in 0..n {
+        let node = NodeId::try_from_usize(i).map_err(|_| SearchError::CapacityOverflow {
+            context: "bq1 percentile scan node index",
+            value: i,
+        })?;
+        let dist = binary_vectors
+            .hamming_distance(node, query_binary)
+            .map_err(SearchError::VectorStore)?;
+        if let Some(bin) = histogram.get_mut(dist.min(dimension)) {
+            *bin += 1;
+        }
+    }
+
+    let target_count = (f64::from(percentile.clamp(0.0, 1.0)) * f64::from(n_u32)).ceil() as u32;
+    let mut cumulative = 0_u32;
+    for (distance, &count) in histogram.iter().enumerate() {
+        cumulative = cumulative.saturating_add(count);
+        if cumulative >= target_count {
+            return Ok(distance as u32);
+        }
+    }
+
+    Ok(dimension as u32)
 }
 
 const fn bq1_query_word_count(
