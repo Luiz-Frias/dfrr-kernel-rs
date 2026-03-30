@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-03-30
+
+### Breaking Changes
+- `cluster_scale()` removed from `RankIndex` public API. Callers must use `cluster_transport_table()` for cross-cluster normalization. The scalar median-ratio approach is replaced by full OT-based quantile transport tables.
+- `RankIndex::build_cancellable()` gains a `TransportResolution` parameter. Internal callers (clustering, kernel) pass `TransportResolution::default()`.
+- `Bq1State` replaces `cluster_scale: f32` with `transport_table: QuantileTransportTable`. BQ1 percentile observation normalization now uses `transport_table.normalize(rank)` instead of `rank * cluster_scale`.
+
+### Added
+- `QuantileTransportTable`: OT-based cross-cluster normalization. Maps cluster-local percentile ranks to global percentile surface via `T_k(r) = F_global(F_k⁻¹(r))`. Binary search + linear interpolation at query time.
+- `TransportResolution` enum: `Fine` (201 entries), `Balanced` (101, default), `Coarse` (51). Configurable quantile grid granularity.
+- `RankIndex::build_with_resolution()`: explicit resolution control for transport table construction.
+- `RankIndex::cluster_transport_table()`: primary public API for per-cluster normalization.
+- `build_clustered_rank_index_with_resolution()`: clustering helper with explicit resolution.
+- `build_clustered_rank_index_with_algorithm_and_resolution()`: full algorithm + resolution control.
+- `Bq1ThresholdMode::ClusterPercentile`: corpus-adaptive BQ1 via O(N) histogram CDF scan (`compute_hamming_percentile_cutoff`).
+- `FrontierRankSurface` enum: configurable frontier ordering (percentile vs raw distance).
+- Search architecture decomposition: `Bq1Policy`, `SearchExecutionContext`, `SearchWorkspace`, `SearchRuntimeFsm`, `SearchRankContext`, `DfrrReadyStateCoordinator`, `DfrrSearchVariantFactory`.
+- `DeferredPersistRuntime`: background snapshot persistence with bounded fan-out and cancellation.
+- Memory profiling example (`examples/memory_profile.rs`) and profiling script.
+
+### Fixed
+- Quantile inversion off-by-one: `distance_at_quantile` used `ceil(q*total)` instead of `floor(q*total)+1`, systematically shifting transport mappings downward.
+- Transport table endpoint: clusters spanning the global max now correctly reach `normalize(1.0) = 1.0`.
+- Singleton cluster transport: identity fallback for clusters with <= 1 node (prevents flat constant mapping regression).
+- Default frontier surface set to `RawDistance` for backward compatibility.
+
+### Changed
+- Distance backend unified across build, search, and DFRR paths via `DistanceBackend` enum.
+- Default cluster selection uses largest assignment group with stable tie-break.
+- Snapshot version bumped to V2 with search core model tag.
+- Backward-compatible deserialization: old `cluster_scales` field accepted, transport tables rebuilt from CDFs if absent.
+
+[0.9.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.8.0...v0.9.0
+
 ## [0.8.0] - 2026-03-25
 
 ### Breaking Changes
