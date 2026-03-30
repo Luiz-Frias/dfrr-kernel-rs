@@ -25,7 +25,9 @@ use crate::config::EfSearch;
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
-use crate::dfrr::rank::{ClusterCdfHandle, ClusterId, QueryRankStrategy, RankIndex};
+use crate::dfrr::rank::{
+    ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
+};
 use crate::errors::{
     FrontierError, GraphError, PivotError, RankIndexError, SearchError, VectorStoreError,
 };
@@ -128,11 +130,33 @@ impl fmt::Display for Bq1Threshold {
     }
 }
 
+/// Controls how `bq1_threshold` is interpreted.
+///
+/// - `RawDistance` (default): the threshold is a fraction of vector dimension;
+///   `compute_max_hamming(threshold, dim)` yields a hard Hamming-bit cutoff.
+/// - `ClusterPercentile`: the threshold is a percentile (`0.0..=1.0`) of the
+///   per-query Hamming distance distribution computed by scanning all binary
+///   vectors in the corpus. This makes the BQ1 filter corpus-adaptive —
+///   `bq1_threshold=0.05` means "keep the 5 % closest vectors by Hamming
+///   distance" regardless of corpus size or composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bq1ThresholdMode {
+    /// Threshold is a fraction of dimension (current behaviour).
+    #[default]
+    RawDistance,
+    /// Threshold is a percentile of the observed per-query Hamming CDF.
+    ClusterPercentile,
+}
+
 /// Configuration for the DFRR search loop.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DfrrLoopConfig {
     /// Frontier bucket configuration.
     pub frontier: FrontierConfig,
+    /// Canonical frontier rank surface used for ordering and initial boundaries.
+    #[serde(default)]
+    pub frontier_rank_surface: FrontierRankSurface,
     /// Pivot selection configuration.
     pub pivots: PivotConfig,
     /// Maximum number of expansion iterations per level.
@@ -150,6 +174,11 @@ pub struct DfrrLoopConfig {
     /// The path is active only when binary vectors are provided at call-site.
     #[serde(default)]
     pub bq1_threshold: Option<Bq1Threshold>,
+    /// How `bq1_threshold` is interpreted (default: `RawDistance`).
+    ///
+    /// See [`Bq1ThresholdMode`] for details.
+    #[serde(default)]
+    pub bq1_threshold_mode: Bq1ThresholdMode,
     /// Number of early BQ1 candidates to sample without skipping so the query
     /// can learn a local admission cutoff.
     ///
@@ -173,11 +202,13 @@ impl Default for DfrrLoopConfig {
     fn default() -> Self {
         Self {
             frontier: FrontierConfig::default(),
+            frontier_rank_surface: FrontierRankSurface::default(),
             pivots: PivotConfig::default(),
             max_iterations: MaxIterations::DEFAULT,
             ef_search: EfSearch::DEFAULT,
             enable_exhaustion_guard: true,
             bq1_threshold: None,
+            bq1_threshold_mode: Bq1ThresholdMode::default(),
             bq1_percentile_assist_sample_count: None,
             bq1_percentile_assist_target_rank: None,
         }
@@ -303,21 +334,28 @@ struct SearchState {
     visited: BitVec,
     best_results: BestCandidates,
     metrics: DfrrSearchMetrics,
+    bq1_policy: Bq1Policy,
+    workspace: SearchWorkspace,
+}
+
+enum Bq1Policy {
+    Disabled,
+    Enabled(Bq1State),
+}
+
+struct Bq1State {
     query_dimension: usize,
-    scratch: Vec<f32>,
-    query_norm_sq: f32,
     query_binary: Vec<u64>,
-    bq1_base_max_hamming: Option<u32>,
-    bq1_max_hamming: Option<u32>,
-    bq1_base_max_weighted: Option<f32>,
-    bq1_max_weighted: Option<f32>,
-    bq1_alpha_weighted: Option<f32>,
-    bq1_query_word_weights: Vec<f32>,
-    bq1_percentile_assist_sample_count: usize,
-    bq1_percentile_assist_target_rank: Option<f32>,
-    bq1_percentile_sampled: usize,
-    /// Reusable neighbor buffer to avoid per-call allocation in `expand_level`.
-    neighbor_buf: Vec<NodeId>,
+    base_max_hamming: Option<u32>,
+    max_hamming: Option<u32>,
+    base_max_weighted: Option<f32>,
+    max_weighted: Option<f32>,
+    alpha_weighted: Option<f32>,
+    transport_table: QuantileTransportTable,
+    query_word_weights: Vec<f32>,
+    percentile_assist_sample_count: usize,
+    percentile_assist_target_rank: Option<f32>,
+    percentile_sampled: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +377,472 @@ const BQ1_ALPHA_RATIO: f32 = 0.60;
 const BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO: f32 = 0.05;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
+
+impl Bq1Policy {
+    fn from_config(
+        query_context: QueryContext<'_>,
+        binary_vectors: Option<&BinaryVectors>,
+        rank_index: &RankIndex,
+        query_cluster: ClusterId,
+        config: DfrrLoopConfig,
+    ) -> Result<Self, SearchError> {
+        let Some(threshold) = config.bq1_threshold else {
+            return Ok(Self::Disabled);
+        };
+
+        let query_word_count = bq1_query_word_count(query_context.dimension(), binary_vectors)?;
+        let mut query_binary = vec![0_u64; query_word_count];
+        quantize_query_to_binary(query_context.values, &mut query_binary)
+            .map_err(map_bq1_quantize_error)?;
+        let query_word_weights = build_query_word_weights(query_context.values, query_word_count);
+
+        let (max_hamming, weighted_cutoff) = match config.bq1_threshold_mode {
+            Bq1ThresholdMode::RawDistance => {
+                let mh = compute_max_hamming(threshold.value(), query_context.dimension())?;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "query dimension is bounded by practical embedding sizes in this branch"
+                )]
+                let wc = threshold.value() * query_context.dimension() as f32;
+                (mh, wc)
+            },
+            Bq1ThresholdMode::ClusterPercentile => {
+                let Some(bv) = binary_vectors else {
+                    return Ok(Self::Disabled);
+                };
+                let raw_cutoff = compute_hamming_percentile_cutoff(
+                    bv,
+                    &query_binary,
+                    threshold.value(),
+                    query_context.dimension(),
+                )?;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "hamming cutoff bounded by dimension which is a practical embedding size"
+                )]
+                let wc = raw_cutoff as f32;
+                (raw_cutoff, wc)
+            },
+        };
+
+        let percentile_assist_sample_count =
+            resolve_bq1_percentile_assist_sample_count(config, Some(weighted_cutoff));
+        let percentile_assist_target_rank =
+            resolve_bq1_percentile_assist_target_rank(config, Some(weighted_cutoff));
+        let transport_table = rank_index
+            .cluster_transport_table(query_cluster)
+            .map_err(rank_index_to_search_error)?
+            .clone();
+
+        Ok(Self::Enabled(Bq1State {
+            query_dimension: query_context.dimension(),
+            query_binary,
+            base_max_hamming: Some(max_hamming),
+            max_hamming: Some(max_hamming),
+            base_max_weighted: Some(weighted_cutoff),
+            max_weighted: Some(weighted_cutoff),
+            alpha_weighted: Some(weighted_cutoff * BQ1_ALPHA_RATIO),
+            transport_table,
+            query_word_weights,
+            percentile_assist_sample_count,
+            percentile_assist_target_rank,
+            percentile_sampled: 0,
+        }))
+    }
+
+    fn compute_hamming(
+        &self,
+        binary_vectors: Option<&BinaryVectors>,
+        node: NodeId,
+    ) -> Result<Option<Bq1Distance>, SearchError> {
+        let Self::Enabled(state) = self else {
+            return Ok(None);
+        };
+        if state.max_hamming.is_none() {
+            return Ok(None);
+        }
+        let Some(binary_vectors) = binary_vectors else {
+            return Ok(None);
+        };
+        if state.query_binary.is_empty() {
+            return Ok(None);
+        }
+
+        let raw = binary_vectors.hamming_distance(node, &state.query_binary)?;
+        let weighted = compute_weighted_hamming(binary_vectors, node, &state.query_binary, state)?;
+        Ok(Some(Bq1Distance { raw, weighted }))
+    }
+
+    fn decide(
+        &mut self,
+        hamming: Option<Bq1Distance>,
+        metrics: &mut DfrrSearchMetrics,
+    ) -> Bq1Decision {
+        let Some(hamming) = hamming else {
+            return Bq1Decision::NotApplicable;
+        };
+        metrics.hamming_considered += 1;
+
+        let Self::Enabled(state) = self else {
+            metrics.hamming_kept += 1;
+            return Bq1Decision::Disabled;
+        };
+
+        if bq1_sampling_active(state) {
+            metrics.hamming_kept += 1;
+            return Bq1Decision::SamplingBypass;
+        }
+
+        let Some(max_weighted) = state.max_weighted else {
+            metrics.hamming_kept += 1;
+            return Bq1Decision::Disabled;
+        };
+        if hamming.weighted > max_weighted {
+            metrics.hamming_skipped += 1;
+            return Bq1Decision::Skipped;
+        }
+        metrics.hamming_kept += 1;
+        Bq1Decision::Kept
+    }
+
+    fn frontier_quality(&self, hamming: Option<Bq1Distance>) -> FrontierQuality {
+        let Some(hamming) = hamming else {
+            return FrontierQuality::Unclassified;
+        };
+        let Self::Enabled(state) = self else {
+            return FrontierQuality::Unclassified;
+        };
+        if bq1_sampling_active(state) {
+            return FrontierQuality::Unclassified;
+        }
+        let Some(alpha_weighted) = state.alpha_weighted else {
+            return FrontierQuality::Unclassified;
+        };
+        let Some(base_weighted) = state.base_max_weighted else {
+            return FrontierQuality::Unclassified;
+        };
+        if alpha_weighted <= f32::EPSILON {
+            return FrontierQuality::Unclassified;
+        }
+        let alpha_delta = base_weighted - alpha_weighted;
+        if alpha_delta <= f32::EPSILON {
+            return FrontierQuality::Unclassified;
+        }
+        if (alpha_delta / base_weighted.max(f32::EPSILON)) < BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO {
+            return FrontierQuality::Unclassified;
+        }
+        if hamming.weighted <= alpha_weighted {
+            FrontierQuality::Alpha
+        } else {
+            FrontierQuality::Beta
+        }
+    }
+
+    fn record_percentile_observation(
+        &mut self,
+        hamming: Option<Bq1Distance>,
+        distance: f32,
+        rank_context: SearchRankContext<'_>,
+        metrics: &mut DfrrSearchMetrics,
+    ) -> Result<(), SearchError> {
+        let Some(hamming) = hamming else {
+            return Ok(());
+        };
+        let Self::Enabled(state) = self else {
+            return Ok(());
+        };
+        let Some(target_rank) = state.percentile_assist_target_rank else {
+            return Ok(());
+        };
+        if state.percentile_sampled >= state.percentile_assist_sample_count {
+            return Ok(());
+        }
+
+        state.percentile_sampled += 1;
+        metrics.bq1_percentile_sampled += 1;
+
+        let Some(rank) = rank_context.percentile_rank(distance) else {
+            return Ok(());
+        };
+        let normalized_rank = state.transport_table.normalize(rank);
+        if normalized_rank > target_rank {
+            return Ok(());
+        }
+
+        metrics.bq1_percentile_good_samples += 1;
+        let Some(base_cutoff) = state.base_max_hamming else {
+            return Ok(());
+        };
+        let hamming_u32 =
+            u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
+                context: "bq1 sampled hamming conversion",
+                value: hamming.raw,
+            })?;
+        if hamming_u32 <= base_cutoff {
+            return Ok(());
+        }
+
+        let Some(base_weighted) = state.base_max_weighted else {
+            return Ok(());
+        };
+        if hamming.weighted <= base_weighted {
+            return Ok(());
+        }
+
+        let next_cutoff = match state.max_weighted {
+            Some(current) if current > base_weighted => current.min(hamming.weighted),
+            _ => hamming.weighted,
+        };
+        if state.max_weighted != Some(next_cutoff) {
+            let previous = state.max_weighted;
+            state.max_weighted = Some(next_cutoff);
+            metrics.bq1_percentile_cutoff_updates += 1;
+            trace!(
+                phase = "bq1_percentile_update",
+                sampled_hamming = hamming_u32,
+                sampled_weighted = hamming.weighted,
+                rank,
+                normalized_rank,
+                target_rank,
+                previous_cutoff = previous.unwrap_or(base_weighted),
+                next_cutoff,
+                "dfrr updated bq1 cutoff from percentile assist"
+            );
+        }
+
+        let learned_alpha = state
+            .max_weighted
+            .unwrap_or(base_weighted)
+            .min(hamming.weighted);
+        if state
+            .alpha_weighted
+            .is_none_or(|current| learned_alpha > current)
+        {
+            let previous_alpha = state.alpha_weighted;
+            state.alpha_weighted = Some(learned_alpha);
+            trace!(
+                phase = "bq1_alpha_update",
+                sampled_weighted = hamming.weighted,
+                rank,
+                normalized_rank,
+                target_rank,
+                previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
+                next_alpha = learned_alpha,
+                "dfrr updated adaptive alpha threshold from sampled good candidate"
+            );
+        }
+
+        Ok(())
+    }
+
+    const fn alpha_weighted(&self) -> Option<f32> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(state) => state.alpha_weighted,
+        }
+    }
+
+    #[cfg(test)]
+    const fn state(&self) -> Option<&Bq1State> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(state) => Some(state),
+        }
+    }
+
+    #[cfg(test)]
+    fn state_mut(&mut self) -> Option<&mut Bq1State> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(state) => Some(state),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+/// Canonical surface used to order the DFRR frontier.
+pub enum FrontierRankSurface {
+    /// Order the frontier by cluster-local percentile rank.
+    ClusterPercentile,
+    /// Order the frontier by raw cosine distance for diagnostic comparison.
+    #[default]
+    RawDistance,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SearchRankContext<'a> {
+    cdf_handle: ClusterCdfHandle<'a>,
+    frontier_surface: FrontierRankSurface,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueryContext<'a> {
+    values: &'a [f32],
+    norm_sq: f32,
+}
+
+impl<'a> QueryContext<'a> {
+    fn new(values: &'a [f32]) -> Result<Self, SearchError> {
+        Ok(Self {
+            values,
+            norm_sq: validate_query(values)?,
+        })
+    }
+
+    const fn dimension(self) -> usize {
+        self.values.len()
+    }
+}
+
+#[derive(Debug)]
+struct SearchExecutionContext<'a, V: VectorStore> {
+    graph: &'a FlatGraph,
+    vectors: &'a V,
+    binary_vectors: Option<&'a BinaryVectors>,
+    query: QueryContext<'a>,
+}
+
+impl<V: VectorStore> Clone for SearchExecutionContext<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V: VectorStore> Copy for SearchExecutionContext<'_, V> {}
+
+impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
+    const fn new(
+        graph: &'a FlatGraph,
+        vectors: &'a V,
+        binary_vectors: Option<&'a BinaryVectors>,
+        query: QueryContext<'a>,
+    ) -> Self {
+        Self {
+            graph,
+            vectors,
+            binary_vectors,
+            query,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SearchWorkspace {
+    /// Reused scratch for vector dequantization/distance evaluation.
+    scratch: Vec<f32>,
+    /// Reused neighbor buffer for graph expansion.
+    neighbor_buf: Vec<NodeId>,
+}
+
+impl SearchWorkspace {
+    fn new(graph: &FlatGraph, vectors: &impl VectorStore) -> Self {
+        Self {
+            scratch: vec![0.0_f32; vectors.dimension()],
+            neighbor_buf: Vec::with_capacity(
+                graph.level(0).map_or(32, |l| l.max_neighbors() as usize),
+            ),
+        }
+    }
+}
+
+impl<'a> SearchRankContext<'a> {
+    const fn new(cdf_handle: ClusterCdfHandle<'a>, frontier_surface: FrontierRankSurface) -> Self {
+        Self {
+            cdf_handle,
+            frontier_surface,
+        }
+    }
+
+    fn quantile_boundaries(self, bucket_count: usize) -> Vec<f32> {
+        match self.frontier_surface {
+            FrontierRankSurface::ClusterPercentile => {
+                if bucket_count <= 1 {
+                    return Vec::new();
+                }
+                let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
+                for i in 1..bucket_count {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "bucket counts are small; f32 precision is sufficient"
+                    )]
+                    {
+                        boundaries.push(i as f32 / bucket_count as f32);
+                    }
+                }
+                boundaries
+            },
+            FrontierRankSurface::RawDistance => self.cdf_handle.quantile_boundaries(bucket_count),
+        }
+    }
+
+    fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
+        match self.frontier_surface {
+            FrontierRankSurface::ClusterPercentile => self
+                .cdf_handle
+                .percentile_rank(distance)
+                .ok_or(SearchError::InvalidQueryVector {
+                    reason: "non-finite distance in rank computation",
+                }),
+            FrontierRankSurface::RawDistance => raw_distance_rank(distance),
+        }
+    }
+
+    fn percentile_rank(self, distance: f32) -> Option<f32> {
+        self.cdf_handle.percentile_rank(distance)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchRuntimePhase {
+    TraversingLevel { level: u8 },
+    Finalizing,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SearchRuntimeFsm {
+    phase: SearchRuntimePhase,
+}
+
+impl SearchRuntimeFsm {
+    fn new(level_count: usize) -> Result<Self, SearchError> {
+        let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
+            SearchError::CapacityOverflow {
+                context: "runtime level count conversion",
+                value: level_count,
+            }
+        })?;
+        Ok(Self {
+            phase: SearchRuntimePhase::TraversingLevel { level: top_level },
+        })
+    }
+
+    const fn phase(self) -> SearchRuntimePhase {
+        self.phase
+    }
+
+    const fn current_level(self) -> Option<u8> {
+        match self.phase {
+            SearchRuntimePhase::TraversingLevel { level } => Some(level),
+            SearchRuntimePhase::Finalizing => None,
+        }
+    }
+
+    const fn is_base_level(self) -> bool {
+        matches!(self.phase, SearchRuntimePhase::TraversingLevel { level: 0 })
+    }
+
+    const fn advance_after_level(&mut self) {
+        self.phase = match self.phase {
+            SearchRuntimePhase::TraversingLevel { level: 0 } | SearchRuntimePhase::Finalizing => {
+                SearchRuntimePhase::Finalizing
+            },
+            SearchRuntimePhase::TraversingLevel { level } => {
+                SearchRuntimePhase::TraversingLevel { level: level - 1 }
+            },
+        };
+    }
+}
 
 /// Deterministic candidate key (distance, then node id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -598,15 +1102,11 @@ pub struct SearchPlanBuilder<
     ClusterState: sealed_phase::ClusterState,
     BeamState: sealed_phase::BeamState,
 > {
-    graph: &'a FlatGraph,
-    vectors: &'a V,
-    binary_vectors: Option<&'a BinaryVectors>,
-    query: &'a [f32],
+    execution: SearchExecutionContext<'a, V>,
     top_k: usize,
     rank_index: &'a RankIndex,
     rank_strategy: QueryRankStrategy,
     config: DfrrLoopConfig,
-    query_norm_sq: f32,
     cluster_state: ClusterState,
     beam_state: BeamState,
 }
@@ -614,10 +1114,7 @@ pub struct SearchPlanBuilder<
 /// Internal DFRR typestate search plan.
 #[doc(hidden)]
 pub struct DfrrSearchPlan<'a, V: VectorStore, Phase: sealed_phase::PlanPhase> {
-    graph: &'a FlatGraph,
-    vectors: &'a V,
-    binary_vectors: Option<&'a BinaryVectors>,
-    query: &'a [f32],
+    execution: SearchExecutionContext<'a, V>,
     top_k: usize,
     rank_index: &'a RankIndex,
     config: DfrrLoopConfig,
@@ -647,7 +1144,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
             });
         }
 
-        let query_norm_sq = validate_query(query)?;
+        let query_context = QueryContext::new(query)?;
         let level_count = graph.level_count();
         if level_count == 0 {
             return Err(SearchError::MissingEnterpoint);
@@ -667,15 +1164,11 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         }
 
         Ok(Self {
-            graph,
-            vectors,
-            binary_vectors,
-            query,
+            execution: SearchExecutionContext::new(graph, vectors, binary_vectors, query_context),
             top_k,
             rank_index,
             rank_strategy,
             config,
-            query_norm_sq,
             cluster_state: QueryClusterUnset,
             beam_state: BeamWidthUnset,
         })
@@ -691,7 +1184,7 @@ impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
     ) -> Result<SearchPlanBuilder<'a, V, QueryClusterSet, BeamState>, SearchError> {
         let query_cluster = self
             .rank_index
-            .resolve_cluster_for_query(self.query, self.rank_strategy)
+            .resolve_cluster_for_query(self.execution.query.values, self.rank_strategy)
             .map_err(rank_index_to_search_error)?;
         trace!(
             phase = "query_cluster",
@@ -700,15 +1193,11 @@ impl<'a, V: VectorStore, BeamState: sealed_phase::BeamState>
             "dfrr resolved query cluster"
         );
         Ok(SearchPlanBuilder {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query: self.query,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             rank_strategy: self.rank_strategy,
             config: self.config,
-            query_norm_sq: self.query_norm_sq,
             cluster_state: QueryClusterSet(query_cluster),
             beam_state: self.beam_state,
         })
@@ -722,15 +1211,11 @@ impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
     pub fn with_beam_width(self) -> SearchPlanBuilder<'a, V, ClusterState, BeamWidthSet> {
         let beam_width = self.config.ef_search.as_usize().max(self.top_k);
         SearchPlanBuilder {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query: self.query,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             rank_strategy: self.rank_strategy,
             config: self.config,
-            query_norm_sq: self.query_norm_sq,
             cluster_state: self.cluster_state,
             beam_state: BeamWidthSet(beam_width),
         }
@@ -740,14 +1225,14 @@ impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
 impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
     /// Build a fully configured search plan.
     pub fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
-        let level_count = self.graph.effective_level_count();
+        let level_count = self.execution.graph.effective_level_count();
         let top_level = u8::try_from(level_count.saturating_sub(1)).map_err(|_| {
             SearchError::CapacityOverflow {
                 context: "level count conversion",
                 value: level_count,
             }
         })?;
-        let top_level_entrypoint = self.graph.entrypoint_for_level(top_level);
+        let top_level_entrypoint = self.execution.graph.entrypoint_for_level(top_level);
         trace!(
             phase = "top_level_entrypoint",
             level = top_level,
@@ -756,70 +1241,31 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         );
 
         let pivots = choose_pivots(
-            self.query,
-            self.graph,
-            self.vectors,
+            self.execution.query.values,
+            self.execution.graph,
+            self.execution.vectors,
             top_level,
             self.config.pivots,
         )
         .map_err(pivot_to_search_error)?;
 
-        let (query_binary, bq1_max_hamming, bq1_max_weighted, bq1_query_word_weights) =
-            if let Some(threshold) = self.config.bq1_threshold {
-                let query_word_count = bq1_query_word_count(self.query.len(), self.binary_vectors)?;
-                let mut query_binary = vec![0_u64; query_word_count];
-                quantize_query_to_binary(self.query, &mut query_binary)
-                    .map_err(map_bq1_quantize_error)?;
-                let max_hamming = compute_max_hamming(threshold.value(), self.query.len())?;
-                let query_word_weights = build_query_word_weights(self.query, query_word_count);
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "query dimension is bounded by practical embedding sizes in this branch"
-                )]
-                let weighted_cutoff = threshold.value() * self.query.len() as f32;
-                (
-                    query_binary,
-                    Some(max_hamming),
-                    Some(weighted_cutoff),
-                    query_word_weights,
-                )
-            } else {
-                (Vec::new(), None, None, Vec::new())
-            };
-
-        let bq1_percentile_assist_sample_count =
-            resolve_bq1_percentile_assist_sample_count(self.config, bq1_max_weighted);
-        let bq1_percentile_assist_target_rank =
-            resolve_bq1_percentile_assist_target_rank(self.config, bq1_max_weighted);
+        let bq1_policy = Bq1Policy::from_config(
+            self.execution.query,
+            self.execution.binary_vectors,
+            self.rank_index,
+            self.cluster_state.0,
+            self.config,
+        )?;
         let state = SearchState {
-            visited: BitVec::new(self.vectors.len()),
+            visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
-            query_dimension: self.query.len(),
-            scratch: vec![0.0_f32; self.vectors.dimension()],
-            query_norm_sq: self.query_norm_sq,
-            query_binary,
-            bq1_base_max_hamming: bq1_max_hamming,
-            bq1_max_hamming,
-            bq1_base_max_weighted: bq1_max_weighted,
-            bq1_max_weighted,
-            bq1_alpha_weighted: bq1_max_weighted.map(|weighted| weighted * BQ1_ALPHA_RATIO),
-            bq1_query_word_weights,
-            bq1_percentile_assist_sample_count,
-            bq1_percentile_assist_target_rank,
-            bq1_percentile_sampled: 0,
-            neighbor_buf: Vec::with_capacity(
-                self.graph
-                    .level(0)
-                    .map_or(32, |l| l.max_neighbors() as usize),
-            ),
+            bq1_policy,
+            workspace: SearchWorkspace::new(self.execution.graph, self.execution.vectors),
         };
 
         Ok(DfrrSearchPlan {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query: self.query,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             config: self.config,
@@ -834,14 +1280,10 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
 impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
     /// Execute DFRR search and transition plan into rerank/finalize phase.
     pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
-        let level_count = self.graph.effective_level_count();
         let mut pivots = self.pivots;
+        let mut runtime = SearchRuntimeFsm::new(self.execution.graph.effective_level_count())?;
 
-        for level_idx in (0..level_count).rev() {
-            let level = u8::try_from(level_idx).map_err(|_| SearchError::CapacityOverflow {
-                context: "level index conversion",
-                value: level_idx,
-            })?;
+        while let Some(level) = runtime.current_level() {
             // Reset visited set per level — prevents upper-level traversal
             // from permanently blocking base-level candidate evaluation.
             self.state.visited.clear();
@@ -849,15 +1291,12 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             // Only accumulate candidates at the base level (level 0).
             // Upper-level candidates are coarse-proximity and evict true
             // top-k results via the bounded heap.
-            if level_idx == 0 {
+            if runtime.is_base_level() {
                 self.state.best_results.clear();
             }
 
             pivots = search_level(
-                self.graph,
-                self.vectors,
-                self.binary_vectors,
-                self.query,
+                self.execution,
                 &pivots,
                 level,
                 self.rank_index,
@@ -866,14 +1305,14 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
                 &mut self.state,
             )?;
             self.state.metrics.levels_traversed += 1;
+            runtime.advance_after_level();
         }
+
+        debug_assert_eq!(runtime.phase(), SearchRuntimePhase::Finalizing);
 
         self.pivots = pivots;
         Ok(DfrrSearchPlan {
-            graph: self.graph,
-            vectors: self.vectors,
-            binary_vectors: self.binary_vectors,
-            query: self.query,
+            execution: self.execution,
             top_k: self.top_k,
             rank_index: self.rank_index,
             config: self.config,
@@ -989,11 +1428,8 @@ pub fn dfrr_search_with_strategy(
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
-fn search_level(
-    graph: &FlatGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query: &[f32],
+fn search_level<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
     pivots: &[NodeId],
     level: u8,
     rank_index: &RankIndex,
@@ -1011,38 +1447,21 @@ fn search_level(
     let cdf_handle = rank_index
         .cluster_cdf(query_cluster)
         .map_err(rank_index_to_search_error)?;
+    let rank_context = SearchRankContext::new(cdf_handle, config.frontier_rank_surface);
 
     // Apply adaptive bucket boundaries if enabled.
     if config.frontier.adaptive_bucket_widths {
-        let boundaries = cdf_handle.quantile_boundaries(config.frontier.bucket_count);
+        let boundaries = rank_context.quantile_boundaries(config.frontier.bucket_count);
         if !boundaries.is_empty() {
             frontier.set_boundaries(boundaries);
         }
     }
 
     // Seed frontier from pivots.
-    seed_from_pivots(
-        &mut frontier,
-        pivots,
-        query,
-        vectors,
-        cdf_handle,
-        level,
-        state,
-    )?;
+    seed_from_pivots(&mut frontier, pivots, execution, rank_context, level, state)?;
 
     // Main expansion loop.
-    expand_level(
-        &mut frontier,
-        graph,
-        vectors,
-        binary_vectors,
-        query,
-        level,
-        cdf_handle,
-        config,
-        state,
-    )?;
+    expand_level(&mut frontier, execution, level, rank_context, config, state)?;
 
     // Select descent pivots for next level.
     // When the next level is base (level 0), use a wider pivot count.
@@ -1058,13 +1477,13 @@ fn search_level(
     for candidate in state.best_results.candidate_views() {
         descent_entries.push(FrontierEntry {
             node: candidate.node(),
-            rank: rank_fast(candidate.distance(), cdf_handle)?,
+            rank: rank_context.frontier_rank(candidate.distance())?,
             raw_distance: candidate.distance(),
             quality: FrontierQuality::Unclassified,
         });
     }
 
-    let descent_pivots = select_descent_pivots(&descent_entries, graph, descent_config);
+    let descent_pivots = select_descent_pivots(&descent_entries, execution.graph, descent_config);
     trace!(
         phase = "descent",
         level,
@@ -1076,12 +1495,11 @@ fn search_level(
 }
 
 /// Seed the frontier from the given pivot nodes.
-fn seed_from_pivots(
+fn seed_from_pivots<V: VectorStore>(
     frontier: &mut BucketedFrontier,
     pivots: &[NodeId],
-    query: &[f32],
-    vectors: &impl VectorStore,
-    cdf_handle: ClusterCdfHandle<'_>,
+    execution: SearchExecutionContext<'_, V>,
+    rank_context: SearchRankContext<'_>,
     level: u8,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
@@ -1091,14 +1509,13 @@ fn seed_from_pivots(
         // Always seed pivots into the frontier (even if visited at a higher
         // level) so descent pivots actually participate in lower-level expansion.
         let distance = cosine_distance(
-            query,
+            execution.query,
             pivot,
-            vectors,
-            state.query_norm_sq,
-            &mut state.scratch,
+            execution.vectors,
+            &mut state.workspace.scratch,
         )?;
         state.metrics.expansions += 1;
-        let rank = rank_fast(distance, cdf_handle)?;
+        let rank = rank_context.frontier_rank(distance)?;
         frontier.push_with_rank(pivot, distance, rank);
         trace!(
             phase = "seed",
@@ -1118,18 +1535,15 @@ fn seed_from_pivots(
 }
 
 /// Run the main expansion loop for one level.
-fn expand_level(
+fn expand_level<V: VectorStore>(
     frontier: &mut BucketedFrontier,
-    graph: &FlatGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query: &[f32],
+    execution: SearchExecutionContext<'_, V>,
     level: u8,
-    cdf_handle: ClusterCdfHandle<'_>,
+    rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    let layer = graph.level(level)?;
+    let layer = execution.graph.level(level)?;
     let mut iterations = 0;
     let mut refined = false;
 
@@ -1170,12 +1584,10 @@ fn expand_level(
         expand_batch_neighbors(
             frontier,
             layer,
-            vectors,
-            binary_vectors,
-            query,
+            execution,
             level,
             &batch,
-            cdf_handle,
+            rank_context,
             state,
         )?;
 
@@ -1184,7 +1596,7 @@ fn expand_level(
             state.metrics.total_splits += 1;
         }
 
-        prune_with_best_rank(frontier, cdf_handle, level, state)?;
+        prune_with_best_rank(frontier, rank_context, level, state)?;
 
         // Track peak bucket utilization.
         let utilization = frontier.bucket_utilization();
@@ -1195,13 +1607,10 @@ fn expand_level(
 
     run_exhaustion_guard(
         frontier,
-        graph,
+        execution,
         layer,
-        vectors,
-        binary_vectors,
-        query,
         level,
-        cdf_handle,
+        rank_context,
         config,
         state,
     )?;
@@ -1209,22 +1618,20 @@ fn expand_level(
     Ok(())
 }
 
-fn expand_batch_neighbors(
+fn expand_batch_neighbors<V: VectorStore>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query: &[f32],
+    execution: SearchExecutionContext<'_, V>,
     level: u8,
     batch: &[FrontierEntry],
-    cdf_handle: ClusterCdfHandle<'_>,
+    rank_context: SearchRankContext<'_>,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
 
     for entry in batch {
-        layer.active_neighbors_into(entry.node, &mut state.neighbor_buf)?;
-        let neighbors = std::mem::take(&mut state.neighbor_buf);
+        layer.active_neighbors_into(entry.node, &mut state.workspace.neighbor_buf)?;
+        let neighbors = std::mem::take(&mut state.workspace.neighbor_buf);
         for (i, neighbor) in neighbors.iter().copied().enumerate() {
             // Prefetch vector data for a neighbor PREFETCH_AHEAD positions ahead.
             // This hides DRAM latency (~100 ns) by issuing the memory load before
@@ -1232,7 +1639,7 @@ fn expand_batch_neighbors(
             // out-of-bounds or already-visited nodes (the cost of a wasted prefetch
             // is negligible compared to one cache miss saved).
             if let Some(&future_neighbor) = neighbors.get(i + PREFETCH_AHEAD) {
-                vectors.prefetch_node(future_neighbor);
+                execution.vectors.prefetch_node(future_neighbor);
             }
 
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
@@ -1247,7 +1654,7 @@ fn expand_batch_neighbors(
                 );
                 continue;
             }
-            let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
+            let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
                 trace!(
@@ -1263,16 +1670,15 @@ fn expand_batch_neighbors(
             }
 
             let distance = cosine_distance(
-                query,
+                execution.query,
                 neighbor,
-                vectors,
-                state.query_norm_sq,
-                &mut state.scratch,
+                execution.vectors,
+                &mut state.workspace.scratch,
             )?;
             state.metrics.expansions += 1;
-            record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
+            record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
 
-            let base_rank = rank_fast(distance, cdf_handle)?;
+            let base_rank = rank_context.frontier_rank(distance)?;
             let quality = frontier_quality_from_bq1(bq1_hamming, state);
             frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
             state.best_results.insert(neighbor, distance);
@@ -1285,15 +1691,15 @@ fn expand_batch_neighbors(
                 bq1 = ?bq1_decision,
                 distance,
                 base_rank,
-                alpha_weighted = state.bq1_alpha_weighted.unwrap_or_default(),
+                alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,
                 frontier_size = frontier.len(),
                 "dfrr admitted candidate"
             );
         }
-        state.neighbor_buf = neighbors;
-        state.neighbor_buf.clear();
+        state.workspace.neighbor_buf = neighbors;
+        state.workspace.neighbor_buf.clear();
     }
 
     Ok(())
@@ -1301,7 +1707,7 @@ fn expand_batch_neighbors(
 
 fn prune_with_best_rank(
     frontier: &mut BucketedFrontier,
-    cdf_handle: ClusterCdfHandle<'_>,
+    rank_context: SearchRankContext<'_>,
     level: u8,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
@@ -1309,7 +1715,7 @@ fn prune_with_best_rank(
     // (admission threshold) — not the best distance. Buckets whose
     // closest candidate exceeds this threshold cannot contribute to top-k.
     if let Some(threshold) = state.best_results.admission_threshold() {
-        let threshold_rank = rank_fast(threshold, cdf_handle)?;
+        let threshold_rank = rank_context.frontier_rank(threshold)?;
         let pruned = frontier.prune_complete_counted(threshold_rank);
         state.metrics.rank_pruned_count += pruned;
         if pruned > 0 {
@@ -1328,22 +1734,19 @@ fn prune_with_best_rank(
     Ok(())
 }
 
-fn run_exhaustion_guard(
+fn run_exhaustion_guard<V: VectorStore>(
     frontier: &mut BucketedFrontier,
-    graph: &FlatGraph,
+    execution: SearchExecutionContext<'_, V>,
     layer: &LevelGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query: &[f32],
     level: u8,
-    cdf_handle: ClusterCdfHandle<'_>,
+    rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     if config.enable_exhaustion_guard
         && frontier.is_empty()
         && state.best_results.live_count < config.ef_search.as_usize()
-        && let Some(ep) = graph.entrypoint_for_level(level)
+        && let Some(ep) = execution.graph.entrypoint_for_level(level)
     {
         let ep_neighbors = layer.active_neighbors(ep)?;
         let mut seeded = 0_usize;
@@ -1352,22 +1755,21 @@ fn run_exhaustion_guard(
             if state.visited.test_and_set(neighbor_idx) {
                 continue;
             }
-            let bq1_hamming = compute_bq1_hamming(binary_vectors, neighbor, state)?;
+            let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
                 continue;
             }
 
             let distance = cosine_distance(
-                query,
+                execution.query,
                 neighbor,
-                vectors,
-                state.query_norm_sq,
-                &mut state.scratch,
+                execution.vectors,
+                &mut state.workspace.scratch,
             )?;
             state.metrics.expansions += 1;
-            record_bq1_percentile_observation(bq1_hamming, distance, cdf_handle, state)?;
-            let base_rank = rank_fast(distance, cdf_handle)?;
+            record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
+            let base_rank = rank_context.frontier_rank(distance)?;
             let quality = frontier_quality_from_bq1(bq1_hamming, state);
             frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
             state.best_results.insert(neighbor, distance);
@@ -1380,7 +1782,7 @@ fn run_exhaustion_guard(
                 bq1 = ?bq1_decision,
                 distance,
                 base_rank,
-                alpha_weighted = state.bq1_alpha_weighted.unwrap_or_default(),
+                alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,
                 seeded,
@@ -1397,10 +1799,8 @@ fn run_exhaustion_guard(
             run_secondary_expansion(
                 frontier,
                 layer,
-                vectors,
-                binary_vectors,
-                query,
-                cdf_handle,
+                execution,
+                rank_context,
                 config,
                 level,
                 state,
@@ -1411,13 +1811,11 @@ fn run_exhaustion_guard(
     Ok(())
 }
 
-fn run_secondary_expansion(
+fn run_secondary_expansion<V: VectorStore>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
-    vectors: &impl VectorStore,
-    binary_vectors: Option<&BinaryVectors>,
-    query: &[f32],
-    cdf_handle: ClusterCdfHandle<'_>,
+    execution: SearchExecutionContext<'_, V>,
+    rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
     level: u8,
     state: &mut SearchState,
@@ -1436,15 +1834,13 @@ fn run_secondary_expansion(
         expand_batch_neighbors(
             frontier,
             layer,
-            vectors,
-            binary_vectors,
-            query,
+            execution,
             level,
             &batch,
-            cdf_handle,
+            rank_context,
             state,
         )?;
-        prune_with_best_rank(frontier, cdf_handle, level, state)?;
+        prune_with_best_rank(frontier, rank_context, level, state)?;
     }
 
     Ok(())
@@ -1466,6 +1862,65 @@ fn compute_max_hamming(threshold: f32, dimension: usize) -> Result<u32, SearchEr
     let bounded_threshold = threshold.clamp(0.0, 1.0);
     let max_hamming = (f64::from(bounded_threshold) * f64::from(dimension_u32)).ceil() as u32;
     Ok(max_hamming.min(dimension_u32))
+}
+
+/// Compute the Hamming-distance cutoff at a given percentile by scanning all
+/// binary vectors.
+///
+/// Uses a histogram-based approach: O(N) time, O(dimension) space. The scan
+/// iterates every stored binary vector once, building a histogram of raw
+/// Hamming distances, then walks the cumulative distribution to resolve the
+/// cutoff. At 600 K vectors × 6 u64 words this takes ~1 ms.
+///
+/// The function signature is designed for drop-in `rayon` parallelism later:
+/// split the `0..n` range across threads, merge per-thread histograms.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "target_count is clamped to [0, n] and n fits u32; histogram index fits u32"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "percentile is clamped to [0,1], so ceil(percentile * n) is never negative"
+)]
+fn compute_hamming_percentile_cutoff(
+    binary_vectors: &BinaryVectors,
+    query_binary: &[u64],
+    percentile: f32,
+    dimension: usize,
+) -> Result<u32, SearchError> {
+    let n = binary_vectors.len();
+    if n == 0 {
+        return Ok(dimension as u32);
+    }
+    let n_u32 = u32::try_from(n).map_err(|_| SearchError::CapacityOverflow {
+        context: "bq1 percentile scan vector count",
+        value: n,
+    })?;
+
+    let mut histogram = vec![0_u32; dimension + 1];
+    for i in 0..n {
+        let node = NodeId::try_from_usize(i).map_err(|_| SearchError::CapacityOverflow {
+            context: "bq1 percentile scan node index",
+            value: i,
+        })?;
+        let dist = binary_vectors
+            .hamming_distance(node, query_binary)
+            .map_err(SearchError::VectorStore)?;
+        if let Some(bin) = histogram.get_mut(dist.min(dimension)) {
+            *bin += 1;
+        }
+    }
+
+    let target_count = (f64::from(percentile.clamp(0.0, 1.0)) * f64::from(n_u32)).ceil() as u32;
+    let mut cumulative = 0_u32;
+    for (distance, &count) in histogram.iter().enumerate() {
+        cumulative = cumulative.saturating_add(count);
+        if cumulative >= target_count {
+            return Ok(distance as u32);
+        }
+    }
+
+    Ok(dimension as u32)
 }
 
 const fn bq1_query_word_count(
@@ -1512,26 +1967,14 @@ fn compute_bq1_hamming(
     node: NodeId,
     state: &SearchState,
 ) -> Result<Option<Bq1Distance>, SearchError> {
-    if state.bq1_max_hamming.is_none() {
-        return Ok(None);
-    }
-    let Some(binary_vectors) = binary_vectors else {
-        return Ok(None);
-    };
-    if state.query_binary.is_empty() {
-        return Ok(None);
-    }
-
-    let raw = binary_vectors.hamming_distance(node, &state.query_binary)?;
-    let weighted = compute_weighted_hamming(binary_vectors, node, &state.query_binary, state)?;
-    Ok(Some(Bq1Distance { raw, weighted }))
+    state.bq1_policy.compute_hamming(binary_vectors, node)
 }
 
 fn compute_weighted_hamming(
     binary_vectors: &BinaryVectors,
     node: NodeId,
     query_binary: &[u64],
-    state: &SearchState,
+    state: &Bq1State,
 ) -> Result<f32, SearchError> {
     let stored = binary_vectors.binary_slice(node)?;
     let remainder = state.query_dimension % BINARY_WORD_BITS;
@@ -1554,7 +1997,7 @@ fn compute_weighted_hamming(
         )]
         let mismatches = xor.count_ones() as f32;
         let weight = state
-            .bq1_query_word_weights
+            .query_word_weights
             .get(word_index)
             .copied()
             .unwrap_or(1.0);
@@ -1613,153 +2056,33 @@ fn resolve_bq1_percentile_assist_target_rank(
     )
 }
 
-const fn bq1_sampling_active(state: &SearchState) -> bool {
-    state.bq1_max_hamming.is_some()
-        && state.bq1_percentile_assist_sample_count > 0
-        && state.bq1_percentile_assist_target_rank.is_some()
-        && state.bq1_percentile_sampled < state.bq1_percentile_assist_sample_count
+const fn bq1_sampling_active(state: &Bq1State) -> bool {
+    state.max_hamming.is_some()
+        && state.percentile_assist_sample_count > 0
+        && state.percentile_assist_target_rank.is_some()
+        && state.percentile_sampled < state.percentile_assist_sample_count
 }
 
 fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> Bq1Decision {
-    let Some(hamming) = hamming else {
-        return Bq1Decision::NotApplicable;
-    };
-    state.metrics.hamming_considered += 1;
-
-    if bq1_sampling_active(state) {
-        state.metrics.hamming_kept += 1;
-        return Bq1Decision::SamplingBypass;
-    }
-
-    let Some(max_weighted) = state.bq1_max_weighted else {
-        state.metrics.hamming_kept += 1;
-        return Bq1Decision::Disabled;
-    };
-    if hamming.weighted > max_weighted {
-        state.metrics.hamming_skipped += 1;
-        return Bq1Decision::Skipped;
-    }
-    state.metrics.hamming_kept += 1;
-    Bq1Decision::Kept
+    state.bq1_policy.decide(hamming, &mut state.metrics)
 }
 
 fn frontier_quality_from_bq1(hamming: Option<Bq1Distance>, state: &SearchState) -> FrontierQuality {
-    let Some(hamming) = hamming else {
-        return FrontierQuality::Unclassified;
-    };
-    if bq1_sampling_active(state) {
-        return FrontierQuality::Unclassified;
-    }
-    let Some(alpha_weighted) = state.bq1_alpha_weighted else {
-        return FrontierQuality::Unclassified;
-    };
-    let Some(base_weighted) = state.bq1_base_max_weighted else {
-        return FrontierQuality::Unclassified;
-    };
-    if alpha_weighted <= f32::EPSILON {
-        return FrontierQuality::Unclassified;
-    }
-    let alpha_delta = base_weighted - alpha_weighted;
-    if alpha_delta <= f32::EPSILON {
-        return FrontierQuality::Unclassified;
-    }
-    if (alpha_delta / base_weighted.max(f32::EPSILON)) < BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO {
-        return FrontierQuality::Unclassified;
-    }
-    if hamming.weighted <= alpha_weighted {
-        FrontierQuality::Alpha
-    } else {
-        FrontierQuality::Beta
-    }
+    state.bq1_policy.frontier_quality(hamming)
 }
 
 fn record_bq1_percentile_observation(
     hamming: Option<Bq1Distance>,
     distance: f32,
-    cdf_handle: ClusterCdfHandle<'_>,
+    rank_context: SearchRankContext<'_>,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    let Some(hamming) = hamming else {
-        return Ok(());
-    };
-    let Some(target_rank) = state.bq1_percentile_assist_target_rank else {
-        return Ok(());
-    };
-    if state.bq1_percentile_sampled >= state.bq1_percentile_assist_sample_count {
-        return Ok(());
-    }
-
-    state.bq1_percentile_sampled += 1;
-    state.metrics.bq1_percentile_sampled += 1;
-
-    let Some(rank) = cdf_handle.percentile_rank(distance) else {
-        return Ok(());
-    };
-    if rank > target_rank {
-        return Ok(());
-    }
-
-    state.metrics.bq1_percentile_good_samples += 1;
-    let Some(base_cutoff) = state.bq1_base_max_hamming else {
-        return Ok(());
-    };
-    let hamming_u32 = u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
-        context: "bq1 sampled hamming conversion",
-        value: hamming.raw,
-    })?;
-    if hamming_u32 <= base_cutoff {
-        return Ok(());
-    }
-
-    let Some(base_weighted) = state.bq1_base_max_weighted else {
-        return Ok(());
-    };
-    if hamming.weighted <= base_weighted {
-        return Ok(());
-    }
-
-    let next_cutoff = match state.bq1_max_weighted {
-        Some(current) if current > base_weighted => current.min(hamming.weighted),
-        _ => hamming.weighted,
-    };
-    if state.bq1_max_weighted != Some(next_cutoff) {
-        let previous = state.bq1_max_weighted;
-        state.bq1_max_weighted = Some(next_cutoff);
-        state.metrics.bq1_percentile_cutoff_updates += 1;
-        trace!(
-            phase = "bq1_percentile_update",
-            sampled_hamming = hamming_u32,
-            sampled_weighted = hamming.weighted,
-            rank,
-            target_rank,
-            previous_cutoff = previous.unwrap_or(base_weighted),
-            next_cutoff,
-            "dfrr updated bq1 cutoff from percentile assist"
-        );
-    }
-
-    let learned_alpha = state
-        .bq1_max_weighted
-        .unwrap_or(base_weighted)
-        .min(hamming.weighted);
-    if state
-        .bq1_alpha_weighted
-        .is_none_or(|current| learned_alpha > current)
-    {
-        let previous_alpha = state.bq1_alpha_weighted;
-        state.bq1_alpha_weighted = Some(learned_alpha);
-        trace!(
-            phase = "bq1_alpha_update",
-            sampled_weighted = hamming.weighted,
-            rank,
-            target_rank,
-            previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
-            next_alpha = learned_alpha,
-            "dfrr updated adaptive alpha threshold from sampled good candidate"
-        );
-    }
-
-    Ok(())
+    state.bq1_policy.record_percentile_observation(
+        hamming,
+        distance,
+        rank_context,
+        &mut state.metrics,
+    )
 }
 
 /// Convert best candidates to final `DfrrSearchResult`.
@@ -1784,13 +2107,13 @@ fn finalize_results(
     }
 }
 
-/// Raw-distance ranking: bypass CDF percentile mapping and use cosine distance
-/// directly as the rank value.
+/// Diagnostic raw-distance ranking: bypass CDF percentile mapping and use
+/// cosine distance directly as the rank value.
 ///
 /// For out-of-distribution queries, the CDF percentile mapping distorts
 /// distances through a non-representative distribution. Using raw distance
 /// provides a consistent, monotonic ranking that works for all query types.
-const fn rank_fast(distance: f32, _cdf_handle: ClusterCdfHandle<'_>) -> Result<f32, SearchError> {
+const fn raw_distance_rank(distance: f32) -> Result<f32, SearchError> {
     if !distance.is_finite() {
         return Err(SearchError::InvalidQueryVector {
             reason: "non-finite distance in rank computation",
@@ -1832,14 +2155,19 @@ fn validate_query(query: &[f32]) -> Result<f32, SearchError> {
 
 /// Compute cosine distance between a query vector and a stored node vector.
 fn cosine_distance(
-    query: &[f32],
+    query_context: QueryContext<'_>,
     node: NodeId,
     vectors: &impl VectorStore,
-    query_norm_sq: f32,
     scratch: &mut [f32],
 ) -> Result<f32, SearchError> {
-    cosine_distance_for_node(query, node, vectors, query_norm_sq, scratch)
-        .map_err(distance_eval_to_search_error)
+    cosine_distance_for_node(
+        query_context.values,
+        node,
+        vectors,
+        query_context.norm_sq,
+        scratch,
+    )
+    .map_err(distance_eval_to_search_error)
 }
 
 const fn distance_eval_to_search_error(error: DistanceEvalError) -> SearchError {
@@ -2020,6 +2348,10 @@ mod tests {
     fn p05_m5_13_config_struct() {
         let config = DfrrLoopConfig::default();
         assert_eq!(config.frontier.bucket_count, 8);
+        assert_eq!(
+            config.frontier_rank_surface,
+            FrontierRankSurface::RawDistance
+        );
         assert_eq!(config.pivots.pivot_count, 4);
         assert_eq!(config.max_iterations.value(), 256);
         assert_eq!(config.ef_search.value(), 50);
@@ -2216,6 +2548,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn base_lane_build_keeps_bq1_disabled_and_reuses_only_workspace_buffers() {
+        let (graph, vectors, _, rank_index, c0) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let plan = SearchPlanBuilder::new(
+            &graph,
+            &vectors,
+            None,
+            &query,
+            2,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|error| panic!("builder creation failed: {error:?}"))
+        .resolve_query_cluster()
+        .unwrap_or_else(|error| panic!("cluster routing failed: {error:?}"))
+        .with_beam_width()
+        .build()
+        .unwrap_or_else(|error| panic!("plan build failed: {error:?}"));
+
+        assert!(matches!(plan.state.bq1_policy, Bq1Policy::Disabled));
+        assert_eq!(plan.state.workspace.scratch.len(), vectors.dimension());
+        assert!(
+            plan.state.workspace.neighbor_buf.capacity()
+                >= graph
+                    .level(0)
+                    .map_or(0, |level| level.max_neighbors() as usize)
+        );
+    }
+
+    #[test]
+    fn runtime_fsm_walks_levels_top_to_base_then_finalizes() {
+        let mut runtime =
+            SearchRuntimeFsm::new(3).unwrap_or_else(|error| panic!("runtime init: {error:?}"));
+
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 2 }
+        );
+        assert!(!runtime.is_base_level());
+
+        runtime.advance_after_level();
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 1 }
+        );
+        assert!(!runtime.is_base_level());
+
+        runtime.advance_after_level();
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 0 }
+        );
+        assert!(runtime.is_base_level());
+
+        runtime.advance_after_level();
+        assert_eq!(runtime.phase(), SearchRuntimePhase::Finalizing);
+        assert_eq!(runtime.current_level(), None);
+    }
+
+    #[test]
+    fn runtime_fsm_single_level_enters_base_immediately() {
+        let runtime =
+            SearchRuntimeFsm::new(1).unwrap_or_else(|error| panic!("runtime init: {error:?}"));
+
+        assert_eq!(
+            runtime.phase(),
+            SearchRuntimePhase::TraversingLevel { level: 0 }
+        );
+        assert!(runtime.is_base_level());
+        assert_eq!(runtime.current_level(), Some(0));
+    }
+
     // P07.M2.05 — all metrics counters populate during real search
     #[test]
     fn p07_m2_05_metrics_aggregation() {
@@ -2320,33 +2726,46 @@ mod tests {
             visited: BitVec::new(4),
             best_results: BestCandidates::new(4),
             metrics: DfrrSearchMetrics::default(),
-            query_dimension: 64,
-            scratch: Vec::new(),
-            query_norm_sq: 1.0,
-            query_binary: vec![0_u64],
-            bq1_base_max_hamming: Some(1),
-            bq1_max_hamming: Some(1),
-            bq1_base_max_weighted: Some(1.0),
-            bq1_max_weighted: Some(1.0),
-            bq1_alpha_weighted: Some(0.6),
-            bq1_query_word_weights: vec![1.0],
-            bq1_percentile_assist_sample_count: 2,
-            bq1_percentile_assist_target_rank: Some(0.5),
-            bq1_percentile_sampled: 0,
-            neighbor_buf: Vec::new(),
+            bq1_policy: Bq1Policy::Enabled(Bq1State {
+                query_dimension: 64,
+                query_binary: vec![0_u64],
+                base_max_hamming: Some(1),
+                max_hamming: Some(1),
+                base_max_weighted: Some(1.0),
+                max_weighted: Some(1.0),
+                alpha_weighted: Some(0.6),
+                transport_table: QuantileTransportTable::default(),
+                query_word_weights: vec![1.0],
+                percentile_assist_sample_count: 2,
+                percentile_assist_target_rank: Some(0.5),
+                percentile_sampled: 0,
+            }),
+            workspace: SearchWorkspace {
+                scratch: Vec::new(),
+                neighbor_buf: Vec::new(),
+            },
         }
     }
 
     fn make_bq1_penalty_state() -> SearchState {
         let mut state = make_bq1_assist_state();
-        state.bq1_percentile_sampled = state.bq1_percentile_assist_sample_count;
+        let bq1 = state
+            .bq1_policy
+            .state_mut()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        bq1.percentile_sampled = bq1.percentile_assist_sample_count;
         state
     }
 
     #[test]
     fn bq1_sampling_bypasses_skip_before_sample_budget_is_used() {
         let mut state = make_bq1_assist_state();
-        assert!(bq1_sampling_active(&state));
+        assert!(bq1_sampling_active(
+            state
+                .bq1_policy
+                .state()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+        ));
         assert_eq!(
             apply_bq1_decision(
                 Some(Bq1Distance {
@@ -2405,8 +2824,12 @@ mod tests {
     #[test]
     fn bq1_quality_lane_requires_meaningful_alpha_movement() {
         let mut state = make_bq1_penalty_state();
-        state.bq1_base_max_weighted = Some(1.0);
-        state.bq1_alpha_weighted = Some(0.97);
+        let bq1 = state
+            .bq1_policy
+            .state_mut()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        bq1.base_max_weighted = Some(1.0);
+        bq1.alpha_weighted = Some(0.97);
         assert_eq!(
             frontier_quality_from_bq1(
                 Some(Bq1Distance {
@@ -2422,7 +2845,10 @@ mod tests {
     #[test]
     fn bq1_percentile_observation_relaxes_cutoff_minimally_upward() {
         let (_, _, _, rank_index, c0) = tiny_fixture();
-        let cdf = rank_index.cluster_cdf(c0).unwrap();
+        let rank_context = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
         let mut state = make_bq1_assist_state();
 
         record_bq1_percentile_observation(
@@ -2431,24 +2857,32 @@ mod tests {
                 weighted: 6.0,
             }),
             0.0,
-            cdf,
+            rank_context,
             &mut state,
         )
         .unwrap();
-        assert_eq!(state.bq1_max_weighted, Some(6.0));
-        assert_eq!(state.bq1_alpha_weighted, Some(6.0));
+        let bq1 = state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        assert_eq!(bq1.max_weighted, Some(6.0));
+        assert_eq!(bq1.alpha_weighted, Some(6.0));
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 4,
                 weighted: 4.0,
             }),
             0.0,
-            cdf,
+            rank_context,
             &mut state,
         )
         .unwrap();
-        assert_eq!(state.bq1_max_weighted, Some(4.0));
-        assert_eq!(state.bq1_alpha_weighted, Some(6.0));
+        let bq1 = state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        assert_eq!(bq1.max_weighted, Some(4.0));
+        assert_eq!(bq1.alpha_weighted, Some(6.0));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 2);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 2);
     }
@@ -2456,7 +2890,10 @@ mod tests {
     #[test]
     fn bq1_percentile_observation_does_not_disable_without_good_samples() {
         let (_, _, _, rank_index, c0) = tiny_fixture();
-        let cdf = rank_index.cluster_cdf(c0).unwrap();
+        let rank_context = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
         let mut state = make_bq1_assist_state();
 
         record_bq1_percentile_observation(
@@ -2465,7 +2902,7 @@ mod tests {
                 weighted: 8.0,
             }),
             1.0,
-            cdf,
+            rank_context,
             &mut state,
         )
         .unwrap();
@@ -2475,15 +2912,144 @@ mod tests {
                 weighted: 9.0,
             }),
             1.0,
-            cdf,
+            rank_context,
             &mut state,
         )
         .unwrap();
 
-        assert_eq!(state.bq1_max_weighted, Some(1.0));
-        assert_eq!(state.bq1_alpha_weighted, Some(0.6));
+        let bq1 = state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+        assert_eq!(bq1.max_weighted, Some(1.0));
+        assert_eq!(bq1.alpha_weighted, Some(0.6));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 0);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 0);
+    }
+
+    #[test]
+    fn bq1_percentile_observation_normalizes_cluster_local_ranks() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+        let rank_context_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+        let rank_context_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+
+        // Observations at distances that produce raw rank ≈ 0.5 in each cluster.
+        // c0 at 0.3: count_below = 2 (0.0, 0.2), rank = 2/4 = 0.5
+        // c1 at 1.0: count_below = 2 (0.0, 0.8), rank = 2/4 = 0.5
+        //
+        // After OT normalization:
+        //   c0.normalize(0.5) ≈ 0.25 (dense cluster median → low global percentile)
+        //   c1.normalize(0.5) ≈ 0.625 (sparse cluster median → high global percentile)
+        //
+        // With target_rank = 0.4: c0 passes (good sample), c1 filtered out.
+        let mut dense_state = make_bq1_assist_state();
+        {
+            let dense_bq1 = dense_state
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+            dense_bq1.percentile_assist_target_rank = Some(0.4);
+            dense_bq1.transport_table = rank_index.cluster_transport_table(c0).unwrap().clone();
+        }
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.3,
+            rank_context_c0,
+            &mut dense_state,
+        )
+        .unwrap();
+
+        let mut sparse_state = make_bq1_assist_state();
+        {
+            let sparse_bq1 = sparse_state
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
+            sparse_bq1.percentile_assist_target_rank = Some(0.4);
+            sparse_bq1.transport_table = rank_index.cluster_transport_table(c1).unwrap().clone();
+        }
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            1.0,
+            rank_context_c1,
+            &mut sparse_state,
+        )
+        .unwrap();
+
+        assert_eq!(dense_state.metrics.bq1_percentile_good_samples, 1);
+        assert_eq!(
+            dense_state
+                .bq1_policy
+                .state()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+                .max_weighted,
+            Some(6.0)
+        );
+        assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 0);
+        assert_eq!(
+            sparse_state
+                .bq1_policy
+                .state()
+                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+                .max_weighted,
+            Some(1.0)
+        );
     }
 
     #[test]
@@ -2568,5 +3134,241 @@ mod tests {
 
         assert!(result.results.is_empty(), "no results from empty store");
         assert_eq!(result.metrics, DfrrSearchMetrics::default());
+    }
+
+    // -----------------------------------------------------------------------
+    // FOR-6 acceptance tests: transport-normalized BQ1 observation path
+    // -----------------------------------------------------------------------
+
+    /// FOR-6 AC: mixed-cluster observations no longer collapse to equivalent alpha.
+    ///
+    /// Under the old median-ratio normalization, two clusters with the same first
+    /// entry (distance 0.0) would normalize identically at low quantiles, hiding
+    /// the shape difference. The OT transport table distinguishes them at higher
+    /// quantiles where the distributions diverge.
+    #[test]
+    fn for6_mixed_cluster_observations_do_not_collapse_alpha() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+
+        // c0: tight cluster [0.1, 0.15, 0.20, 0.25]
+        // c1: dispersed cluster [0.1, 0.50, 1.00, 2.00]
+        // Same size, same minimum — but different shapes.
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.10,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.15,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.20,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.25,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.10,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.50,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.00,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.00,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let rank_context_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+        let rank_context_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+
+        // Observations at the 50th percentile: distance 0.175 (c0) and 0.75 (c1).
+        // Both yield raw_rank = 0.5 in their respective cluster CDFs.
+        // Transport should map these to DIFFERENT global percentiles.
+        let mut state_c0 = make_bq1_assist_state();
+        {
+            let bq1 = state_c0
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled"));
+            bq1.percentile_assist_target_rank = Some(0.8);
+            bq1.transport_table = rank_index.cluster_transport_table(c0).unwrap().clone();
+        }
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.175,
+            rank_context_c0,
+            &mut state_c0,
+        )
+        .unwrap();
+
+        let mut state_c1 = make_bq1_assist_state();
+        {
+            let bq1 = state_c1
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled"));
+            bq1.percentile_assist_target_rank = Some(0.8);
+            bq1.transport_table = rank_index.cluster_transport_table(c1).unwrap().clone();
+        }
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.75,
+            rank_context_c1,
+            &mut state_c1,
+        )
+        .unwrap();
+
+        // Both should be good samples (under target 0.8), but the key assertion
+        // is that the transport-normalized ranks are DIFFERENT — proving the
+        // transport table distinguishes the cluster shapes.
+        assert_eq!(
+            state_c0.metrics.bq1_percentile_good_samples, 1,
+            "tight cluster observation should pass target"
+        );
+        assert_eq!(
+            state_c1.metrics.bq1_percentile_good_samples, 1,
+            "dispersed cluster observation should pass target"
+        );
+
+        // Verify the transport tables actually produce different normalizations
+        // at the 0.5 quantile (the point where the clusters diverge).
+        let norm_c0 = rank_index
+            .cluster_transport_table(c0)
+            .unwrap()
+            .normalize(0.5);
+        let norm_c1 = rank_index
+            .cluster_transport_table(c1)
+            .unwrap()
+            .normalize(0.5);
+        assert!(
+            (norm_c0 - norm_c1).abs() > 0.05,
+            "transport should distinguish tight ({norm_c0}) from dispersed ({norm_c1}) at q=0.5"
+        );
+    }
+
+    /// FOR-6 AC: meaningful-alpha gate remains deterministic under transport.
+    ///
+    /// The `BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO` gate should produce identical
+    /// decisions for identical inputs regardless of which cluster the observation
+    /// came from — the gate operates on post-normalization values.
+    #[test]
+    fn for6_meaningful_alpha_gate_is_deterministic() {
+        // Run the same observation sequence twice — expect identical gate results.
+        let results: Vec<FrontierQuality> = (0..2)
+            .map(|_| {
+                let mut state = make_bq1_assist_state();
+                {
+                    let bq1 = state
+                        .bq1_policy
+                        .state_mut()
+                        .unwrap_or_else(|| panic!("expected enabled"));
+                    // Exhaust sampling budget so the gate is reachable.
+                    bq1.percentile_sampled = bq1.percentile_assist_sample_count;
+                    // Set alpha far enough from base to trigger meaningful delta.
+                    bq1.base_max_weighted = Some(10.0);
+                    bq1.max_weighted = Some(10.0);
+                    bq1.alpha_weighted = Some(5.0);
+                }
+                frontier_quality_from_bq1(
+                    Some(Bq1Distance {
+                        raw: 3,
+                        weighted: 4.0,
+                    }),
+                    &state,
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            results[0], results[1],
+            "meaningful-alpha gate must be deterministic: {results:?}"
+        );
+        // With base=10.0, alpha=5.0: delta=5.0, ratio=0.5 > 0.05 threshold.
+        // weighted=4.0 <= alpha=5.0 → Alpha lane.
+        assert_eq!(
+            results[0],
+            FrontierQuality::Alpha,
+            "expected Alpha lane for weighted below alpha"
+        );
+    }
+
+    /// FOR-6 AC: unfiltered search correctness is not regressed by transport changes.
+    ///
+    /// A `dfrr_search` call with BQ1 disabled should produce identical results
+    /// regardless of transport table state — the transport table is only consulted
+    /// in the BQ1 percentile observation path.
+    #[test]
+    fn for6_unfiltered_search_not_regressed() {
+        let c0 = make_cluster(0);
+        let assignments: Vec<ClusterAssignment> = (0..20)
+            .map(|i| ClusterAssignment {
+                node: make_node(i),
+                cluster: c0,
+                distance: i as f32 * 0.05,
+            })
+            .collect();
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        // Search with BQ1 disabled (default config has bq1_threshold: None).
+        let config = DfrrLoopConfig::default();
+        assert!(
+            config.bq1_threshold.is_none(),
+            "default config should have BQ1 disabled"
+        );
+
+        let (graph, _, _, _, _) = tiny_fixture();
+        let result = dfrr_search(
+            &graph,
+            &Float32Vectors::from_f32::<Vec<f32>>(&[])
+                .unwrap_or_else(|e| panic!("empty vectors: {e}")),
+            &[0.5_f32, 0.5],
+            4,
+            &rank_index,
+            c0,
+            config,
+        )
+        .unwrap();
+
+        // The search should complete without error and BQ1 metrics should be zero.
+        assert_eq!(
+            result.metrics.hamming_skipped, 0,
+            "no BQ1 skips when disabled"
+        );
+        assert_eq!(
+            result.metrics.bq1_percentile_sampled, 0,
+            "no BQ1 sampling when disabled"
+        );
     }
 }

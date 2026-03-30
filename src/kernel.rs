@@ -23,10 +23,13 @@ use semantic_code_vector::{
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
 use std::time::Duration;
 use tracing::instrument;
 
 pub use crate::config::DfrrKernelConfig;
+
+const DEFERRED_PERSIST_MAX_IN_FLIGHT: usize = 2;
 
 /// Lazily-initialized DFRR state built from a `VectorIndex`.
 #[derive(Debug)]
@@ -51,6 +54,7 @@ pub struct DfrrKernel {
     config_fingerprint: DfrrReadyStateConfigFingerprint,
     entries: RwLock<HashMap<KernelStateKey, Arc<ReadyEntry>>>,
     bindings: RwLock<HashMap<VectorIndexStateKey, WarmBinding>>,
+    deferred_persist: DeferredPersistRuntime,
     /// Optional snapshot directory retained for explicit warm / error metadata.
     default_snapshot_dir: RwLock<Option<PathBuf>>,
 }
@@ -67,6 +71,10 @@ impl std::fmt::Debug for DfrrKernel {
             .field(
                 "binding_count",
                 &self.bindings.read().map(|guard| guard.len()).ok(),
+            )
+            .field(
+                "deferred_persist",
+                &self.deferred_persist.snapshot_counts().ok(),
             )
             .field(
                 "default_snapshot_dir",
@@ -184,6 +192,447 @@ enum SearchEntryWork {
     Unavailable(&'static str),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DfrrSearchVariant {
+    query_strategy: QueryRankStrategy,
+    loop_config: DfrrLoopConfig,
+}
+
+struct DfrrSearchVariantFactory;
+
+impl DfrrSearchVariantFactory {
+    const fn from_ready_state(
+        state: &DfrrReadyState,
+        loop_config: DfrrLoopConfig,
+    ) -> DfrrSearchVariant {
+        DfrrSearchVariant {
+            query_strategy: state.query_strategy,
+            loop_config,
+        }
+    }
+
+    const fn from_kernel_defaults(
+        kernel: &DfrrKernel,
+        state: &DfrrReadyState,
+    ) -> DfrrSearchVariant {
+        Self::from_ready_state(state, kernel.config.loop_config)
+    }
+}
+
+struct DfrrReadyStateCoordinator<'a> {
+    kernel: &'a DfrrKernel,
+}
+
+#[derive(Debug, Clone)]
+struct DeferredPersistRuntime {
+    max_in_flight: usize,
+    state: Arc<DeferredPersistState>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DeferredPersistCounts {
+    in_flight: usize,
+    scheduled: u64,
+    completed: u64,
+    failed: u64,
+    cancelled: u64,
+}
+
+#[derive(Debug)]
+struct DeferredPersistState {
+    counts: Mutex<DeferredPersistCounts>,
+    notify: Condvar,
+}
+
+#[derive(Debug)]
+struct DeferredPersistTask {
+    snapshot_dir: PathBuf,
+    state: Arc<DfrrReadyState>,
+    identity: DfrrStateIdentity,
+}
+
+impl DeferredPersistRuntime {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            max_in_flight: max_in_flight.max(1),
+            state: Arc::new(DeferredPersistState {
+                counts: Mutex::new(DeferredPersistCounts::default()),
+                notify: Condvar::new(),
+            }),
+        }
+    }
+
+    fn schedule(
+        &self,
+        task: DeferredPersistTask,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), ErrorEnvelope> {
+        let Some(cancellation) = cancellation.cloned() else {
+            return self.schedule_uncancellable(task);
+        };
+
+        let mut counts = self
+            .state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))?;
+        while counts.in_flight >= self.max_in_flight {
+            if cancellation.is_cancelled() {
+                counts.cancelled = counts.cancelled.saturating_add(1);
+                return Err(cancelled_ready_state_error("deferred-persist-wait"));
+            }
+            let (next_counts, _) = self
+                .state
+                .notify
+                .wait_timeout(counts, Duration::from_millis(25))
+                .map_err(|_| kernel_lock_error("deferred_persist_counts_wait"))?;
+            counts = next_counts;
+        }
+        counts.in_flight = counts.in_flight.saturating_add(1);
+        counts.scheduled = counts.scheduled.saturating_add(1);
+        drop(counts);
+
+        let shared = Arc::clone(&self.state);
+        thread::spawn(move || {
+            if cancellation.is_cancelled() {
+                finish_deferred_persist(shared.as_ref(), DeferredPersistOutcome::Cancelled, None);
+                return;
+            }
+
+            let result =
+                crate::snapshot::write_dfrr_state(&task.snapshot_dir, &task.state, &task.identity);
+            match result {
+                Ok(()) => finish_deferred_persist(
+                    shared.as_ref(),
+                    DeferredPersistOutcome::Completed,
+                    Some(task.snapshot_dir),
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        snapshot_dir = %task.snapshot_dir.display(),
+                        %error,
+                        "failed to persist DFRR state on deferred lane (non-fatal)"
+                    );
+                    finish_deferred_persist(
+                        shared.as_ref(),
+                        DeferredPersistOutcome::Failed,
+                        Some(task.snapshot_dir),
+                    );
+                },
+            }
+        });
+        Ok(())
+    }
+
+    fn schedule_uncancellable(&self, task: DeferredPersistTask) -> Result<(), ErrorEnvelope> {
+        let mut counts = self
+            .state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))?;
+        while counts.in_flight >= self.max_in_flight {
+            let (next_counts, _) = self
+                .state
+                .notify
+                .wait_timeout(counts, Duration::from_millis(25))
+                .map_err(|_| kernel_lock_error("deferred_persist_counts_wait"))?;
+            counts = next_counts;
+        }
+        counts.in_flight = counts.in_flight.saturating_add(1);
+        counts.scheduled = counts.scheduled.saturating_add(1);
+        drop(counts);
+
+        let shared = Arc::clone(&self.state);
+        thread::spawn(move || {
+            let result =
+                crate::snapshot::write_dfrr_state(&task.snapshot_dir, &task.state, &task.identity);
+            match result {
+                Ok(()) => finish_deferred_persist(
+                    shared.as_ref(),
+                    DeferredPersistOutcome::Completed,
+                    Some(task.snapshot_dir),
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        snapshot_dir = %task.snapshot_dir.display(),
+                        %error,
+                        "failed to persist DFRR state on deferred lane (non-fatal)"
+                    );
+                    finish_deferred_persist(
+                        shared.as_ref(),
+                        DeferredPersistOutcome::Failed,
+                        Some(task.snapshot_dir),
+                    );
+                },
+            }
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn wait_for_idle(&self) -> Result<(), ErrorEnvelope> {
+        let mut counts = self
+            .state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))?;
+        while counts.in_flight > 0 {
+            let (next_counts, _) = self
+                .state
+                .notify
+                .wait_timeout(counts, Duration::from_millis(25))
+                .map_err(|_| kernel_lock_error("deferred_persist_counts_wait"))?;
+            counts = next_counts;
+        }
+        Ok(())
+    }
+
+    fn snapshot_counts(&self) -> Result<DeferredPersistCounts, ErrorEnvelope> {
+        self.state
+            .counts
+            .lock()
+            .map_err(|_| kernel_lock_error("deferred_persist_counts_lock"))
+            .map(|counts| *counts)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DeferredPersistOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+fn finish_deferred_persist(
+    shared: &DeferredPersistState,
+    outcome: DeferredPersistOutcome,
+    snapshot_dir: Option<PathBuf>,
+) {
+    let Ok(mut counts) = shared.counts.lock() else {
+        return;
+    };
+    counts.in_flight = counts.in_flight.saturating_sub(1);
+    match outcome {
+        DeferredPersistOutcome::Completed => counts.completed = counts.completed.saturating_add(1),
+        DeferredPersistOutcome::Failed => counts.failed = counts.failed.saturating_add(1),
+        DeferredPersistOutcome::Cancelled => counts.cancelled = counts.cancelled.saturating_add(1),
+    }
+    drop(counts);
+    if let Some(snapshot_dir) = snapshot_dir {
+        tracing::info!(
+            snapshot_dir = %snapshot_dir.display(),
+            outcome = ?outcome,
+            "finished deferred DFRR persistence task"
+        );
+    }
+    shared.notify.notify_all();
+}
+
+impl<'a> DfrrReadyStateCoordinator<'a> {
+    const fn new(kernel: &'a DfrrKernel) -> Self {
+        Self { kernel }
+    }
+
+    fn ensure_ready(&self, index: &VectorIndex) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let binding = self.binding_for_search(index)?;
+        self.ensure_search_ready_for(&binding, None)
+    }
+
+    fn binding_for_search(&self, index: &VectorIndex) -> Result<WarmBinding, ErrorEnvelope> {
+        let state_key = index.state_key();
+        if let Ok(guard) = self.kernel.bindings.read()
+            && let Some(binding) = guard.get(&state_key)
+        {
+            return Ok(binding.clone());
+        }
+        Err(missing_search_binding_error(
+            index,
+            self.kernel
+                .default_snapshot_dir
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .as_deref(),
+            self.kernel.config_fingerprint,
+        ))
+    }
+
+    fn register_binding(&self, binding: WarmBinding) -> Result<(), ErrorEnvelope> {
+        self.kernel
+            .bindings
+            .write()
+            .map_err(|_| kernel_lock_error("bindings_write"))?
+            .insert(binding.index_state, binding);
+        Ok(())
+    }
+
+    fn promote_binding(&self, binding: &WarmBinding) -> Result<(), ErrorEnvelope> {
+        {
+            let mut guard = self
+                .kernel
+                .bindings
+                .write()
+                .map_err(|_| kernel_lock_error("bindings_write"))?;
+            guard.retain(|state_key, existing| {
+                existing.ready_key.collection_identity.as_ref()
+                    != binding.ready_key.collection_identity.as_ref()
+                    || *state_key == binding.index_state
+            });
+            guard.insert(binding.index_state, binding.clone());
+        }
+        self.kernel
+            .entries
+            .write()
+            .map_err(|_| kernel_lock_error("entries_write"))?
+            .retain(|key, _| {
+                key.collection_identity.as_ref() != binding.ready_key.collection_identity.as_ref()
+                    || *key == binding.ready_key
+            });
+        Ok(())
+    }
+
+    fn entry_for_key(&self, key: &KernelStateKey) -> Result<Arc<ReadyEntry>, ErrorEnvelope> {
+        let mut guard = self
+            .kernel
+            .entries
+            .write()
+            .map_err(|_| kernel_lock_error("entries_write"))?;
+        Ok(Arc::clone(
+            guard
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(ReadyEntry::new())),
+        ))
+    }
+
+    fn ensure_search_ready_for(
+        &self,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let entry = self.entry_for_key(&binding.ready_key)?;
+
+        loop {
+            match DfrrKernel::inspect_entry_for_search(&entry)? {
+                SearchEntryWork::Ready(state) => return Ok(state),
+                SearchEntryWork::Wait => DfrrKernel::wait_for_ready_state(&entry, cancellation)?,
+                SearchEntryWork::Missing => return Err(missing_ready_state_error(binding)),
+                SearchEntryWork::Unavailable(state) => {
+                    return Err(unavailable_ready_state_error(binding, state));
+                },
+            }
+        }
+    }
+
+    fn ensure_warm_ready_for(
+        &self,
+        index: &VectorIndex,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let entry = self.entry_for_key(&binding.ready_key)?;
+
+        loop {
+            if binding.snapshot_dir.is_some() {
+                let work = DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
+                self.register_binding(binding.clone())?;
+                match work {
+                    EntryWork::Ready(state) => return Ok(state),
+                    EntryWork::Wait => {
+                        DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                        continue;
+                    },
+                    EntryWork::Leader => {},
+                }
+
+                match DfrrKernel::try_restore_ready_state(binding, cancellation) {
+                    Ok(Some(state)) => {
+                        self.publish_ready_state(&entry, binding, &state)?;
+                        return Ok(state);
+                    },
+                    Ok(None) => match DfrrKernel::promote_restore_to_building(&entry)? {
+                        EntryWork::Ready(state) => return Ok(state),
+                        EntryWork::Wait => {
+                            DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                            continue;
+                        },
+                        EntryWork::Leader => {},
+                    },
+                    Err(error) => {
+                        DfrrKernel::publish_error_state(&entry, &error)?;
+                        return Err(error);
+                    },
+                }
+            } else {
+                let work = DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Building)?;
+                self.register_binding(binding.clone())?;
+                match work {
+                    EntryWork::Ready(state) => return Ok(state),
+                    EntryWork::Wait => {
+                        DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                        continue;
+                    },
+                    EntryWork::Leader => {},
+                }
+            }
+
+            match self.build_ready_state(index, binding, cancellation) {
+                Ok(state) => {
+                    self.publish_ready_state(&entry, binding, &state)?;
+                    return Ok(state);
+                },
+                Err(error) => {
+                    DfrrKernel::publish_error_state(&entry, &error)?;
+                    return Err(error);
+                },
+            }
+        }
+    }
+
+    fn publish_ready_state(
+        &self,
+        entry: &ReadyEntry,
+        binding: &WarmBinding,
+        state: &Arc<DfrrReadyState>,
+    ) -> Result<(), ErrorEnvelope> {
+        let mut guard = entry
+            .state
+            .lock()
+            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
+        *guard = EntryState::Ready(Arc::clone(state));
+        drop(guard);
+        entry.notify.notify_all();
+        self.promote_binding(binding)?;
+        Ok(())
+    }
+
+    fn build_ready_state(
+        &self,
+        index: &VectorIndex,
+        binding: &WarmBinding,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let state = Arc::new(build_dfrr_state(index, self.kernel.config, cancellation)?);
+        if binding.allow_persist
+            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
+        {
+            let identity = persisted_identity(binding)?;
+            let task = DeferredPersistTask {
+                snapshot_dir: snapshot_dir.to_path_buf(),
+                state: Arc::clone(&state),
+                identity,
+            };
+            if let Err(error) = self.kernel.deferred_persist.schedule(task, cancellation) {
+                tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
+                    %error,
+                    "failed to schedule deferred DFRR persistence (non-fatal)"
+                );
+            }
+        }
+        Ok(state)
+    }
+}
+
 impl DfrrKernel {
     /// Create a new DFRR kernel with the given configuration.
     #[must_use]
@@ -194,6 +643,7 @@ impl DfrrKernel {
             config_fingerprint,
             entries: RwLock::new(HashMap::new()),
             bindings: RwLock::new(HashMap::new()),
+            deferred_persist: DeferredPersistRuntime::new(DEFERRED_PERSIST_MAX_IN_FLIGHT),
             default_snapshot_dir: RwLock::new(None),
         }
     }
@@ -233,62 +683,9 @@ impl DfrrKernel {
         loop_config: DfrrLoopConfig,
     ) -> semantic_code_shared::Result<VectorSearchOutput> {
         let state = self.ensure_ready(index)?;
-        let search_start = std::time::Instant::now();
-        let result = dfrr_search_with_strategy(
-            &state.graph,
-            &state.vectors,
-            Some(&state.binary_vectors),
-            query,
-            limit,
-            &state.rank_index,
-            state.query_strategy,
-            loop_config,
-        )
-        .map_err(|error| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_search"),
-                format!("DFRR search failed: {error}"),
-                ErrorClass::NonRetriable,
-            )
-        })?;
-        let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
-        let expansions = u64::try_from(result.expansions).map_err(|_| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_expansions_overflow"),
-                "DFRR expansion count overflowed u64",
-                ErrorClass::NonRetriable,
-            )
-            .with_metadata("expansions", result.expansions.to_string())
-        })?;
-
-        let matches = result
-            .results
-            .iter()
-            .filter_map(|sr| {
-                let idx = sr.node.as_u32() as usize;
-                let id = state.node_to_id.get(idx)?;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
-                )]
-                Some(VectorMatch {
-                    id: id.clone(),
-                    score: sr.score as f32,
-                })
-            })
-            .collect();
-
-        let extra = build_extra_metrics(&result.metrics);
-
-        Ok(VectorSearchOutput {
-            matches,
-            stats: KernelSearchStats {
-                expansions: Some(expansions),
-                kernel: VectorKernelKind::Dfrr,
-                extra,
-                kernel_search_duration_ns,
-            },
-        })
+        let variant = DfrrSearchVariantFactory::from_ready_state(&state, loop_config);
+        let (result, elapsed) = Self::execute_search_variant(&state, query, limit, variant)?;
+        build_vector_search_output(&state, &result, elapsed)
     }
 
     /// Ensure the DFRR state is ready for search without triggering a build.
@@ -297,88 +694,17 @@ impl DfrrKernel {
     /// been warmed for this `VectorIndexStateKey`, search fails fast instead of
     /// lazily restoring or building state.
     fn ensure_ready(&self, index: &VectorIndex) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let binding = self.binding_for_search(index)?;
-        self.ensure_search_ready_for(&binding, None)
+        DfrrReadyStateCoordinator::new(self).ensure_ready(index)
     }
 
-    fn binding_for_search(&self, index: &VectorIndex) -> Result<WarmBinding, ErrorEnvelope> {
-        let state_key = index.state_key();
-        if let Ok(guard) = self.bindings.read()
-            && let Some(binding) = guard.get(&state_key)
-        {
-            return Ok(binding.clone());
-        }
-        Err(missing_search_binding_error(
-            index,
-            self.default_snapshot_dir
-                .read()
-                .ok()
-                .and_then(|guard| guard.clone())
-                .as_deref(),
-            self.config_fingerprint,
-        ))
-    }
-
+    #[cfg(test)]
     fn register_binding(&self, binding: WarmBinding) -> Result<(), ErrorEnvelope> {
-        self.bindings
-            .write()
-            .map_err(|_| kernel_lock_error("bindings_write"))?
-            .insert(binding.index_state, binding);
-        Ok(())
+        DfrrReadyStateCoordinator::new(self).register_binding(binding)
     }
 
-    fn promote_binding(&self, binding: &WarmBinding) -> Result<(), ErrorEnvelope> {
-        {
-            let mut guard = self
-                .bindings
-                .write()
-                .map_err(|_| kernel_lock_error("bindings_write"))?;
-            guard.retain(|state_key, existing| {
-                existing.ready_key.collection_identity.as_ref()
-                    != binding.ready_key.collection_identity.as_ref()
-                    || *state_key == binding.index_state
-            });
-            guard.insert(binding.index_state, binding.clone());
-        }
-        self.entries
-            .write()
-            .map_err(|_| kernel_lock_error("entries_write"))?
-            .retain(|key, _| {
-                key.collection_identity.as_ref() != binding.ready_key.collection_identity.as_ref()
-                    || *key == binding.ready_key
-            });
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn entry_for_key(&self, key: &KernelStateKey) -> Result<Arc<ReadyEntry>, ErrorEnvelope> {
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| kernel_lock_error("entries_write"))?;
-        Ok(Arc::clone(
-            guard
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(ReadyEntry::new())),
-        ))
-    }
-
-    fn ensure_search_ready_for(
-        &self,
-        binding: &WarmBinding,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let entry = self.entry_for_key(&binding.ready_key)?;
-
-        loop {
-            match Self::inspect_entry_for_search(&entry)? {
-                SearchEntryWork::Ready(state) => return Ok(state),
-                SearchEntryWork::Wait => Self::wait_for_ready_state(&entry, cancellation)?,
-                SearchEntryWork::Missing => return Err(missing_ready_state_error(binding)),
-                SearchEntryWork::Unavailable(state) => {
-                    return Err(unavailable_ready_state_error(binding, state));
-                },
-            }
-        }
+        DfrrReadyStateCoordinator::new(self).entry_for_key(key)
     }
 
     fn ensure_warm_ready_for(
@@ -387,63 +713,7 @@ impl DfrrKernel {
         binding: &WarmBinding,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let entry = self.entry_for_key(&binding.ready_key)?;
-
-        loop {
-            if binding.snapshot_dir.is_some() {
-                let work = Self::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
-                self.register_binding(binding.clone())?;
-                match work {
-                    EntryWork::Ready(state) => return Ok(state),
-                    EntryWork::Wait => {
-                        Self::wait_for_ready_state(&entry, cancellation)?;
-                        continue;
-                    },
-                    EntryWork::Leader => {},
-                }
-
-                match Self::try_restore_ready_state(binding, cancellation) {
-                    Ok(Some(state)) => {
-                        self.publish_ready_state(&entry, binding, &state)?;
-                        return Ok(state);
-                    },
-                    Ok(None) => match Self::promote_restore_to_building(&entry)? {
-                        EntryWork::Ready(state) => return Ok(state),
-                        EntryWork::Wait => {
-                            Self::wait_for_ready_state(&entry, cancellation)?;
-                            continue;
-                        },
-                        EntryWork::Leader => {},
-                    },
-                    Err(error) => {
-                        Self::publish_error_state(&entry, &error)?;
-                        return Err(error);
-                    },
-                }
-            } else {
-                let work = Self::claim_terminal_phase(&entry, EntryPhase::Building)?;
-                self.register_binding(binding.clone())?;
-                match work {
-                    EntryWork::Ready(state) => return Ok(state),
-                    EntryWork::Wait => {
-                        Self::wait_for_ready_state(&entry, cancellation)?;
-                        continue;
-                    },
-                    EntryWork::Leader => {},
-                }
-            }
-
-            match self.build_ready_state(index, binding, cancellation) {
-                Ok(state) => {
-                    self.publish_ready_state(&entry, binding, &state)?;
-                    return Ok(state);
-                },
-                Err(error) => {
-                    Self::publish_error_state(&entry, &error)?;
-                    return Err(error);
-                },
-            }
-        }
+        DfrrReadyStateCoordinator::new(self).ensure_warm_ready_for(index, binding, cancellation)
     }
 
     fn claim_terminal_phase(
@@ -525,23 +795,6 @@ impl DfrrKernel {
         Ok(())
     }
 
-    fn publish_ready_state(
-        &self,
-        entry: &ReadyEntry,
-        binding: &WarmBinding,
-        state: &Arc<DfrrReadyState>,
-    ) -> Result<(), ErrorEnvelope> {
-        let mut guard = entry
-            .state
-            .lock()
-            .map_err(|_| kernel_lock_error("entry_state_lock"))?;
-        *guard = EntryState::Ready(Arc::clone(state));
-        drop(guard);
-        entry.notify.notify_all();
-        self.promote_binding(binding)?;
-        Ok(())
-    }
-
     fn publish_error_state(entry: &ReadyEntry, error: &ErrorEnvelope) -> Result<(), ErrorEnvelope> {
         let next = if error.is_cancelled() {
             EntryState::Cancelled
@@ -588,26 +841,36 @@ impl DfrrKernel {
         }
     }
 
-    fn build_ready_state(
-        &self,
-        index: &VectorIndex,
-        binding: &WarmBinding,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let state = Arc::new(build_dfrr_state(index, self.config, cancellation)?);
-        if binding.allow_persist
-            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
-        {
-            let identity = persisted_identity(binding)?;
-            if let Err(error) = crate::snapshot::write_dfrr_state(snapshot_dir, &state, &identity) {
-                tracing::warn!(
-                    snapshot_dir = %snapshot_dir.display(),
-                    %error,
-                    "failed to persist DFRR state (non-fatal)"
-                );
-            }
-        }
-        Ok(state)
+    fn execute_search_variant(
+        state: &DfrrReadyState,
+        query: &[f32],
+        limit: usize,
+        variant: DfrrSearchVariant,
+    ) -> semantic_code_shared::Result<(crate::dfrr::search::DfrrSearchResult, Duration)> {
+        let search_start = std::time::Instant::now();
+        let result = dfrr_search_with_strategy(
+            &state.graph,
+            &state.vectors,
+            Some(&state.binary_vectors),
+            query,
+            limit,
+            &state.rank_index,
+            variant.query_strategy,
+            variant.loop_config,
+        )
+        .map_err(|error| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_search"),
+                format!("DFRR search failed: {error}"),
+                ErrorClass::NonRetriable,
+            )
+        })?;
+        Ok((result, search_start.elapsed()))
+    }
+
+    #[cfg(test)]
+    fn wait_for_deferred_persist_idle(&self) -> Result<(), ErrorEnvelope> {
+        self.deferred_persist.wait_for_idle()
     }
 }
 
@@ -672,65 +935,56 @@ impl VectorKernel for DfrrKernel {
         let span = tracing::Span::current();
         span.record("active_records", state.node_to_id.len());
 
-        let search_start = std::time::Instant::now();
-        let result = dfrr_search_with_strategy(
-            &state.graph,
-            &state.vectors,
-            Some(&state.binary_vectors),
-            query,
-            limit,
-            &state.rank_index,
-            state.query_strategy,
-            self.config.loop_config,
-        )
-        .map_err(|error| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_search"),
-                format!("DFRR search failed: {error}"),
-                ErrorClass::NonRetriable,
-            )
-        })?;
-        let kernel_search_duration_ns = u64::try_from(search_start.elapsed().as_nanos()).ok();
-
+        let variant = DfrrSearchVariantFactory::from_kernel_defaults(self, &state);
+        let (result, elapsed) = Self::execute_search_variant(&state, query, limit, variant)?;
         span.record("dfrr.expansions", result.expansions);
-        let expansions = u64::try_from(result.expansions).map_err(|_| {
-            ErrorEnvelope::unexpected(
-                ErrorCode::new("vector", "dfrr_expansions_overflow"),
-                "DFRR expansion count overflowed u64",
-                ErrorClass::NonRetriable,
-            )
-            .with_metadata("expansions", result.expansions.to_string())
-        })?;
-
-        let matches = result
-            .results
-            .iter()
-            .filter_map(|sr| {
-                let idx = sr.node.as_u32() as usize;
-                let id = state.node_to_id.get(idx)?;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
-                )]
-                Some(VectorMatch {
-                    id: id.clone(),
-                    score: sr.score as f32,
-                })
-            })
-            .collect();
-
-        let extra = build_extra_metrics(&result.metrics);
-
-        Ok(VectorSearchOutput {
-            matches,
-            stats: KernelSearchStats {
-                expansions: Some(expansions),
-                kernel: VectorKernelKind::Dfrr,
-                extra,
-                kernel_search_duration_ns,
-            },
-        })
+        build_vector_search_output(&state, &result, elapsed)
     }
+}
+
+fn build_vector_search_output(
+    state: &DfrrReadyState,
+    result: &crate::dfrr::search::DfrrSearchResult,
+    elapsed: Duration,
+) -> semantic_code_shared::Result<VectorSearchOutput> {
+    let kernel_search_duration_ns = u64::try_from(elapsed.as_nanos()).ok();
+    let expansions = u64::try_from(result.expansions).map_err(|_| {
+        ErrorEnvelope::unexpected(
+            ErrorCode::new("vector", "dfrr_expansions_overflow"),
+            "DFRR expansion count overflowed u64",
+            ErrorClass::NonRetriable,
+        )
+        .with_metadata("expansions", result.expansions.to_string())
+    })?;
+
+    let matches = result
+        .results
+        .iter()
+        .filter_map(|sr| {
+            let idx = sr.node.as_u32() as usize;
+            let id = state.node_to_id.get(idx)?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "DFRR scores are cosine similarities in [0,1]; f32 is sufficient"
+            )]
+            Some(VectorMatch {
+                id: id.clone(),
+                score: sr.score as f32,
+            })
+        })
+        .collect();
+
+    let extra = build_extra_metrics(&result.metrics);
+
+    Ok(VectorSearchOutput {
+        matches,
+        stats: KernelSearchStats {
+            expansions: Some(expansions),
+            kernel: VectorKernelKind::Dfrr,
+            extra,
+            kernel_search_duration_ns,
+        },
+    })
 }
 
 fn wait_for_entry_state<'a>(
@@ -988,6 +1242,7 @@ fn build_dfrr_state(
         config.clustering.algorithm,
         config.clustering.balance_constraint,
         cancellation,
+        crate::dfrr::rank::TransportResolution::default(),
     )
     .map_err(map_dfrr_clustering_error)?;
 
@@ -1228,6 +1483,130 @@ mod tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ))
+    }
+
+    #[test]
+    fn search_variant_factory_uses_kernel_defaults_and_override_loop_config()
+    -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let state = empty_dfrr_state(DfrrKernelConfig::default())?;
+        let override_loop = DfrrLoopConfig {
+            max_iterations: crate::dfrr::search::MaxIterations::new_unchecked(7),
+            ..DfrrLoopConfig::default()
+        };
+
+        let default_variant = DfrrSearchVariantFactory::from_kernel_defaults(&kernel, &state);
+        assert_eq!(default_variant.query_strategy, state.query_strategy);
+        assert_eq!(default_variant.loop_config, kernel.config.loop_config);
+
+        let override_variant = DfrrSearchVariantFactory::from_ready_state(&state, override_loop);
+        assert_eq!(override_variant.query_strategy, state.query_strategy);
+        assert_eq!(override_variant.loop_config, override_loop);
+        Ok(())
+    }
+
+    #[test]
+    fn warm_search_does_not_depend_on_deferred_persist_completion()
+    -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let index = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let snapshot_dir = temp_snapshot_dir("deferred-persist-critical-path");
+        std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
+        let context = VectorKernelWarmContext::new(
+            "deferred-persist-critical-path",
+            Some(snapshot_dir.clone()),
+            true,
+        );
+
+        kernel.warm(&index, &context, None)?;
+        let output = kernel.search(&index, &[1.0, 0.0], 1, VectorSearchBackend::F32Hnsw)?;
+        assert_eq!(output.matches[0].id.as_ref(), "doc_a");
+
+        kernel.wait_for_deferred_persist_idle()?;
+        let binding = kernel
+            .bindings
+            .read()
+            .map_err(|_| kernel_lock_error("bindings_read"))?
+            .get(&index.state_key())
+            .cloned()
+            .ok_or_else(|| kernel_lock_error("binding_missing"))?;
+        assert!(crate::snapshot::dfrr_state_exists(
+            &snapshot_dir,
+            binding.ready_key.config_fingerprint
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_persist_runtime_cancels_task_before_write() -> semantic_code_shared::Result<()> {
+        let runtime = DeferredPersistRuntime::new(1);
+        let state = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        let snapshot_dir = temp_snapshot_dir("deferred-persist-cancelled");
+        std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
+        let identity = DfrrStateIdentity {
+            collection_identity: "deferred-persist-cancelled".into(),
+            state_fingerprint: 7,
+            config_fingerprint: DfrrKernelConfig::default().ready_state_config_fingerprint(),
+            node_count: 0,
+            dimension: 0,
+        };
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        runtime.schedule(
+            DeferredPersistTask {
+                snapshot_dir: snapshot_dir.clone(),
+                state,
+                identity: identity.clone(),
+            },
+            Some(&cancellation),
+        )?;
+        runtime.wait_for_idle()?;
+
+        let counts = runtime.snapshot_counts()?;
+        assert_eq!(counts.in_flight, 0);
+        assert_eq!(counts.completed, 0);
+        assert_eq!(counts.cancelled, 1);
+        assert!(!crate::snapshot::dfrr_state_exists(
+            &snapshot_dir,
+            identity.config_fingerprint
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_persist_fan_out_fan_in_tracks_completed_tasks() -> semantic_code_shared::Result<()>
+    {
+        let kernel = Arc::new(DfrrKernel::with_defaults());
+        let index_a = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        let index_b = make_index(&[("doc_x", vec![0.0, 1.0]), ("doc_y", vec![1.0, 0.0])])?;
+        let snapshot_a = temp_snapshot_dir("deferred-persist-fanout-a");
+        let snapshot_b = temp_snapshot_dir("deferred-persist-fanout-b");
+        std::fs::create_dir_all(&snapshot_a).map_err(ErrorEnvelope::from)?;
+        std::fs::create_dir_all(&snapshot_b).map_err(ErrorEnvelope::from)?;
+        let context_a = VectorKernelWarmContext::new("fanout-a", Some(snapshot_a.clone()), true);
+        let context_b = VectorKernelWarmContext::new("fanout-b", Some(snapshot_b.clone()), true);
+
+        let kernel_a = Arc::clone(&kernel);
+        let worker_a = thread::spawn(move || kernel_a.warm(&index_a, &context_a, None));
+        let kernel_b = Arc::clone(&kernel);
+        let worker_b = thread::spawn(move || kernel_b.warm(&index_b, &context_b, None));
+        worker_a
+            .join()
+            .map_err(|_| kernel_lock_error("deferred_fanout_join_a"))??;
+        worker_b
+            .join()
+            .map_err(|_| kernel_lock_error("deferred_fanout_join_b"))??;
+
+        kernel.wait_for_deferred_persist_idle()?;
+        let counts = kernel.deferred_persist.snapshot_counts()?;
+        assert_eq!(counts.in_flight, 0);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(counts.cancelled, 0);
+        assert_eq!(counts.scheduled, counts.completed);
+        assert!(counts.completed >= 2);
+
+        Ok(())
     }
 
     #[test]

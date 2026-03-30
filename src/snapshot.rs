@@ -640,7 +640,16 @@ const RANK_INDEX_FILE_NAME: &str = "rank_index.json";
 const NODE_MAPPING_FILE_NAME: &str = "node_to_id.json";
 
 /// Version for the DFRR state snapshot format.
-const DFRR_STATE_VERSION: u32 = 1;
+const DFRR_STATE_VERSION: u32 = 2;
+
+/// Persisted search-core model used to interpret ready-state metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PersistedSearchCoreModel {
+    /// Shared percentile-guided search core with optional policy overlays.
+    #[default]
+    SharedPercentileCoreV1,
+}
 
 /// Metadata for a persisted DFRR kernel state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +669,9 @@ pub(crate) struct DfrrStateMetadata {
     pub state_fingerprint: u64,
     /// Stable fingerprint of config that affects persisted ready-state shape.
     pub config_fingerprint: DfrrReadyStateConfigFingerprint,
+    /// Persisted search-core model carried by this ready-state metadata.
+    #[serde(default)]
+    pub search_core_model: PersistedSearchCoreModel,
     /// Query-aware routing strategy.
     pub query_strategy: QueryRankStrategy,
     /// `BinaryVectors` dimension.
@@ -794,6 +806,7 @@ pub(crate) fn write_dfrr_state(
         collection_identity: identity.collection_identity.clone(),
         state_fingerprint: identity.state_fingerprint,
         config_fingerprint: identity.config_fingerprint,
+        search_core_model: PersistedSearchCoreModel::SharedPercentileCoreV1,
         query_strategy: state.query_strategy,
         binary_vectors_dimension: bv_dimension,
         binary_vectors_words_per_vector: bv_words,
@@ -1421,6 +1434,13 @@ mod tests {
             cluster_id: clustered.default_cluster,
         };
 
+        let default_cluster = clustered.default_cluster;
+        let original_transport_mid = clustered
+            .rank_index
+            .cluster_transport_table(default_cluster)?
+            .normalize(0.5);
+        let original_global_rank = clustered.rank_index.global_percentile_rank(0.7)?;
+
         let state = DfrrReadyState {
             graph,
             vectors,
@@ -1448,10 +1468,16 @@ mod tests {
         // Load it back.
         let loaded = load_dfrr_state(&v2_dir, &identity, None)?;
         let loaded = loaded.expect("should have loaded persisted state");
+        let meta =
+            load_dfrr_state_metadata(&DfrrStatePaths::new(&v2_dir, identity.config_fingerprint))?;
 
         // Verify all components match.
         assert_eq!(loaded.node_to_id, state.node_to_id);
         assert_eq!(loaded.query_strategy, state.query_strategy);
+        assert_eq!(
+            meta.search_core_model,
+            PersistedSearchCoreModel::SharedPercentileCoreV1
+        );
         assert_eq!(loaded.vectors.dimension(), state.vectors.dimension());
         assert_eq!(loaded.vectors.len(), state.vectors.len());
         assert_eq!(
@@ -1470,8 +1496,97 @@ mod tests {
         // Verify we can query the rank index (CDFs were rebuilt on deser).
         let cluster_count = loaded.rank_index.cluster_count();
         assert!(cluster_count > 0, "rank index should have clusters");
+        assert!(
+            (loaded
+                .rank_index
+                .cluster_transport_table(default_cluster)?
+                .normalize(0.5)
+                - original_transport_mid)
+                .abs()
+                < f32::EPSILON,
+            "transport table should survive snapshot roundtrip"
+        );
+        assert_eq!(
+            loaded.rank_index.global_percentile_rank(0.7)?,
+            original_global_rank
+        );
 
         fs::remove_dir_all(&v2_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dfrr_state_persists_rank_index_deterministically() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors};
+
+        let raw_vectors: Vec<Vec<f32>> = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.7, 0.7, 0.0, 0.0],
+        ];
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(Vec::as_slice).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph_a = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        build_graph(&mut graph_a, &vectors, config)?;
+        let clustered = build_clustered_rank_index(&vectors, 2)?;
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+        let state = DfrrReadyState {
+            graph: graph_a,
+            vectors,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id: (0..raw_vectors.len())
+                .map(|i| format!("node_{i}").into_boxed_str())
+                .collect(),
+        };
+
+        let first_dir = temp_root();
+        let second_dir = temp_root();
+        fs::create_dir_all(&first_dir)?;
+        fs::create_dir_all(&second_dir)?;
+
+        let first_identity = DfrrStateIdentity {
+            collection_identity: "deterministic-rank-a".into(),
+            state_fingerprint: 11,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x111),
+            node_count: 4,
+            dimension: 4,
+        };
+        let second_identity = DfrrStateIdentity {
+            collection_identity: "deterministic-rank-b".into(),
+            state_fingerprint: 12,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x222),
+            node_count: 4,
+            dimension: 4,
+        };
+
+        write_dfrr_state(&first_dir, &state, &first_identity)?;
+        write_dfrr_state(&second_dir, &state, &second_identity)?;
+
+        let first_paths = DfrrStatePaths::new(&first_dir, first_identity.config_fingerprint);
+        let second_paths = DfrrStatePaths::new(&second_dir, second_identity.config_fingerprint);
+        assert_eq!(
+            fs::read(&first_paths.rank_index)?,
+            fs::read(&second_paths.rank_index)?
+        );
+
+        fs::remove_dir_all(&first_dir)?;
+        fs::remove_dir_all(&second_dir)?;
         Ok(())
     }
 
@@ -1499,6 +1614,58 @@ mod tests {
 
         let error = load_dfrr_state(&v2_dir, &identity, Some(&cancellation)).unwrap_err();
         assert!(matches!(error, SnapshotError::Cancelled { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn load_dfrr_state_rebuilds_on_version_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors};
+
+        let raw_vectors: Vec<Vec<f32>> = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(Vec::as_slice).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        let _ = build_graph(&mut graph, &vectors, config)?;
+        let clustered = build_clustered_rank_index(&vectors, 1)?;
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+        let state = DfrrReadyState {
+            graph,
+            vectors,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id: vec!["node_0".into(), "node_1".into()],
+        };
+        let identity = DfrrStateIdentity {
+            collection_identity: "version-mismatch".into(),
+            state_fingerprint: 101,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x909),
+            node_count: 2,
+            dimension: 2,
+        };
+        let v2_dir = temp_root();
+        fs::create_dir_all(&v2_dir)?;
+        write_dfrr_state(&v2_dir, &state, &identity)?;
+
+        let paths = DfrrStatePaths::new(&v2_dir, identity.config_fingerprint);
+        let mut meta = load_dfrr_state_metadata(&paths)?;
+        meta.version = DFRR_STATE_VERSION - 1;
+        fs::write(&paths.meta, serde_json::to_vec_pretty(&meta)?)?;
+
+        assert!(load_dfrr_state(&v2_dir, &identity, None)?.is_none());
+        fs::remove_dir_all(&v2_dir)?;
         Ok(())
     }
 

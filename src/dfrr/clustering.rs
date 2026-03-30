@@ -25,12 +25,14 @@ use crate::build::{DEFAULT_LEVEL_SEED, splitmix64};
 use crate::build_telemetry::StageTelemetry;
 use crate::config::{BalanceConstraint, ClusteringAlgorithm};
 use crate::dfrr::distance::{cosine_distance_from_components, cosine_distance_precomputed};
-use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryCentroid, RankIndex};
+use crate::dfrr::rank::{
+    ClusterAssignment, ClusterId, QueryCentroid, RankIndex, TransportResolution,
+};
 use crate::errors::ClusteringError;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use semantic_code_shared::CancellationToken;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const CLUSTERING_STAGE: &str = "clustering";
 
@@ -46,7 +48,7 @@ const LLOYD_ITERATIONS: usize = 3;
 pub struct ClusteredRankResult {
     /// Fully-built rank index with registered cluster centroids.
     pub rank_index: RankIndex,
-    /// Default cluster (always cluster 0).
+    /// Deterministic default cluster used by static query routing.
     pub default_cluster: ClusterId,
     /// Number of clusters that received at least one node assignment.
     pub effective_cluster_count: usize,
@@ -683,6 +685,21 @@ pub fn build_clustered_rank_index(
     build_clustered_rank_index_with_algorithm(vectors, count, ClusteringAlgorithm::Stride, None)
 }
 
+/// Build a complete stride-based clustered rank index with explicit transport resolution.
+pub fn build_clustered_rank_index_with_resolution(
+    vectors: &impl VectorStore,
+    count: usize,
+    resolution: TransportResolution,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    build_clustered_rank_index_with_algorithm_and_resolution(
+        vectors,
+        count,
+        ClusteringAlgorithm::Stride,
+        None,
+        resolution,
+    )
+}
+
 /// Build a complete clustered rank index using k-means++ with Lloyd's refinement.
 ///
 /// Composes: k-means++ centroid selection → spherical Lloyd's refinement →
@@ -715,12 +732,30 @@ pub fn build_clustered_rank_index_with_algorithm(
     algorithm: ClusteringAlgorithm,
     balance_constraint: Option<BalanceConstraint>,
 ) -> Result<ClusteredRankResult, ClusteringError> {
+    build_clustered_rank_index_with_algorithm_and_resolution(
+        vectors,
+        count,
+        algorithm,
+        balance_constraint,
+        TransportResolution::default(),
+    )
+}
+
+/// Build a clustered rank index using the specified algorithm and transport resolution.
+pub fn build_clustered_rank_index_with_algorithm_and_resolution(
+    vectors: &impl VectorStore,
+    count: usize,
+    algorithm: ClusteringAlgorithm,
+    balance_constraint: Option<BalanceConstraint>,
+    resolution: TransportResolution,
+) -> Result<ClusteredRankResult, ClusteringError> {
     build_clustered_rank_index_with_algorithm_cancellable(
         vectors,
         count,
         algorithm,
         balance_constraint,
         None,
+        resolution,
     )
 }
 
@@ -730,6 +765,7 @@ pub(crate) fn build_clustered_rank_index_with_algorithm_cancellable(
     algorithm: ClusteringAlgorithm,
     balance_constraint: Option<BalanceConstraint>,
     cancellation: Option<&CancellationToken>,
+    resolution: TransportResolution,
 ) -> Result<ClusteredRankResult, ClusteringError> {
     let preparation = prepare_clusters_with_algorithm_cancellable(
         vectors,
@@ -738,7 +774,7 @@ pub(crate) fn build_clustered_rank_index_with_algorithm_cancellable(
         balance_constraint,
         cancellation,
     )?;
-    build_rank_index_from_preparation_cancellable(preparation, cancellation)
+    build_rank_index_from_preparation_cancellable(preparation, cancellation, resolution)
 }
 
 fn prepare_clusters_with_algorithm_cancellable(
@@ -862,7 +898,7 @@ fn build_cluster_preparation_cancellable(
         })
         .collect();
 
-    let default_cluster = ClusterId::new(0)?;
+    let default_cluster = select_default_cluster(&assignments)?;
 
     Ok(ClusterPreparation {
         assignments,
@@ -875,17 +911,18 @@ fn build_cluster_preparation_cancellable(
 fn build_rank_index_from_preparation_cancellable(
     preparation: ClusterPreparation,
     cancellation: Option<&CancellationToken>,
+    resolution: TransportResolution,
 ) -> Result<ClusteredRankResult, ClusteringError> {
-    let mut rank_index = match RankIndex::build_cancellable(&preparation.assignments, cancellation)
-    {
-        Ok(rank_index) => rank_index,
-        Err(crate::errors::RankIndexError::Cancelled { stage }) => {
-            return Err(ClusteringError::Cancelled { stage });
-        },
-        Err(error) => {
-            return Err(ClusteringError::from(error));
-        },
-    };
+    let mut rank_index =
+        match RankIndex::build_cancellable(&preparation.assignments, cancellation, resolution) {
+            Ok(rank_index) => rank_index,
+            Err(crate::errors::RankIndexError::Cancelled { stage }) => {
+                return Err(ClusteringError::Cancelled { stage });
+            },
+            Err(error) => {
+                return Err(ClusteringError::from(error));
+            },
+        };
     rank_index.set_cluster_centroids(preparation.query_centroids)?;
 
     Ok(ClusteredRankResult {
@@ -901,6 +938,30 @@ fn count_effective_clusters(assignments: &[ClusterAssignment]) -> usize {
         .map(|assignment| assignment.cluster)
         .collect::<HashSet<_>>()
         .len()
+}
+
+fn select_default_cluster(assignments: &[ClusterAssignment]) -> Result<ClusterId, ClusteringError> {
+    let mut cluster_sizes: BTreeMap<ClusterId, usize> = BTreeMap::new();
+    for assignment in assignments {
+        *cluster_sizes.entry(assignment.cluster).or_default() += 1;
+    }
+
+    let mut selected: Option<(ClusterId, usize)> = None;
+    for (cluster_id, size) in cluster_sizes {
+        let should_replace = match selected {
+            None => true,
+            Some((best_cluster, best_size)) => {
+                size > best_size || (size == best_size && cluster_id < best_cluster)
+            },
+        };
+        if should_replace {
+            selected = Some((cluster_id, size));
+        }
+    }
+
+    selected
+        .map(|(cluster_id, _)| cluster_id)
+        .ok_or(ClusteringError::EmptyVectorStore)
 }
 
 fn maybe_emit_clustering_heartbeat(
@@ -1105,6 +1166,47 @@ mod tests {
             result.rank_index.centroid_count(),
             result.effective_cluster_count,
             "centroid count should match effective cluster count"
+        );
+    }
+
+    #[test]
+    fn default_cluster_prefers_largest_assignment_group_with_stable_tie_break() {
+        let c0 = ClusterId::new(0).unwrap_or_else(|error| panic!("cluster 0: {error}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|error| panic!("cluster 1: {error}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|error| panic!("cluster 2: {error}"));
+        let assignments = vec![
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|error| panic!("node 0: {error}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|error| panic!("node 1: {error}")),
+                cluster: c1,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|error| panic!("node 2: {error}")),
+                cluster: c1,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(3).unwrap_or_else(|error| panic!("node 3: {error}")),
+                cluster: c2,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(4).unwrap_or_else(|error| panic!("node 4: {error}")),
+                cluster: c2,
+                distance: 0.1,
+            },
+        ];
+
+        let selected =
+            select_default_cluster(&assignments).unwrap_or_else(|error| panic!("select: {error}"));
+        assert_eq!(
+            selected, c1,
+            "tie should prefer the lowest cluster id among the largest groups"
         );
     }
 
@@ -1503,6 +1605,7 @@ mod tests {
             ClusteringAlgorithm::KMeansPlusPlus,
             None,
             Some(&cancellation),
+            TransportResolution::default(),
         )
         .unwrap_err();
         assert!(matches!(error, ClusteringError::Cancelled { .. }));
