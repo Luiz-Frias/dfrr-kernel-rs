@@ -1124,13 +1124,22 @@ fn build_cluster_transport(
 }
 
 /// Inverse CDF: find the distance at a given quantile in `[0.0, 1.0]`.
+///
+/// Must be the algebraic inverse of [`percentile_rank_from_cdf`], which uses
+/// a strict-`<` CDF: `rank = count_strictly_below / total`. The correct
+/// inversion is `order = floor(rank * total) + 1`, not `ceil(rank * total)`.
+///
+/// Example with 4 distances `[0.1, 0.3, 0.5, 0.7]`:
+/// - `percentile_rank(0.5) = 2/4 = 0.5` (0.1 and 0.3 are strictly below)
+/// - `distance_at_quantile(0.5) = order floor(2)+1 = 3 → 0.5` ✓
 fn distance_at_quantile(cdf: &[CdfEntry], quantile: f32) -> Option<f32> {
     let total = cdf.last()?.cumulative_count;
     if total == 0 {
         return None;
     }
-    // quantile is clamped to [0, 1] and total > 0, so the product is non-negative
-    // and bounded by total — safe to convert to usize via ceil.
+    // Invert strict-< rank: order = floor(q * total) + 1.
+    // This lands on the first observation whose cumulative count >= order,
+    // which is the distance that has exactly floor(q*total) values below it.
     #[expect(
         clippy::cast_precision_loss,
         reason = "total is a CDF count — at realistic corpus sizes f64 mantissa is sufficient"
@@ -1139,10 +1148,9 @@ fn distance_at_quantile(cdf: &[CdfEntry], quantile: f32) -> Option<f32> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "product ∈ [0.0, total] after clamp; ceil stays within usize range"
+        reason = "product ∈ [0.0, total] after clamp; floor+1 stays within usize range"
     )]
-    let target_count = product.ceil() as usize;
-    let target_count = target_count.max(1).min(total);
+    let target_count = (product.floor() as usize).saturating_add(1).min(total);
     distance_at_order(cdf, target_count)
 }
 
@@ -1960,5 +1968,55 @@ mod tests {
             (table_single.normalize(1.0) - 1.0).abs() < f32::EPSILON,
             "singleton normalize(1.0) should be 1.0"
         );
+    }
+
+    #[test]
+    fn quantile_inversion_roundtrips_with_strict_lt_rank() {
+        // Regression: distance_at_quantile must be the algebraic inverse of
+        // percentile_rank_from_cdf (strict-<). The old ceil() formula landed
+        // one sample too early, shifting transport mappings downward.
+        let cdf = vec![
+            CdfEntry {
+                distance: 0.1,
+                cumulative_count: 1,
+            },
+            CdfEntry {
+                distance: 0.3,
+                cumulative_count: 2,
+            },
+            CdfEntry {
+                distance: 0.5,
+                cumulative_count: 3,
+            },
+            CdfEntry {
+                distance: 0.7,
+                cumulative_count: 4,
+            },
+        ];
+
+        // Forward: percentile_rank(0.5) = 2/4 = 0.5 (0.1, 0.3 strictly below)
+        let rank = percentile_rank_from_cdf(&cdf, 0.5);
+        assert!(
+            (rank - 0.5).abs() < f32::EPSILON,
+            "forward rank of 0.5 should be 0.5, got {rank}"
+        );
+
+        // Inverse: distance_at_quantile(0.5) should return 0.5 (the 3rd distance)
+        let inv = distance_at_quantile(&cdf, 0.5).unwrap();
+        assert!(
+            (inv - 0.5).abs() < f32::EPSILON,
+            "inverse of rank 0.5 should be distance 0.5, got {inv}"
+        );
+
+        // Full roundtrip for all CDF distances.
+        for entry in &cdf {
+            let r = percentile_rank_from_cdf(&cdf, entry.distance);
+            let d = distance_at_quantile(&cdf, r).unwrap();
+            assert!(
+                (d - entry.distance).abs() < f32::EPSILON,
+                "roundtrip failed: distance {0} → rank {r} → distance {d}",
+                entry.distance
+            );
+        }
     }
 }
