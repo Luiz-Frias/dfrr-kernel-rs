@@ -1064,9 +1064,11 @@ fn build_cluster_transport(
     resolution: TransportResolution,
 ) -> BTreeMap<ClusterId, QuantileTransportTable> {
     let n = resolution.entry_count();
+    let global_max = global_cdf.last().map(|e| e.distance);
     let mut tables = BTreeMap::new();
 
     for (cluster_id, distribution) in clusters {
+        let cluster_max = distribution.cdf.last().map(|e| e.distance);
         let mut entries = Vec::with_capacity(n);
 
         for i in 0..n {
@@ -1083,10 +1085,23 @@ fn build_cluster_transport(
             // F_k⁻¹(q): distance at quantile q in the cluster CDF.
             let distance = distance_at_quantile(&distribution.cdf, cluster_quantile);
 
-            // F_global(d): global percentile of that distance.
-            let global_quantile = distance.map_or(cluster_quantile, |d| {
-                percentile_rank_from_cdf(global_cdf, d)
-            });
+            // At the upper endpoint, the strict-< convention in percentile_rank_from_cdf
+            // prevents reaching 1.0 even when the cluster max >= the global max.
+            // Fix: when this is the last entry AND the cluster's max distance
+            // reaches or exceeds the global max, set global_quantile = 1.0.
+            let is_last_entry = i == n - 1;
+            let cluster_spans_global_max = match (cluster_max, global_max) {
+                (Some(cm), Some(gm)) => cm >= gm,
+                _ => false,
+            };
+
+            let global_quantile = if is_last_entry && cluster_spans_global_max {
+                1.0
+            } else {
+                distance.map_or(cluster_quantile, |d| {
+                    percentile_rank_from_cdf(global_cdf, d)
+                })
+            };
 
             entries.push(QuantileMapEntry {
                 cluster_quantile,
@@ -1811,5 +1826,71 @@ mod tests {
         assert!(!table_c0.is_empty(), "c0 transport should be rebuilt");
         assert!(!table_c1.is_empty(), "c1 transport should be rebuilt");
         assert_eq!(table_c0.len(), TransportResolution::default().entry_count());
+    }
+
+    #[test]
+    fn transport_endpoint_reaches_one_when_cluster_spans_global_max() {
+        // Cluster that contains the global max distance should have
+        // normalize(1.0) == 1.0. Cluster that does NOT contain the global
+        // max should have normalize(1.0) < 1.0.
+        let c_full = make_cluster(0);
+        let c_partial = make_cluster(1);
+
+        let assignments = vec![
+            // c_full spans the entire global range [0.0, 2.0]
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c_full,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c_full,
+                distance: 1.0,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c_full,
+                distance: 2.0,
+            },
+            // c_partial only goes up to 0.5 — well below the global max
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c_partial,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c_partial,
+                distance: 0.25,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c_partial,
+                distance: 0.5,
+            },
+        ];
+        let index = RankIndex::build(&assignments).unwrap();
+
+        let table_full = index.cluster_transport_table(c_full).unwrap();
+        let table_partial = index.cluster_transport_table(c_partial).unwrap();
+
+        // Cluster spanning the global max: endpoint should reach 1.0.
+        assert!(
+            (table_full.normalize(1.0) - 1.0).abs() < f32::EPSILON,
+            "cluster spanning global max should reach 1.0, got {}",
+            table_full.normalize(1.0)
+        );
+
+        // Cluster NOT spanning the global max: endpoint should be < 1.0.
+        let partial_endpoint = table_partial.normalize(1.0);
+        assert!(
+            partial_endpoint < 1.0,
+            "cluster below global max should NOT reach 1.0, got {partial_endpoint}"
+        );
+        assert!(
+            partial_endpoint > 0.0,
+            "endpoint should still be positive, got {partial_endpoint}"
+        );
     }
 }
