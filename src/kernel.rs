@@ -1242,6 +1242,7 @@ fn build_dfrr_state(
         config.clustering.algorithm,
         config.clustering.balance_constraint,
         cancellation,
+        crate::dfrr::rank::TransportResolution::default(),
     )
     .map_err(map_dfrr_clustering_error)?;
 

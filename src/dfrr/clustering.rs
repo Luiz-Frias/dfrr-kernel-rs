@@ -25,7 +25,9 @@ use crate::build::{DEFAULT_LEVEL_SEED, splitmix64};
 use crate::build_telemetry::StageTelemetry;
 use crate::config::{BalanceConstraint, ClusteringAlgorithm};
 use crate::dfrr::distance::{cosine_distance_from_components, cosine_distance_precomputed};
-use crate::dfrr::rank::{ClusterAssignment, ClusterId, QueryCentroid, RankIndex};
+use crate::dfrr::rank::{
+    ClusterAssignment, ClusterId, QueryCentroid, RankIndex, TransportResolution,
+};
 use crate::errors::ClusteringError;
 use crate::types::NodeId;
 use crate::vectors::VectorStore;
@@ -683,6 +685,21 @@ pub fn build_clustered_rank_index(
     build_clustered_rank_index_with_algorithm(vectors, count, ClusteringAlgorithm::Stride, None)
 }
 
+/// Build a complete stride-based clustered rank index with explicit transport resolution.
+pub fn build_clustered_rank_index_with_resolution(
+    vectors: &impl VectorStore,
+    count: usize,
+    resolution: TransportResolution,
+) -> Result<ClusteredRankResult, ClusteringError> {
+    build_clustered_rank_index_with_algorithm_and_resolution(
+        vectors,
+        count,
+        ClusteringAlgorithm::Stride,
+        None,
+        resolution,
+    )
+}
+
 /// Build a complete clustered rank index using k-means++ with Lloyd's refinement.
 ///
 /// Composes: k-means++ centroid selection → spherical Lloyd's refinement →
@@ -715,12 +732,30 @@ pub fn build_clustered_rank_index_with_algorithm(
     algorithm: ClusteringAlgorithm,
     balance_constraint: Option<BalanceConstraint>,
 ) -> Result<ClusteredRankResult, ClusteringError> {
+    build_clustered_rank_index_with_algorithm_and_resolution(
+        vectors,
+        count,
+        algorithm,
+        balance_constraint,
+        TransportResolution::default(),
+    )
+}
+
+/// Build a clustered rank index using the specified algorithm and transport resolution.
+pub fn build_clustered_rank_index_with_algorithm_and_resolution(
+    vectors: &impl VectorStore,
+    count: usize,
+    algorithm: ClusteringAlgorithm,
+    balance_constraint: Option<BalanceConstraint>,
+    resolution: TransportResolution,
+) -> Result<ClusteredRankResult, ClusteringError> {
     build_clustered_rank_index_with_algorithm_cancellable(
         vectors,
         count,
         algorithm,
         balance_constraint,
         None,
+        resolution,
     )
 }
 
@@ -730,6 +765,7 @@ pub(crate) fn build_clustered_rank_index_with_algorithm_cancellable(
     algorithm: ClusteringAlgorithm,
     balance_constraint: Option<BalanceConstraint>,
     cancellation: Option<&CancellationToken>,
+    resolution: TransportResolution,
 ) -> Result<ClusteredRankResult, ClusteringError> {
     let preparation = prepare_clusters_with_algorithm_cancellable(
         vectors,
@@ -738,7 +774,7 @@ pub(crate) fn build_clustered_rank_index_with_algorithm_cancellable(
         balance_constraint,
         cancellation,
     )?;
-    build_rank_index_from_preparation_cancellable(preparation, cancellation)
+    build_rank_index_from_preparation_cancellable(preparation, cancellation, resolution)
 }
 
 fn prepare_clusters_with_algorithm_cancellable(
@@ -875,20 +911,18 @@ fn build_cluster_preparation_cancellable(
 fn build_rank_index_from_preparation_cancellable(
     preparation: ClusterPreparation,
     cancellation: Option<&CancellationToken>,
+    resolution: TransportResolution,
 ) -> Result<ClusteredRankResult, ClusteringError> {
-    let mut rank_index = match RankIndex::build_cancellable(
-        &preparation.assignments,
-        cancellation,
-        crate::dfrr::rank::TransportResolution::default(),
-    ) {
-        Ok(rank_index) => rank_index,
-        Err(crate::errors::RankIndexError::Cancelled { stage }) => {
-            return Err(ClusteringError::Cancelled { stage });
-        },
-        Err(error) => {
-            return Err(ClusteringError::from(error));
-        },
-    };
+    let mut rank_index =
+        match RankIndex::build_cancellable(&preparation.assignments, cancellation, resolution) {
+            Ok(rank_index) => rank_index,
+            Err(crate::errors::RankIndexError::Cancelled { stage }) => {
+                return Err(ClusteringError::Cancelled { stage });
+            },
+            Err(error) => {
+                return Err(ClusteringError::from(error));
+            },
+        };
     rank_index.set_cluster_centroids(preparation.query_centroids)?;
 
     Ok(ClusteredRankResult {
@@ -1571,6 +1605,7 @@ mod tests {
             ClusteringAlgorithm::KMeansPlusPlus,
             None,
             Some(&cancellation),
+            TransportResolution::default(),
         )
         .unwrap_err();
         assert!(matches!(error, ClusteringError::Cancelled { .. }));

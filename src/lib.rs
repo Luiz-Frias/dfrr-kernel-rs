@@ -48,7 +48,7 @@ pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::{ClusterCount, ClusteringConfig, DfrrConfig, EfSearch, QueryRankStrategyKind};
 pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
-    build_stride_centroids,
+    build_clustered_rank_index_with_resolution, build_stride_centroids,
 };
 pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 pub use dfrr::pivots::{PivotConfig, choose_pivots, seed_frontier, select_descent_pivots};
