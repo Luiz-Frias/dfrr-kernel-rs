@@ -1068,6 +1068,14 @@ fn build_cluster_transport(
     let mut tables = BTreeMap::new();
 
     for (cluster_id, distribution) in clusters {
+        // Singleton clusters have no distributional information — the transport
+        // table would be a flat constant (F_global of the one distance). Use an
+        // empty table so normalize() falls back to identity pass-through.
+        if distribution.total_nodes <= 1 {
+            tables.insert(*cluster_id, QuantileTransportTable::default());
+            continue;
+        }
+
         let cluster_max = distribution.cdf.last().map(|e| e.distance);
         let mut entries = Vec::with_capacity(n);
 
@@ -1891,6 +1899,66 @@ mod tests {
         assert!(
             partial_endpoint > 0.0,
             "endpoint should still be positive, got {partial_endpoint}"
+        );
+    }
+
+    #[test]
+    fn singleton_cluster_transport_is_identity() {
+        let c_single = make_cluster(0);
+        let c_normal = make_cluster(1);
+
+        let assignments = vec![
+            // Singleton cluster — one node at distance 0.8 (globally mediocre).
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c_single,
+                distance: 0.8,
+            },
+            // Normal cluster for global CDF context.
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c_normal,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c_normal,
+                distance: 0.5,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c_normal,
+                distance: 1.0,
+            },
+        ];
+        let index = RankIndex::build(&assignments).unwrap();
+
+        let table_single = index.cluster_transport_table(c_single).unwrap();
+        let table_normal = index.cluster_transport_table(c_normal).unwrap();
+
+        // Singleton should get empty table → identity fallback.
+        assert!(
+            table_single.is_empty(),
+            "singleton cluster should get empty transport table"
+        );
+        assert!(
+            !table_normal.is_empty(),
+            "normal cluster should get populated transport table"
+        );
+
+        // Identity: normalize(x) == x for all inputs.
+        assert!(
+            (table_single.normalize(0.0) - 0.0).abs() < f32::EPSILON,
+            "singleton normalize(0.0) should be 0.0, got {}",
+            table_single.normalize(0.0)
+        );
+        assert!(
+            (table_single.normalize(0.5) - 0.5).abs() < f32::EPSILON,
+            "singleton normalize(0.5) should be 0.5"
+        );
+        assert!(
+            (table_single.normalize(1.0) - 1.0).abs() < f32::EPSILON,
+            "singleton normalize(1.0) should be 1.0"
         );
     }
 }
