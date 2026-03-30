@@ -192,9 +192,13 @@ pub struct RankIndex {
     /// Corpus-wide CDF derived from all cluster distance observations.
     #[serde(default)]
     global_cdf: Vec<CdfEntry>,
-    /// Deterministic cluster normalization scale factors keyed by cluster id.
+    /// Per-cluster OT-based quantile transport tables for cross-cluster normalization.
+    ///
+    /// Each table maps cluster-local percentile ranks to the global percentile
+    /// surface via `T_k(r) = F_global(F_k⁻¹(r))`. Replaces the older scalar
+    /// `cluster_scales` median-ratio approach with a full distributional mapping.
     #[serde(default)]
-    cluster_scales: BTreeMap<ClusterId, f32>,
+    cluster_transport: BTreeMap<ClusterId, QuantileTransportTable>,
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
     centroids: BTreeMap<ClusterId, Vec<f32>>,
@@ -212,8 +216,13 @@ impl<'de> Deserialize<'de> for RankIndex {
             clusters: BTreeMap<ClusterId, ClusterDistribution>,
             #[serde(default)]
             global_cdf: Vec<CdfEntry>,
+            /// Legacy field — accepted for backward-compatible deserialization
+            /// but not used when `cluster_transport` is present.
+            #[serde(default, rename = "cluster_scales")]
+            _cluster_scales: BTreeMap<ClusterId, f32>,
+            /// OT-based transport tables (preferred over `cluster_scales`).
             #[serde(default)]
-            cluster_scales: BTreeMap<ClusterId, f32>,
+            cluster_transport: BTreeMap<ClusterId, QuantileTransportTable>,
             #[serde(default)]
             centroids: BTreeMap<ClusterId, Vec<f32>>,
         }
@@ -228,14 +237,20 @@ impl<'de> Deserialize<'de> for RankIndex {
         if raw.global_cdf.is_empty() {
             raw.global_cdf = build_global_cdf(&raw.clusters);
         }
-        if raw.cluster_scales.len() != raw.clusters.len() {
-            raw.cluster_scales = build_cluster_scales(&raw.clusters, &raw.global_cdf);
+
+        // Rebuild transport tables if absent (backward compat with old snapshots).
+        if raw.cluster_transport.len() != raw.clusters.len() {
+            raw.cluster_transport = build_cluster_transport(
+                &raw.clusters,
+                &raw.global_cdf,
+                TransportResolution::default(),
+            );
         }
 
         Ok(Self {
             clusters: raw.clusters,
             global_cdf: raw.global_cdf,
-            cluster_scales: raw.cluster_scales,
+            cluster_transport: raw.cluster_transport,
             centroids: raw.centroids,
         })
     }
@@ -248,6 +263,117 @@ struct CdfEntry {
     distance: f32,
     /// Count of observations at or below `distance`.
     cumulative_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Quantile Transport (OT-based cross-cluster normalization)
+// ---------------------------------------------------------------------------
+
+/// Resolution of the quantile transport table used for cross-cluster normalization.
+///
+/// Higher resolution captures more distributional shape at the cost of slightly
+/// larger serialized metadata. The default (`Balanced`) is sufficient for most
+/// corpus geometries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportResolution {
+    /// 201 entries (0.5% steps) — maximum fidelity.
+    Fine,
+    /// 101 entries (1% steps) — default.
+    #[default]
+    Balanced,
+    /// 51 entries (2% steps) — minimal footprint.
+    Coarse,
+}
+
+impl TransportResolution {
+    /// Number of quantile grid points for this resolution.
+    #[must_use]
+    pub const fn entry_count(self) -> usize {
+        match self {
+            Self::Fine => 201,
+            Self::Balanced => 101,
+            Self::Coarse => 51,
+        }
+    }
+}
+
+/// Single entry in a quantile transport table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct QuantileMapEntry {
+    /// Cluster-local quantile in `[0.0, 1.0]`.
+    cluster_quantile: f32,
+    /// Corresponding global quantile in `[0.0, 1.0]`.
+    global_quantile: f32,
+}
+
+/// Pre-computed optimal transport map from cluster-local to global percentile space.
+///
+/// For 1D distributions the optimal transport map is the quantile function
+/// composition `T_k(r) = F_global(F_k⁻¹(r))`:
+///
+/// 1. Given a cluster-local rank `r`, invert the cluster CDF to find the raw
+///    distance: `d = F_k⁻¹(r)`.
+/// 2. Evaluate the global CDF at that distance: `r_global = F_global(d)`.
+///
+/// The table samples this function at regular quantile intervals so that
+/// query-time normalization is a binary search plus linear interpolation —
+/// `O(log resolution)`, typically 7 comparisons for 101 entries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct QuantileTransportTable {
+    entries: Vec<QuantileMapEntry>,
+}
+
+impl QuantileTransportTable {
+    /// Normalize a cluster-local rank to the global percentile surface.
+    ///
+    /// Uses binary search + linear interpolation on the pre-computed transport
+    /// map. Returns the input unchanged if the table is empty (identity fallback).
+    #[must_use]
+    pub fn normalize(&self, raw_rank: f32) -> f32 {
+        if self.entries.is_empty() {
+            return raw_rank;
+        }
+        let clamped = raw_rank.clamp(0.0, 1.0);
+
+        // Binary search for the first entry whose cluster_quantile >= clamped.
+        let pos = self
+            .entries
+            .partition_point(|e| e.cluster_quantile < clamped);
+
+        if pos == 0 {
+            return self.entries.first().map_or(clamped, |e| e.global_quantile);
+        }
+
+        let Some(hi) = self.entries.get(pos) else {
+            return self.entries.last().map_or(clamped, |e| e.global_quantile);
+        };
+
+        let Some(lo) = self.entries.get(pos - 1) else {
+            return hi.global_quantile;
+        };
+
+        let span = hi.cluster_quantile - lo.cluster_quantile;
+        if span < f32::EPSILON {
+            return hi.global_quantile;
+        }
+
+        let t = (clamped - lo.cluster_quantile) / span;
+        let result = lo.global_quantile + t * (hi.global_quantile - lo.global_quantile);
+        result.clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` if the table has no entries.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of entries in the table.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Sorted distance distribution for a single cluster.
@@ -512,7 +638,17 @@ impl RankIndex {
     ///
     /// Returns `RankIndexError::InvalidDistance` if any distance is non-finite.
     pub fn build(assignments: &[ClusterAssignment]) -> Result<Self, RankIndexError> {
-        Self::build_cancellable(assignments, None)
+        Self::build_cancellable(assignments, None, TransportResolution::default())
+    }
+
+    /// Build a rank index with a specific transport table resolution.
+    ///
+    /// See [`TransportResolution`] for available granularities.
+    pub fn build_with_resolution(
+        assignments: &[ClusterAssignment],
+        resolution: TransportResolution,
+    ) -> Result<Self, RankIndexError> {
+        Self::build_cancellable(assignments, None, resolution)
     }
 
     /// Build a rank index with cooperative cancellation checks and telemetry.
@@ -524,6 +660,7 @@ impl RankIndex {
     pub(crate) fn build_cancellable(
         assignments: &[ClusterAssignment],
         cancellation: Option<&CancellationToken>,
+        resolution: TransportResolution,
     ) -> Result<Self, RankIndexError> {
         let mut telemetry = StageTelemetry::new();
         tracing::info!(
@@ -591,11 +728,11 @@ impl RankIndex {
         }
 
         let global_cdf = build_global_cdf(&clusters);
-        let cluster_scales = build_cluster_scales(&clusters, &global_cdf);
+        let cluster_transport = build_cluster_transport(&clusters, &global_cdf, resolution);
         let rank_index = Self {
             clusters,
             global_cdf,
-            cluster_scales,
+            cluster_transport,
             centroids: BTreeMap::new(),
         };
         let cluster_count = rank_index.cluster_count();
@@ -694,23 +831,36 @@ impl RankIndex {
         Ok(percentile_rank_from_cdf(&self.global_cdf, raw_distance))
     }
 
-    /// Return the deterministic normalization scale factor for a cluster.
-    pub fn cluster_scale(&self, cluster_id: ClusterId) -> Result<f32, RankIndexError> {
-        self.cluster_scales
+    /// Return the OT-based transport table for a cluster.
+    ///
+    /// The transport table maps cluster-local percentile ranks to the global
+    /// percentile surface, capturing the full distributional shape — not just
+    /// a scalar median ratio.
+    pub fn cluster_transport_table(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Result<&QuantileTransportTable, RankIndexError> {
+        self.cluster_transport
             .get(&cluster_id)
-            .copied()
             .ok_or(RankIndexError::UnknownCluster { cluster_id })
     }
 
     /// Convert a cluster-local percentile observation to the normalized global surface.
+    ///
+    /// Uses the OT-based transport table to map the cluster-local percentile
+    /// to a globally comparable value, capturing distributional shape beyond
+    /// a simple median-ratio correction.
+    ///
+    /// For a scalar approximation (e.g., warm-start calibration), use
+    /// `cluster_transport_table(id)?.normalize(0.5)` explicitly.
     pub fn normalized_percentile_rank(
         &self,
         cluster_id: ClusterId,
         raw_distance: f32,
     ) -> Result<f32, RankIndexError> {
         let raw_rank = self.percentile_rank(cluster_id, raw_distance)?;
-        let scale = self.cluster_scale(cluster_id)?;
-        Ok((raw_rank * scale).clamp(0.0, 1.0))
+        let table = self.cluster_transport_table(cluster_id)?;
+        Ok(table.normalize(raw_rank))
     }
 
     /// Resolve a cluster's CDF handle for amortized percentile lookups.
@@ -908,41 +1058,100 @@ fn build_global_cdf(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<
         .collect()
 }
 
-fn build_cluster_scales(
+fn build_cluster_transport(
     clusters: &BTreeMap<ClusterId, ClusterDistribution>,
     global_cdf: &[CdfEntry],
-) -> BTreeMap<ClusterId, f32> {
-    let global_median = median_distance_from_cdf(global_cdf);
-    let mut scales = BTreeMap::new();
+    resolution: TransportResolution,
+) -> BTreeMap<ClusterId, QuantileTransportTable> {
+    let n = resolution.entry_count();
+    let global_max = global_cdf.last().map(|e| e.distance);
+    let mut tables = BTreeMap::new();
 
     for (cluster_id, distribution) in clusters {
-        let scale = match (median_distance_from_cdf(&distribution.cdf), global_median) {
-            (Some(cluster_median), Some(global_median))
-                if global_median.is_finite() && global_median > f32::EPSILON =>
-            {
-                cluster_median / global_median
-            },
-            _ => 1.0,
-        };
-        scales.insert(*cluster_id, scale);
+        // Singleton clusters have no distributional information — the transport
+        // table would be a flat constant (F_global of the one distance). Use an
+        // empty table so normalize() falls back to identity pass-through.
+        if distribution.total_nodes <= 1 {
+            tables.insert(*cluster_id, QuantileTransportTable::default());
+            continue;
+        }
+
+        let cluster_max = distribution.cdf.last().map(|e| e.distance);
+        let mut entries = Vec::with_capacity(n);
+
+        for i in 0..n {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "n is at most 201 — no precision loss for small usize"
+            )]
+            let cluster_quantile = if n <= 1 {
+                0.5
+            } else {
+                i as f32 / (n - 1) as f32
+            };
+
+            // F_k⁻¹(q): distance at quantile q in the cluster CDF.
+            let distance = distance_at_quantile(&distribution.cdf, cluster_quantile);
+
+            // At the upper endpoint, the strict-< convention in percentile_rank_from_cdf
+            // prevents reaching 1.0 even when the cluster max >= the global max.
+            // Fix: when this is the last entry AND the cluster's max distance
+            // reaches or exceeds the global max, set global_quantile = 1.0.
+            let is_last_entry = i == n - 1;
+            let cluster_spans_global_max = match (cluster_max, global_max) {
+                (Some(cm), Some(gm)) => cm >= gm,
+                _ => false,
+            };
+
+            let global_quantile = if is_last_entry && cluster_spans_global_max {
+                1.0
+            } else {
+                distance.map_or(cluster_quantile, |d| {
+                    percentile_rank_from_cdf(global_cdf, d)
+                })
+            };
+
+            entries.push(QuantileMapEntry {
+                cluster_quantile,
+                global_quantile,
+            });
+        }
+
+        tables.insert(*cluster_id, QuantileTransportTable { entries });
     }
 
-    scales
+    tables
 }
 
-fn median_distance_from_cdf(cdf: &[CdfEntry]) -> Option<f32> {
+/// Inverse CDF: find the distance at a given quantile in `[0.0, 1.0]`.
+///
+/// Must be the algebraic inverse of [`percentile_rank_from_cdf`], which uses
+/// a strict-`<` CDF: `rank = count_strictly_below / total`. The correct
+/// inversion is `order = floor(rank * total) + 1`, not `ceil(rank * total)`.
+///
+/// Example with 4 distances `[0.1, 0.3, 0.5, 0.7]`:
+/// - `percentile_rank(0.5) = 2/4 = 0.5` (0.1 and 0.3 are strictly below)
+/// - `distance_at_quantile(0.5) = order floor(2)+1 = 3 → 0.5` ✓
+fn distance_at_quantile(cdf: &[CdfEntry], quantile: f32) -> Option<f32> {
     let total = cdf.last()?.cumulative_count;
     if total == 0 {
         return None;
     }
-
-    if total % 2 == 1 {
-        return distance_at_order(cdf, (total / 2) + 1);
-    }
-
-    let lower = distance_at_order(cdf, total / 2)?;
-    let upper = distance_at_order(cdf, (total / 2) + 1)?;
-    Some((lower + upper) * 0.5)
+    // Invert strict-< rank: order = floor(q * total) + 1.
+    // This lands on the first observation whose cumulative count >= order,
+    // which is the distance that has exactly floor(q*total) values below it.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "total is a CDF count — at realistic corpus sizes f64 mantissa is sufficient"
+    )]
+    let product = f64::from(quantile.clamp(0.0, 1.0)) * (total as f64);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "product ∈ [0.0, total] after clamp; floor+1 stays within usize range"
+    )]
+    let target_count = (product.floor() as usize).saturating_add(1).min(total);
+    distance_at_order(cdf, target_count)
 }
 
 fn distance_at_order(cdf: &[CdfEntry], order: usize) -> Option<f32> {
@@ -1211,22 +1420,38 @@ mod tests {
         let rank_original = index.percentile_rank(c0, 0.3).unwrap();
         let rank_restored = restored.percentile_rank(c0, 0.3).unwrap();
         assert!((rank_original - rank_restored).abs() < f32::EPSILON);
-        assert_eq!(
-            restored.cluster_scale(c0).unwrap(),
-            index.cluster_scale(c0).unwrap()
+
+        // Transport table normalization should survive roundtrip.
+        let orig_table = index.cluster_transport_table(c0).unwrap();
+        let restored_table = restored.cluster_transport_table(c0).unwrap();
+        assert_eq!(orig_table.len(), restored_table.len());
+        assert!(
+            (orig_table.normalize(0.5) - restored_table.normalize(0.5)).abs() < f32::EPSILON,
+            "transport table midpoint should survive roundtrip"
         );
     }
 
     #[test]
-    fn p05_m1_15_global_cdf_and_cluster_scales_are_deterministic() {
+    fn p05_m1_15_global_cdf_and_transport_tables_are_deterministic() {
         let index = RankIndex::build(&heterogeneous_assignments()).unwrap();
         let c0 = make_cluster(0);
         let c1 = make_cluster(1);
 
-        let scale_c0 = index.cluster_scale(c0).unwrap();
-        let scale_c1 = index.cluster_scale(c1).unwrap();
-        assert!(scale_c0 < 1.0, "denser cluster should scale down");
-        assert!(scale_c1 > 1.0, "sparser cluster should scale up");
+        // Transport table: denser cluster (c0) maps rank 0.5 to a lower global
+        // percentile; sparser cluster (c1) maps rank 0.5 higher.
+        let table_c0_mid = index.cluster_transport_table(c0).unwrap().normalize(0.5);
+        let table_c1_mid = index.cluster_transport_table(c1).unwrap().normalize(0.5);
+        assert!(
+            table_c0_mid < table_c1_mid,
+            "denser cluster median should map lower than sparse (c0={table_c0_mid}, c1={table_c1_mid})"
+        );
+
+        // Transport tables should be populated for both clusters.
+        let table_c0 = index.cluster_transport_table(c0).unwrap();
+        let table_c1 = index.cluster_transport_table(c1).unwrap();
+        assert!(!table_c0.is_empty());
+        assert!(!table_c1.is_empty());
+        assert_eq!(table_c0.len(), TransportResolution::default().entry_count());
 
         let global_rank = index.global_percentile_rank(0.6).unwrap();
         assert!(
@@ -1260,7 +1485,10 @@ mod tests {
         let restored: RankIndex = serde_json::from_str(legacy_json).unwrap();
         let c0 = make_cluster(0);
         assert_eq!(restored.cluster_count(), 1);
-        assert!(restored.cluster_scale(c0).unwrap().is_finite());
+        assert!(
+            !restored.cluster_transport_table(c0).unwrap().is_empty(),
+            "transport table should be rebuilt for legacy payloads"
+        );
         assert!(
             restored.global_percentile_rank(0.5).unwrap() >= 0.0,
             "global cdf should be rebuilt for legacy payloads"
@@ -1423,5 +1651,372 @@ mod tests {
 
         let query = [1.0_f32, 0.0_f32];
         assert_eq!(resolve_cluster(&query, &index).unwrap(), c0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Quantile transport table tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn transport_table_normalize_identity_for_uniform_cluster() {
+        // If a cluster's distribution matches the global distribution exactly,
+        // the transport table should be approximately the identity mapping.
+        let c0 = make_cluster(0);
+        let assignments: Vec<ClusterAssignment> = (0..20)
+            .map(|i| ClusterAssignment {
+                node: make_node(i),
+                cluster: c0,
+                distance: i as f32 * 0.05,
+            })
+            .collect();
+        let index = RankIndex::build(&assignments).unwrap();
+        let table = index.cluster_transport_table(c0).unwrap();
+
+        // With only one cluster, the cluster IS the global — transport ≈ identity.
+        for q in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let normalized = table.normalize(q);
+            assert!(
+                (normalized - q).abs() < 0.1,
+                "single-cluster transport at q={q} should be near identity, got {normalized}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_table_distinguishes_tight_vs_dispersed_clusters() {
+        // Two clusters with IDENTICAL medians but different shapes.
+        // The median-ratio approach would give both scale=1.0 (no correction).
+        // The transport table should distinguish them.
+        let c_tight = make_cluster(0);
+        let c_dispersed = make_cluster(1);
+
+        let mut assignments = Vec::new();
+        // Tight cluster: distances clustered near 0.5
+        for (i, d) in [0.45, 0.48, 0.50, 0.52, 0.55].iter().enumerate() {
+            assignments.push(ClusterAssignment {
+                node: make_node(i as u32),
+                cluster: c_tight,
+                distance: *d,
+            });
+        }
+        // Dispersed cluster: distances spread wide but same median
+        for (i, d) in [0.10, 0.30, 0.50, 0.70, 0.90].iter().enumerate() {
+            assignments.push(ClusterAssignment {
+                node: make_node((i + 5) as u32),
+                cluster: c_dispersed,
+                distance: *d,
+            });
+        }
+
+        let index = RankIndex::build(&assignments).unwrap();
+        let table_tight = index.cluster_transport_table(c_tight).unwrap();
+        let table_dispersed = index.cluster_transport_table(c_dispersed).unwrap();
+
+        // At rank 0.25 (better than 75% of cluster), the two clusters should
+        // map to DIFFERENT global percentiles — the tight cluster's 25th pctl
+        // distance is much closer to its median than the dispersed cluster's.
+        let normalized_tight = table_tight.normalize(0.25);
+        let normalized_dispersed = table_dispersed.normalize(0.25);
+        assert!(
+            (normalized_tight - normalized_dispersed).abs() > 0.01,
+            "transport should distinguish tight ({normalized_tight}) from dispersed ({normalized_dispersed}) at rank 0.25"
+        );
+    }
+
+    #[test]
+    fn transport_table_roundtrip_preserves_entries() {
+        let index = RankIndex::build(&heterogeneous_assignments()).unwrap();
+        let json = serde_json::to_string(&index).unwrap();
+        let restored: RankIndex = serde_json::from_str(&json).unwrap();
+
+        let c0 = make_cluster(0);
+        let orig_table = index.cluster_transport_table(c0).unwrap();
+        let restored_table = restored.cluster_transport_table(c0).unwrap();
+
+        assert_eq!(
+            orig_table.len(),
+            restored_table.len(),
+            "transport table length should survive roundtrip"
+        );
+
+        // Normalization results should be identical after roundtrip.
+        for q in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            assert!(
+                (orig_table.normalize(q) - restored_table.normalize(q)).abs() < f32::EPSILON,
+                "transport normalization at q={q} should survive roundtrip"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_table_resolution_variants() {
+        let assignments = heterogeneous_assignments();
+        let c0 = make_cluster(0);
+
+        let fine =
+            RankIndex::build_with_resolution(&assignments, TransportResolution::Fine).unwrap();
+        let balanced =
+            RankIndex::build_with_resolution(&assignments, TransportResolution::Balanced).unwrap();
+        let coarse =
+            RankIndex::build_with_resolution(&assignments, TransportResolution::Coarse).unwrap();
+
+        assert_eq!(
+            fine.cluster_transport_table(c0).unwrap().len(),
+            201,
+            "Fine should have 201 entries"
+        );
+        assert_eq!(
+            balanced.cluster_transport_table(c0).unwrap().len(),
+            101,
+            "Balanced should have 101 entries"
+        );
+        assert_eq!(
+            coarse.cluster_transport_table(c0).unwrap().len(),
+            51,
+            "Coarse should have 51 entries"
+        );
+
+        // All resolutions should produce similar normalization at 0.5
+        let f = fine.cluster_transport_table(c0).unwrap().normalize(0.5);
+        let b = balanced.cluster_transport_table(c0).unwrap().normalize(0.5);
+        let c = coarse.cluster_transport_table(c0).unwrap().normalize(0.5);
+        assert!(
+            (f - b).abs() < 0.05 && (b - c).abs() < 0.05,
+            "resolutions should agree at midpoint: fine={f}, balanced={b}, coarse={c}"
+        );
+    }
+
+    #[test]
+    fn transport_table_empty_fallback() {
+        let table = QuantileTransportTable::default();
+        assert!(table.is_empty());
+        // Empty table should return identity mapping.
+        assert!((table.normalize(0.3) - 0.3).abs() < f32::EPSILON);
+        assert!((table.normalize(0.7) - 0.7).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn transport_table_clamps_out_of_range() {
+        let index = RankIndex::build(&sample_assignments()).unwrap();
+        let c0 = make_cluster(0);
+        let table = index.cluster_transport_table(c0).unwrap();
+
+        let below = table.normalize(-0.5);
+        let above = table.normalize(1.5);
+        assert!((0.0..=1.0).contains(&below), "below-range should clamp");
+        assert!((0.0..=1.0).contains(&above), "above-range should clamp");
+    }
+
+    #[test]
+    fn legacy_snapshot_without_transport_rebuilds_tables() {
+        // Simulate an old snapshot that has cluster_scales but no cluster_transport.
+        let legacy_json = r#"{
+            "clusters": {
+                "0": {
+                    "distances": {
+                        "0.0": [0],
+                        "0.5": [1],
+                        "1.0": [2]
+                    },
+                    "total_nodes": 3
+                },
+                "1": {
+                    "distances": {
+                        "0.0": [3],
+                        "1.5": [4]
+                    },
+                    "total_nodes": 2
+                }
+            },
+            "cluster_scales": {"0": 0.8, "1": 1.2},
+            "centroids": {}
+        }"#;
+
+        let restored: RankIndex = serde_json::from_str(legacy_json).unwrap();
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+
+        // Transport tables should be rebuilt from CDFs.
+        let table_c0 = restored.cluster_transport_table(c0).unwrap();
+        let table_c1 = restored.cluster_transport_table(c1).unwrap();
+        assert!(!table_c0.is_empty(), "c0 transport should be rebuilt");
+        assert!(!table_c1.is_empty(), "c1 transport should be rebuilt");
+        assert_eq!(table_c0.len(), TransportResolution::default().entry_count());
+    }
+
+    #[test]
+    fn transport_endpoint_reaches_one_when_cluster_spans_global_max() {
+        // Cluster that contains the global max distance should have
+        // normalize(1.0) == 1.0. Cluster that does NOT contain the global
+        // max should have normalize(1.0) < 1.0.
+        let c_full = make_cluster(0);
+        let c_partial = make_cluster(1);
+
+        let assignments = vec![
+            // c_full spans the entire global range [0.0, 2.0]
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c_full,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c_full,
+                distance: 1.0,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c_full,
+                distance: 2.0,
+            },
+            // c_partial only goes up to 0.5 — well below the global max
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c_partial,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c_partial,
+                distance: 0.25,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c_partial,
+                distance: 0.5,
+            },
+        ];
+        let index = RankIndex::build(&assignments).unwrap();
+
+        let table_full = index.cluster_transport_table(c_full).unwrap();
+        let table_partial = index.cluster_transport_table(c_partial).unwrap();
+
+        // Cluster spanning the global max: endpoint should reach 1.0.
+        assert!(
+            (table_full.normalize(1.0) - 1.0).abs() < f32::EPSILON,
+            "cluster spanning global max should reach 1.0, got {}",
+            table_full.normalize(1.0)
+        );
+
+        // Cluster NOT spanning the global max: endpoint should be < 1.0.
+        let partial_endpoint = table_partial.normalize(1.0);
+        assert!(
+            partial_endpoint < 1.0,
+            "cluster below global max should NOT reach 1.0, got {partial_endpoint}"
+        );
+        assert!(
+            partial_endpoint > 0.0,
+            "endpoint should still be positive, got {partial_endpoint}"
+        );
+    }
+
+    #[test]
+    fn singleton_cluster_transport_is_identity() {
+        let c_single = make_cluster(0);
+        let c_normal = make_cluster(1);
+
+        let assignments = vec![
+            // Singleton cluster — one node at distance 0.8 (globally mediocre).
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c_single,
+                distance: 0.8,
+            },
+            // Normal cluster for global CDF context.
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c_normal,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c_normal,
+                distance: 0.5,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c_normal,
+                distance: 1.0,
+            },
+        ];
+        let index = RankIndex::build(&assignments).unwrap();
+
+        let table_single = index.cluster_transport_table(c_single).unwrap();
+        let table_normal = index.cluster_transport_table(c_normal).unwrap();
+
+        // Singleton should get empty table → identity fallback.
+        assert!(
+            table_single.is_empty(),
+            "singleton cluster should get empty transport table"
+        );
+        assert!(
+            !table_normal.is_empty(),
+            "normal cluster should get populated transport table"
+        );
+
+        // Identity: normalize(x) == x for all inputs.
+        assert!(
+            (table_single.normalize(0.0) - 0.0).abs() < f32::EPSILON,
+            "singleton normalize(0.0) should be 0.0, got {}",
+            table_single.normalize(0.0)
+        );
+        assert!(
+            (table_single.normalize(0.5) - 0.5).abs() < f32::EPSILON,
+            "singleton normalize(0.5) should be 0.5"
+        );
+        assert!(
+            (table_single.normalize(1.0) - 1.0).abs() < f32::EPSILON,
+            "singleton normalize(1.0) should be 1.0"
+        );
+    }
+
+    #[test]
+    fn quantile_inversion_roundtrips_with_strict_lt_rank() {
+        // Regression: distance_at_quantile must be the algebraic inverse of
+        // percentile_rank_from_cdf (strict-<). The old ceil() formula landed
+        // one sample too early, shifting transport mappings downward.
+        let cdf = vec![
+            CdfEntry {
+                distance: 0.1,
+                cumulative_count: 1,
+            },
+            CdfEntry {
+                distance: 0.3,
+                cumulative_count: 2,
+            },
+            CdfEntry {
+                distance: 0.5,
+                cumulative_count: 3,
+            },
+            CdfEntry {
+                distance: 0.7,
+                cumulative_count: 4,
+            },
+        ];
+
+        // Forward: percentile_rank(0.5) = 2/4 = 0.5 (0.1, 0.3 strictly below)
+        let rank = percentile_rank_from_cdf(&cdf, 0.5);
+        assert!(
+            (rank - 0.5).abs() < f32::EPSILON,
+            "forward rank of 0.5 should be 0.5, got {rank}"
+        );
+
+        // Inverse: distance_at_quantile(0.5) should return 0.5 (the 3rd distance)
+        let inv = distance_at_quantile(&cdf, 0.5).unwrap();
+        assert!(
+            (inv - 0.5).abs() < f32::EPSILON,
+            "inverse of rank 0.5 should be distance 0.5, got {inv}"
+        );
+
+        // Full roundtrip for all CDF distances.
+        for entry in &cdf {
+            let r = percentile_rank_from_cdf(&cdf, entry.distance);
+            let d = distance_at_quantile(&cdf, r).unwrap();
+            assert!(
+                (d - entry.distance).abs() < f32::EPSILON,
+                "roundtrip failed: distance {0} → rank {r} → distance {d}",
+                entry.distance
+            );
+        }
     }
 }
