@@ -1435,7 +1435,10 @@ mod tests {
         };
 
         let default_cluster = clustered.default_cluster;
-        let original_scale = clustered.rank_index.cluster_scale(default_cluster)?;
+        let original_transport_mid = clustered
+            .rank_index
+            .cluster_transport_table(default_cluster)?
+            .normalize(0.5);
         let original_global_rank = clustered.rank_index.global_percentile_rank(0.7)?;
 
         let state = DfrrReadyState {
@@ -1493,9 +1496,15 @@ mod tests {
         // Verify we can query the rank index (CDFs were rebuilt on deser).
         let cluster_count = loaded.rank_index.cluster_count();
         assert!(cluster_count > 0, "rank index should have clusters");
-        assert_eq!(
-            loaded.rank_index.cluster_scale(default_cluster)?,
-            original_scale
+        assert!(
+            (loaded
+                .rank_index
+                .cluster_transport_table(default_cluster)?
+                .normalize(0.5)
+                - original_transport_mid)
+                .abs()
+                < f32::EPSILON,
+            "transport table should survive snapshot roundtrip"
         );
         assert_eq!(
             loaded.rank_index.global_percentile_rank(0.7)?,

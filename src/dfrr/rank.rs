@@ -845,21 +845,14 @@ impl RankIndex {
             .ok_or(RankIndexError::UnknownCluster { cluster_id })
     }
 
-    /// Return a scalar normalization scale factor for backward compatibility.
-    ///
-    /// Evaluates the transport table at the 0.5 quantile, giving a value
-    /// analogous to the old `median_distance(k) / median_distance(global)`.
-    /// Prefer [`cluster_transport_table`] for full distributional normalization.
-    pub fn cluster_scale(&self, cluster_id: ClusterId) -> Result<f32, RankIndexError> {
-        let table = self.cluster_transport_table(cluster_id)?;
-        Ok(table.normalize(0.5))
-    }
-
     /// Convert a cluster-local percentile observation to the normalized global surface.
     ///
     /// Uses the OT-based transport table to map the cluster-local percentile
     /// to a globally comparable value, capturing distributional shape beyond
     /// a simple median-ratio correction.
+    ///
+    /// For a scalar approximation (e.g., warm-start calibration), use
+    /// `cluster_transport_table(id)?.normalize(0.5)` explicitly.
     pub fn normalized_percentile_rank(
         &self,
         cluster_id: ClusterId,
@@ -1396,9 +1389,14 @@ mod tests {
         let rank_original = index.percentile_rank(c0, 0.3).unwrap();
         let rank_restored = restored.percentile_rank(c0, 0.3).unwrap();
         assert!((rank_original - rank_restored).abs() < f32::EPSILON);
-        assert_eq!(
-            restored.cluster_scale(c0).unwrap(),
-            index.cluster_scale(c0).unwrap()
+
+        // Transport table normalization should survive roundtrip.
+        let orig_table = index.cluster_transport_table(c0).unwrap();
+        let restored_table = restored.cluster_transport_table(c0).unwrap();
+        assert_eq!(orig_table.len(), restored_table.len());
+        assert!(
+            (orig_table.normalize(0.5) - restored_table.normalize(0.5)).abs() < f32::EPSILON,
+            "transport table midpoint should survive roundtrip"
         );
     }
 
@@ -1410,11 +1408,11 @@ mod tests {
 
         // Transport table: denser cluster (c0) maps rank 0.5 to a lower global
         // percentile; sparser cluster (c1) maps rank 0.5 higher.
-        let scale_c0 = index.cluster_scale(c0).unwrap();
-        let scale_c1 = index.cluster_scale(c1).unwrap();
+        let table_c0_mid = index.cluster_transport_table(c0).unwrap().normalize(0.5);
+        let table_c1_mid = index.cluster_transport_table(c1).unwrap().normalize(0.5);
         assert!(
-            scale_c0 < scale_c1,
-            "denser cluster median should map lower than sparse (c0={scale_c0}, c1={scale_c1})"
+            table_c0_mid < table_c1_mid,
+            "denser cluster median should map lower than sparse (c0={table_c0_mid}, c1={table_c1_mid})"
         );
 
         // Transport tables should be populated for both clusters.
@@ -1456,7 +1454,10 @@ mod tests {
         let restored: RankIndex = serde_json::from_str(legacy_json).unwrap();
         let c0 = make_cluster(0);
         assert_eq!(restored.cluster_count(), 1);
-        assert!(restored.cluster_scale(c0).unwrap().is_finite());
+        assert!(
+            !restored.cluster_transport_table(c0).unwrap().is_empty(),
+            "transport table should be rebuilt for legacy payloads"
+        );
         assert!(
             restored.global_percentile_rank(0.5).unwrap() >= 0.0,
             "global cdf should be rebuilt for legacy payloads"
@@ -1745,9 +1746,9 @@ mod tests {
         );
 
         // All resolutions should produce similar normalization at 0.5
-        let f = fine.cluster_scale(c0).unwrap();
-        let b = balanced.cluster_scale(c0).unwrap();
-        let c = coarse.cluster_scale(c0).unwrap();
+        let f = fine.cluster_transport_table(c0).unwrap().normalize(0.5);
+        let b = balanced.cluster_transport_table(c0).unwrap().normalize(0.5);
+        let c = coarse.cluster_transport_table(c0).unwrap().normalize(0.5);
         assert!(
             (f - b).abs() < 0.05 && (b - c).abs() < 0.05,
             "resolutions should agree at midpoint: fine={f}, balanced={b}, coarse={c}"
