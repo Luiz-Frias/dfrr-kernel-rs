@@ -52,7 +52,7 @@ if [[ "$has_pr" -eq 0 ]]; then exit 0; fi
 # ── Resolve Linear issue UUID ───────────────────────────────────────────────
 issue_query=$(cat <<GRAPHQL
 {
-  "query": "{ issue(id: \"${issue_identifier}\") { id } }"
+  "query": "{ issue(id: \"${issue_identifier}\") { id team { id } } }"
 }
 GRAPHQL
 )
@@ -63,8 +63,9 @@ issue_response=$(curl -s -X POST https://api.linear.app/graphql \
   -d "$issue_query" 2>/dev/null || true)
 
 issue_uuid=$(echo "$issue_response" | jq -r '.data.issue.id // empty' 2>/dev/null || true)
+issue_team_id=$(echo "$issue_response" | jq -r '.data.issue.team.id // empty' 2>/dev/null || true)
 
-if [[ -z "$issue_uuid" ]]; then
+if [[ -z "$issue_uuid" || -z "$issue_team_id" ]]; then
   echo "  linear-status-update: could not resolve issue '${issue_identifier}'" >&2
   exit 0
 fi
@@ -72,7 +73,7 @@ fi
 # ── Resolve workflow state ID ───────────────────────────────────────────────
 state_query=$(cat <<GRAPHQL
 {
-  "query": "{ workflowStates(filter: { name: { eq: \"${TARGET_STATE}\" } }) { nodes { id name } } }"
+  "query": "{ workflowStates(filter: { name: { eq: \"${TARGET_STATE}\" }, team: { id: { eq: \"${issue_team_id}\" } } }) { nodes { id name } } }"
 }
 GRAPHQL
 )
