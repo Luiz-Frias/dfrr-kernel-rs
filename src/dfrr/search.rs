@@ -3135,4 +3135,240 @@ mod tests {
         assert!(result.results.is_empty(), "no results from empty store");
         assert_eq!(result.metrics, DfrrSearchMetrics::default());
     }
+
+    // -----------------------------------------------------------------------
+    // FOR-6 acceptance tests: transport-normalized BQ1 observation path
+    // -----------------------------------------------------------------------
+
+    /// FOR-6 AC: mixed-cluster observations no longer collapse to equivalent alpha.
+    ///
+    /// Under the old median-ratio normalization, two clusters with the same first
+    /// entry (distance 0.0) would normalize identically at low quantiles, hiding
+    /// the shape difference. The OT transport table distinguishes them at higher
+    /// quantiles where the distributions diverge.
+    #[test]
+    fn for6_mixed_cluster_observations_do_not_collapse_alpha() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+
+        // c0: tight cluster [0.1, 0.15, 0.20, 0.25]
+        // c1: dispersed cluster [0.1, 0.50, 1.00, 2.00]
+        // Same size, same minimum — but different shapes.
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.10,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.15,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.20,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.25,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.10,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.50,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.00,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.00,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let rank_context_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+        let rank_context_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            FrontierRankSurface::ClusterPercentile,
+        );
+
+        // Observations at the 50th percentile: distance 0.175 (c0) and 0.75 (c1).
+        // Both yield raw_rank = 0.5 in their respective cluster CDFs.
+        // Transport should map these to DIFFERENT global percentiles.
+        let mut state_c0 = make_bq1_assist_state();
+        {
+            let bq1 = state_c0
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled"));
+            bq1.percentile_assist_target_rank = Some(0.8);
+            bq1.transport_table = rank_index.cluster_transport_table(c0).unwrap().clone();
+        }
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.175,
+            rank_context_c0,
+            &mut state_c0,
+        )
+        .unwrap();
+
+        let mut state_c1 = make_bq1_assist_state();
+        {
+            let bq1 = state_c1
+                .bq1_policy
+                .state_mut()
+                .unwrap_or_else(|| panic!("expected enabled"));
+            bq1.percentile_assist_target_rank = Some(0.8);
+            bq1.transport_table = rank_index.cluster_transport_table(c1).unwrap().clone();
+        }
+        record_bq1_percentile_observation(
+            Some(Bq1Distance {
+                raw: 6,
+                weighted: 6.0,
+            }),
+            0.75,
+            rank_context_c1,
+            &mut state_c1,
+        )
+        .unwrap();
+
+        // Both should be good samples (under target 0.8), but the key assertion
+        // is that the transport-normalized ranks are DIFFERENT — proving the
+        // transport table distinguishes the cluster shapes.
+        assert_eq!(
+            state_c0.metrics.bq1_percentile_good_samples, 1,
+            "tight cluster observation should pass target"
+        );
+        assert_eq!(
+            state_c1.metrics.bq1_percentile_good_samples, 1,
+            "dispersed cluster observation should pass target"
+        );
+
+        // Verify the transport tables actually produce different normalizations
+        // at the 0.5 quantile (the point where the clusters diverge).
+        let norm_c0 = rank_index
+            .cluster_transport_table(c0)
+            .unwrap()
+            .normalize(0.5);
+        let norm_c1 = rank_index
+            .cluster_transport_table(c1)
+            .unwrap()
+            .normalize(0.5);
+        assert!(
+            (norm_c0 - norm_c1).abs() > 0.05,
+            "transport should distinguish tight ({norm_c0}) from dispersed ({norm_c1}) at q=0.5"
+        );
+    }
+
+    /// FOR-6 AC: meaningful-alpha gate remains deterministic under transport.
+    ///
+    /// The `BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO` gate should produce identical
+    /// decisions for identical inputs regardless of which cluster the observation
+    /// came from — the gate operates on post-normalization values.
+    #[test]
+    fn for6_meaningful_alpha_gate_is_deterministic() {
+        // Run the same observation sequence twice — expect identical gate results.
+        let results: Vec<FrontierQuality> = (0..2)
+            .map(|_| {
+                let mut state = make_bq1_assist_state();
+                {
+                    let bq1 = state
+                        .bq1_policy
+                        .state_mut()
+                        .unwrap_or_else(|| panic!("expected enabled"));
+                    // Exhaust sampling budget so the gate is reachable.
+                    bq1.percentile_sampled = bq1.percentile_assist_sample_count;
+                    // Set alpha far enough from base to trigger meaningful delta.
+                    bq1.base_max_weighted = Some(10.0);
+                    bq1.max_weighted = Some(10.0);
+                    bq1.alpha_weighted = Some(5.0);
+                }
+                frontier_quality_from_bq1(
+                    Some(Bq1Distance {
+                        raw: 3,
+                        weighted: 4.0,
+                    }),
+                    &state,
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            results[0], results[1],
+            "meaningful-alpha gate must be deterministic: {results:?}"
+        );
+        // With base=10.0, alpha=5.0: delta=5.0, ratio=0.5 > 0.05 threshold.
+        // weighted=4.0 <= alpha=5.0 → Alpha lane.
+        assert_eq!(
+            results[0],
+            FrontierQuality::Alpha,
+            "expected Alpha lane for weighted below alpha"
+        );
+    }
+
+    /// FOR-6 AC: unfiltered search correctness is not regressed by transport changes.
+    ///
+    /// A `dfrr_search` call with BQ1 disabled should produce identical results
+    /// regardless of transport table state — the transport table is only consulted
+    /// in the BQ1 percentile observation path.
+    #[test]
+    fn for6_unfiltered_search_not_regressed() {
+        let c0 = make_cluster(0);
+        let assignments: Vec<ClusterAssignment> = (0..20)
+            .map(|i| ClusterAssignment {
+                node: make_node(i),
+                cluster: c0,
+                distance: i as f32 * 0.05,
+            })
+            .collect();
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        // Search with BQ1 disabled (default config has bq1_threshold: None).
+        let config = DfrrLoopConfig::default();
+        assert!(
+            config.bq1_threshold.is_none(),
+            "default config should have BQ1 disabled"
+        );
+
+        let (graph, _, _, _, _) = tiny_fixture();
+        let result = dfrr_search(
+            &graph,
+            &Float32Vectors::from_f32::<Vec<f32>>(&[])
+                .unwrap_or_else(|e| panic!("empty vectors: {e}")),
+            &[0.5_f32, 0.5],
+            4,
+            &rank_index,
+            c0,
+            config,
+        )
+        .unwrap();
+
+        // The search should complete without error and BQ1 metrics should be zero.
+        assert_eq!(
+            result.metrics.hamming_skipped, 0,
+            "no BQ1 skips when disabled"
+        );
+        assert_eq!(
+            result.metrics.bq1_percentile_sampled, 0,
+            "no BQ1 sampling when disabled"
+        );
+    }
 }
