@@ -8,6 +8,7 @@
 #
 # Required env:
 #   PC_LINEAR_API_KEY — Personal API key from https://linear.app/settings/api
+#   jq — JSON processor (https://jqlang.github.io/jq/)
 #
 # Optional:
 #   --state <name>  Target workflow state (default: "In Review")
@@ -22,7 +23,14 @@ TARGET_STATE="In Review"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --state) TARGET_STATE="$2"; shift 2 ;;
+    --state)
+      if [[ -z "${2:-}" ]] || [[ "${2:-}" == -* ]]; then
+        echo "Error: --state requires a non-empty value" >&2
+        exit 1
+      fi
+      TARGET_STATE="$2"
+      shift 2
+      ;;
     *) shift ;;
   esac
 done
@@ -54,16 +62,7 @@ issue_response=$(curl -s -X POST https://api.linear.app/graphql \
   -H "Authorization: ${PC_LINEAR_API_KEY}" \
   -d "$issue_query" 2>/dev/null || true)
 
-issue_uuid=$(echo "$issue_response" | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    issue = data['data']['issue']
-    if issue:
-        print(issue['id'])
-except (KeyError, TypeError, json.JSONDecodeError):
-    pass
-" 2>/dev/null || true)
+issue_uuid=$(echo "$issue_response" | jq -r '.data.issue.id // empty' 2>/dev/null || true)
 
 if [[ -z "$issue_uuid" ]]; then
   echo "  linear-status-update: could not resolve issue '${issue_identifier}'" >&2
@@ -83,16 +82,7 @@ state_response=$(curl -s -X POST https://api.linear.app/graphql \
   -H "Authorization: ${PC_LINEAR_API_KEY}" \
   -d "$state_query" 2>/dev/null || true)
 
-state_id=$(echo "$state_response" | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    nodes = data['data']['workflowStates']['nodes']
-    if nodes:
-        print(nodes[0]['id'])
-except (KeyError, IndexError, json.JSONDecodeError):
-    pass
-" 2>/dev/null || true)
+state_id=$(echo "$state_response" | jq -r '.data.workflowStates.nodes[0].id // empty' 2>/dev/null || true)
 
 if [[ -z "$state_id" ]]; then
   echo "  linear-status-update: could not resolve state '${TARGET_STATE}'" >&2
@@ -112,16 +102,13 @@ update_response=$(curl -s -X POST https://api.linear.app/graphql \
   -H "Authorization: ${PC_LINEAR_API_KEY}" \
   -d "$update_query" 2>/dev/null || true)
 
-success=$(echo "$update_response" | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    if data.get('data', {}).get('issueUpdate', {}).get('success'):
-        issue = data['data']['issueUpdate']['issue']
-        print(f\"{issue['identifier']} -> {issue['state']['name']}\")
-except (KeyError, json.JSONDecodeError):
-    pass
-" 2>/dev/null || true)
+success=$(echo "$update_response" | jq -r '
+  if .data.issueUpdate.success then
+    "\(.data.issueUpdate.issue.identifier) -> \(.data.issueUpdate.issue.state.name)"
+  else
+    empty
+  end
+' 2>/dev/null || true)
 
 if [[ -n "$success" ]]; then
   echo "  linear-status-update: ${success}"
