@@ -34,12 +34,40 @@ if [[ -z "${PC_LINEAR_API_KEY:-}" ]]; then exit 0; fi
 
 # ── Guard: FOR-* branch only ────────────────────────────────────────────────
 if [[ ! "$branch" =~ for-([0-9]+) ]]; then exit 0; fi
-issue_id="FOR-${BASH_REMATCH[1]}"
+issue_identifier="FOR-${BASH_REMATCH[1]}"
 
 # ── Guard: PR must exist ────────────────────────────────────────────────────
-if command -v gh >/dev/null 2>&1; then
-  has_pr=$(gh pr list --head "$branch" --json number --jq length 2>/dev/null || echo "0")
-  if [[ "$has_pr" -eq 0 ]]; then exit 0; fi
+if ! command -v gh >/dev/null 2>&1; then exit 0; fi
+has_pr=$(gh pr list --head "$branch" --json number --jq length 2>/dev/null || echo "0")
+if [[ "$has_pr" -eq 0 ]]; then exit 0; fi
+
+# ── Resolve Linear issue UUID ───────────────────────────────────────────────
+issue_query=$(cat <<GRAPHQL
+{
+  "query": "{ issue(id: \"${issue_identifier}\") { id } }"
+}
+GRAPHQL
+)
+
+issue_response=$(curl -s -X POST https://api.linear.app/graphql \
+  -H "Content-Type: application/json" \
+  -H "Authorization: ${PC_LINEAR_API_KEY}" \
+  -d "$issue_query" 2>/dev/null || true)
+
+issue_uuid=$(echo "$issue_response" | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    issue = data['data']['issue']
+    if issue:
+        print(issue['id'])
+except (KeyError, TypeError, json.JSONDecodeError):
+    pass
+" 2>/dev/null || true)
+
+if [[ -z "$issue_uuid" ]]; then
+  echo "  linear-status-update: could not resolve issue '${issue_identifier}'" >&2
+  exit 0
 fi
 
 # ── Resolve workflow state ID ───────────────────────────────────────────────
@@ -74,7 +102,7 @@ fi
 # ── Update issue status ─────────────────────────────────────────────────────
 update_query=$(cat <<GRAPHQL
 {
-  "query": "mutation { issueUpdate(id: \"${issue_id}\", input: { stateId: \"${state_id}\" }) { success issue { identifier state { name } } } }"
+  "query": "mutation { issueUpdate(id: \"${issue_uuid}\", input: { stateId: \"${state_id}\" }) { success issue { identifier state { name } } } }"
 }
 GRAPHQL
 )
