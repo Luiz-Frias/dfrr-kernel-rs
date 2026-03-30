@@ -876,8 +876,11 @@ fn build_rank_index_from_preparation_cancellable(
     preparation: ClusterPreparation,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ClusteredRankResult, ClusteringError> {
-    let mut rank_index = match RankIndex::build_cancellable(&preparation.assignments, cancellation)
-    {
+    let mut rank_index = match RankIndex::build_cancellable(
+        &preparation.assignments,
+        cancellation,
+        crate::dfrr::rank::TransportResolution::default(),
+    ) {
         Ok(rank_index) => rank_index,
         Err(crate::errors::RankIndexError::Cancelled { stage }) => {
             return Err(ClusteringError::Cancelled { stage });

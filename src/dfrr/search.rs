@@ -25,7 +25,9 @@ use crate::config::EfSearch;
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
-use crate::dfrr::rank::{ClusterCdfHandle, ClusterId, QueryRankStrategy, RankIndex};
+use crate::dfrr::rank::{
+    ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
+};
 use crate::errors::{
     FrontierError, GraphError, PivotError, RankIndexError, SearchError, VectorStoreError,
 };
@@ -349,7 +351,7 @@ struct Bq1State {
     base_max_weighted: Option<f32>,
     max_weighted: Option<f32>,
     alpha_weighted: Option<f32>,
-    cluster_scale: f32,
+    transport_table: QuantileTransportTable,
     query_word_weights: Vec<f32>,
     percentile_assist_sample_count: usize,
     percentile_assist_target_rank: Option<f32>,
@@ -427,9 +429,10 @@ impl Bq1Policy {
             resolve_bq1_percentile_assist_sample_count(config, Some(weighted_cutoff));
         let percentile_assist_target_rank =
             resolve_bq1_percentile_assist_target_rank(config, Some(weighted_cutoff));
-        let cluster_scale = rank_index
-            .cluster_scale(query_cluster)
-            .map_err(rank_index_to_search_error)?;
+        let transport_table = rank_index
+            .cluster_transport_table(query_cluster)
+            .map_err(rank_index_to_search_error)?
+            .clone();
 
         Ok(Self::Enabled(Bq1State {
             query_dimension: query_context.dimension(),
@@ -439,7 +442,7 @@ impl Bq1Policy {
             base_max_weighted: Some(weighted_cutoff),
             max_weighted: Some(weighted_cutoff),
             alpha_weighted: Some(weighted_cutoff * BQ1_ALPHA_RATIO),
-            cluster_scale,
+            transport_table,
             query_word_weights,
             percentile_assist_sample_count,
             percentile_assist_target_rank,
@@ -561,7 +564,7 @@ impl Bq1Policy {
         let Some(rank) = rank_context.percentile_rank(distance) else {
             return Ok(());
         };
-        let normalized_rank = (rank * state.cluster_scale).clamp(0.0, 1.0);
+        let normalized_rank = state.transport_table.normalize(rank);
         if normalized_rank > target_rank {
             return Ok(());
         }
@@ -2731,7 +2734,7 @@ mod tests {
                 base_max_weighted: Some(1.0),
                 max_weighted: Some(1.0),
                 alpha_weighted: Some(0.6),
-                cluster_scale: 1.0,
+                transport_table: QuantileTransportTable::default(),
                 query_word_weights: vec![1.0],
                 percentile_assist_sample_count: 2,
                 percentile_assist_target_rank: Some(0.5),
@@ -2980,21 +2983,30 @@ mod tests {
             FrontierRankSurface::ClusterPercentile,
         );
 
+        // Observations at distances that produce raw rank ≈ 0.5 in each cluster.
+        // c0 at 0.3: count_below = 2 (0.0, 0.2), rank = 2/4 = 0.5
+        // c1 at 1.0: count_below = 2 (0.0, 0.8), rank = 2/4 = 0.5
+        //
+        // After OT normalization:
+        //   c0.normalize(0.5) ≈ 0.25 (dense cluster median → low global percentile)
+        //   c1.normalize(0.5) ≈ 0.625 (sparse cluster median → high global percentile)
+        //
+        // With target_rank = 0.4: c0 passes (good sample), c1 filtered out.
         let mut dense_state = make_bq1_assist_state();
         {
             let dense_bq1 = dense_state
                 .bq1_policy
                 .state_mut()
                 .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
-            dense_bq1.percentile_assist_target_rank = Some(0.3);
-            dense_bq1.cluster_scale = rank_index.cluster_scale(c0).unwrap();
+            dense_bq1.percentile_assist_target_rank = Some(0.4);
+            dense_bq1.transport_table = rank_index.cluster_transport_table(c0).unwrap().clone();
         }
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 6,
                 weighted: 6.0,
             }),
-            0.2,
+            0.3,
             rank_context_c0,
             &mut dense_state,
         )
@@ -3006,15 +3018,15 @@ mod tests {
                 .bq1_policy
                 .state_mut()
                 .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
-            sparse_bq1.percentile_assist_target_rank = Some(0.3);
-            sparse_bq1.cluster_scale = rank_index.cluster_scale(c1).unwrap();
+            sparse_bq1.percentile_assist_target_rank = Some(0.4);
+            sparse_bq1.transport_table = rank_index.cluster_transport_table(c1).unwrap().clone();
         }
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 6,
                 weighted: 6.0,
             }),
-            0.8,
+            1.0,
             rank_context_c1,
             &mut sparse_state,
         )
