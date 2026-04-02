@@ -905,23 +905,6 @@ impl RankIndex {
             .ok_or(RankIndexError::UnknownCluster { cluster_id })
     }
 
-    /// Deterministic node ordering for one cluster.
-    ///
-    /// Nodes are returned in the same stable order used by the internal
-    /// cluster distribution: ascending raw distance, then ascending `NodeId`
-    /// for ties.
-    pub fn cluster_node_ids(&self, cluster_id: ClusterId) -> Result<Vec<NodeId>, RankIndexError> {
-        let distribution = self
-            .clusters
-            .get(&cluster_id)
-            .ok_or(RankIndexError::UnknownCluster { cluster_id })?;
-        let mut nodes = Vec::with_capacity(distribution.total_nodes);
-        for tied_nodes in distribution.distances.values() {
-            nodes.extend(tied_nodes.iter().copied());
-        }
-        Ok(nodes)
-    }
-
     /// Deterministic cluster-to-node groups in ascending `ClusterId` order.
     #[must_use]
     pub fn cluster_node_groups(&self) -> Vec<(ClusterId, Vec<NodeId>)> {
