@@ -404,6 +404,9 @@ pub struct DfrrKernelConfig {
     /// Versioned vector runtime path used for ready-state materialization.
     #[serde(default)]
     pub vector_runtime_path: DfrrVectorRuntimePathKind,
+    /// Shadow PQ instrumentation configuration (`None` = disabled).
+    #[serde(default)]
+    pub shadow_pq: Option<crate::pq::config::ShadowPQConfig>,
 }
 
 impl DfrrKernelConfig {
