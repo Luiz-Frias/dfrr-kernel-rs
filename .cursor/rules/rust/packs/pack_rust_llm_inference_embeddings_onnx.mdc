@@ -17,6 +17,10 @@ Use this pack for embedding pipelines, tokenizer/model caching, ONNX/runtime int
 - `.cursor/rules/rust/modules/70_testing_bench_fuzz.mdc`
 
 ## Optional add-ons
+- `.cursor/rules/rust/modules/0100_simd_portable_core_and_memory.mdc` (for explicit SIMD lane/tail patterns in inference kernels)
+- `.cursor/rules/rust/modules/0105_simd_dispatch_intrinsics_and_target_features.mdc` (if ISA-specialized kernels are added)
+- `.cursor/rules/rust/modules/0110_simd_validation_benchmarking_and_stability.mdc` (for parity/perf gates on SIMD paths)
+- `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (if enabling portable SIMD or ISA multiversion experiments)
 - `.cursor/rules/rust/modules/40_async_concurrency_and_services.mdc` (if inference is served asynchronously)
 - `.cursor/rules/rust/modules/28_unsafe_encapsulation.mdc` (if unsafe optimizations are required)
 

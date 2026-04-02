@@ -18,6 +18,8 @@ Use this pack for command-line tools, TUI apps, and developer utilities.
 ## Optional add-ons
 - `.cursor/rules/rust/modules/40_async_concurrency_and_services.mdc` (if the CLI is event-loop / async-heavy)
 - `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc` (if processing large inputs)
+- `.cursor/rules/rust/modules/0100_simd_portable_core_and_memory.mdc` (if CPU-bound CLI kernels are explicitly vectorized)
+- `.cursor/rules/rust/modules/0110_simd_validation_benchmarking_and_stability.mdc` (if SIMD benches/regression checks are maintained)
 - `.cursor/rules/rust/modules/12_smart_pointers_and_memory_mgmt.mdc` (if ownership is non-trivial)
 
 ## Priorities / conflict resolution

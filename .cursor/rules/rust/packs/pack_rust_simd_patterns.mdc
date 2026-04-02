@@ -1,0 +1,29 @@
+---
+globs: Cargo.toml,*.rs,crates/**,rustfmt.toml,deny.toml,clippy.toml,Cargo.lock
+alwaysApply: false
+---
+
+# Pack: Rust SIMD Patterns (Nightly)
+
+Use this pack for SIMD-focused kernel development, target-feature dispatch, and benchmarking-governed optimization work.
+
+## Load these modules (in order)
+- `.cursor/rules/rust/modules/00_rust_core_guardrails.mdc`
+- `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc`
+- `.cursor/rules/rust/modules/28_unsafe_encapsulation.mdc`
+- `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc`
+- `.cursor/rules/rust/modules/70_testing_bench_fuzz.mdc`
+- `.cursor/rules/rust/modules/95_experimental_opt_in.mdc`
+- `.cursor/rules/rust/modules/0100_simd_portable_core_and_memory.mdc`
+- `.cursor/rules/rust/modules/0105_simd_dispatch_intrinsics_and_target_features.mdc`
+- `.cursor/rules/rust/modules/0110_simd_validation_benchmarking_and_stability.mdc`
+
+## Optional add-ons
+- `.cursor/rules/rust/modules/15_modern_stdlib.mdc` (for `OnceLock`-based dispatch initialization and modern std patterns)
+- `.cursor/rules/rust/modules/50_macros_codegen_and_cfg.mdc` (if feature/cfg surfaces become complex)
+- `.cursor/rules/rust/modules/80_ffi_and_interop.mdc` (if SIMD kernels cross FFI boundaries)
+
+## Priorities / conflict resolution
+- Correctness + determinism > raw throughput
+- Measurement-backed optimization > assumption-backed tuning
+- Contained unsafe + explicit invariants > broad unsafe convenience

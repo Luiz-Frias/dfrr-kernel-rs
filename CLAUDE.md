@@ -14,6 +14,29 @@ The production default in the public monolith remains `hnsw_rs` in `semantic-cod
 - Three-lane query architecture (flat cosine → HNSW build → shadow PQ)
 - Memory-mapped snapshot persistence with CRC32 integrity
 
+## Cross-Repo Dependency Resolution
+
+Three sibling repos share SCA crates. ALL use the same pattern:
+
+```toml
+# Declare with crates.io version string:
+semantic-code-vector = "0.2.0"
+
+# Override to local checkout for development:
+[patch.crates-io]
+semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector" }
+```
+
+**Never use SSH git deps in dependency declarations** — only in top-level references.
+The `[patch]` section must use the same source key as the dep declaration.
+
+| Repo | Role |
+|------|------|
+| `semantic-code-agents-rs` | SCA monolith (ports, adapters, vector, CLI) |
+| `dfrr-kernel-rs` | DFRR search kernel (this repo, BSL-1.1) |
+| `bench-lab-rs` | Benchmark lab (consumes this kernel via bench pipeline) |
+| `ane-inference-rs` | Apple Neural Engine inference |
+
 ## Build & Development Commands
 
 ```bash
@@ -80,8 +103,10 @@ src/
 
 ### Dependencies
 
-- `semantic-code-shared` (from crates.io) — Error envelopes, Result<T>, concurrency primitives
-- `semantic-code-vector` (from crates.io) — SQ8 quantization, mmap primitives, HNSW types
+- `semantic-code-shared` — Error envelopes, Result<T>, concurrency primitives
+- `semantic-code-vector` — SQ8 quantization, mmap primitives, HNSW types
+
+Declared as crates.io version strings, resolved to local paths via `[patch.crates-io]` during development. See Cross-Repo Dependency Resolution above.
 
 ## Rust-Specific Rules
 
@@ -112,7 +137,7 @@ Pedantic + nursery clippy groups are enabled as warnings. Key denials in `Cargo.
 | `bacon` | Background TUI checker |
 | `cargo-nextest` | Fast test runner |
 
-- **Rust edition**: 2024 (`rust-version = "1.95.0"`, nightly channel)
+- **Rust edition**: 2024 (`rust-version = "1.96.0"`, nightly channel)
 - **Incremental compilation disabled** — sccache replaces it
 
 ## Structured Tracing

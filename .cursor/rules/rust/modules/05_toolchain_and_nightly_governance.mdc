@@ -25,6 +25,10 @@ Purpose: define **how** we use nightly Rust in this repo, and how we capture wha
 - **Bound experimental surface area**: isolate experiments to small modules or crates (contain risk, don’t avoid it).
 - **State the hypothesis** for any nightly feature adoption (what it improves and how we’ll verify).
 - **Record a post-op note** after adoption (see below).
+- **Treat portable SIMD as nightly-only policy**:
+  - `std::simd` / `portable_simd` requires nightly and must be behind Cargo feature gates in library crates.
+  - Keep scalar behavior as the default path when the feature is disabled.
+  - Keep `#[target_feature]` kernels out of default call paths unless selected by runtime dispatch.
 
 ## SHOULD
 - **Prefer deliberate design over reflexive patching**:
@@ -34,6 +38,13 @@ Purpose: define **how** we use nightly Rust in this repo, and how we capture wha
   - **Start with the hard pattern first**, then step down by elimination if it fails.
   - If results are unclear or negative, revert or quarantine behind a feature flag.
 - **Use a CI matrix** where compatibility matters (stable/beta/pinned nightly).
+- **Dispatch once, then run forever**:
+  - Detect CPU features once at process/module init and cache the chosen kernel.
+  - Avoid per-call or per-iteration runtime feature checks in hot paths.
+- **Benchmark lane width instead of assuming**:
+  - Validate `x4`/`x8`/`x16` lane choices per target CPU and compiler profile.
+- **Avoid combining `#[inline(always)]` with `#[target_feature]` by default**:
+  - Only allow when measurements show net wins and behavior remains test-parity with fallback paths.
 
 ## Priority Nightly Exploration Areas (Opt-In, Encouraged)
 These are the **priority** areas to experiment in, when aligned with the current task’s ROI:
@@ -67,6 +78,9 @@ After applying a **new** stable or experimental pattern, append a short note to:
 
 ## Quick checklist
 - Nightly usage is pinned and gated
+- Portable SIMD is nightly + Cargo-feature-gated in libraries
 - Hypothesis is explicit
 - Experiment is isolated and reversible
+- Runtime dispatch is detect-once-dispatch-forever
+- Lane count and target-feature choices are measurement-backed
 - Post-op note recorded

@@ -13,6 +13,11 @@ alwaysApply: false
 | "Enforce required fields before construction" | Typestate builder |
 | "State has state-specific data" | Enum with per-variant data |
 
+## Team Preference
+
+- Prefer state machine / typestate-builder modeling for workflow transitions when it makes invalid transitions impossible at compile time.
+- Keep designs clarity-first: if typestate complexity exceeds the safety benefit, use a simpler explicit enum/FSM with strong tests.
+
 ---
 
 ## Guardrails (Where I Mess Up)

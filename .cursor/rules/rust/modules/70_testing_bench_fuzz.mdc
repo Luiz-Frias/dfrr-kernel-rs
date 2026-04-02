@@ -60,3 +60,29 @@ When to use **Test-After**:
 - Async tests include timeouts and clean shutdowns
 - Benchmarks/fuzzing exist for critical or risky components
 - CI runs `cargo test` (and benchmarks when relevant)
+
+## SIMD-Specific Validation Addendum
+
+### MUST
+- Validate SIMD kernels against a scalar reference implementation (exact for integer, tolerance-bounded for float).
+- Cover tail-length edge cases around lane boundaries (`0`, `1`, `LANES-1`, `LANES`, `LANES+1`, `2*LANES-1`).
+- Add property tests that compare scalar and SIMD outputs across randomized inputs/distributions.
+- Validate across lane counts used in production (`x4`/`x8`/`x16` or equivalent), not only a single lane width.
+- Validate dispatch behavior with a detect-once policy (selected kernel remains stable across repeated calls).
+- Spot-check generated assembly for hot kernels in release mode to confirm intended vectorization and no accidental scalar fallback in SIMD paths.
+- Run a cross-target matrix for supported paths (baseline scalar + target-feature paths such as AVX2/NEON).
+
+### SHOULD
+- Benchmark kernel body and dispatch overhead separately.
+- Track per-lane/per-target baselines so regressions are attributable.
+- Include gather/scatter overlap tests that assert the documented policy (reject, preprocess, or deterministic resolution).
+- Include mask-tail tests that verify no out-of-bounds reads/writes under sanitizers or equivalent checks.
+
+### Quick checklist (SIMD)
+- Scalar parity contract is explicit (exact vs tolerance)
+- Tail-edge matrix includes short and non-multiple lengths
+- Property tests include adversarial values where relevant (`NaN`, infinities, zeros)
+- Cross-lane results are captured for each supported SIMD width
+- Assembly checks are recorded for the pinned toolchain
+- Cross-target results are captured for each enabled SIMD path
+- Dispatch behavior is verified as detect-once-dispatch-forever

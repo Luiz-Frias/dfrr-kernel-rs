@@ -17,6 +17,10 @@ Purpose: minimal, high-signal constraints that prevent common agent failure mode
 - **Experimental patterns are opt-in only**.
   - Do not introduce nightly/unstable features, research patterns, or “clever” type tricks unless the file/pack explicitly opts in.
   - When a pack opts in, favor advanced patterns if they improve capability and are documented.
+- **SIMD policy is explicit**.
+  - `std::simd` / `portable_simd` is nightly-only and must stay feature-gated behind `cfg` + Cargo features in libraries.
+  - Library defaults must keep a behavior-equivalent scalar path enabled.
+  - Runtime ISA dispatch must be detect-once-dispatch-forever; no repeated hot-loop feature probing.
 - **Correctness and safety > performance**.
   - Do not trade soundness for speed.
   - If an optimization introduces complexity or `unsafe`, it must be justified by measurement and guarded by tests.
@@ -45,3 +49,4 @@ Purpose: minimal, high-signal constraints that prevent common agent failure mode
 - No "clone as fix" without a concrete rationale
 - Any `unsafe` block includes a safety invariant and stays encapsulated
 - Experimental patterns only when explicitly opted in
+- Portable SIMD remains nightly + feature-gated with scalar fallback default

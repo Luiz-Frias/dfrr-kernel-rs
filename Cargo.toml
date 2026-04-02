@@ -41,9 +41,12 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [dependencies]
-# TODO: switch to crates.io versions after publishing (e.g. "0.2")
-semantic-code-shared = { git = "https://github.com/Luiz-Frias/semantic-code-agents-rs" }
-semantic-code-vector = { git = "https://github.com/Luiz-Frias/semantic-code-agents-rs" }
+# ─────────────────────────────────────────────────────────────────────────────
+# SCA crates (crates.io version strings; patched locally for dev)
+# Mirrors the bench-lab-rs pattern so all consumers resolve via [patch.crates-io].
+# ─────────────────────────────────────────────────────────────────────────────
+semantic-code-shared = "0.2.0"
+semantic-code-vector = "0.2.0"
 memmap2 = "0.9"
 ordered-float = { version = "4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -60,20 +63,24 @@ hnsw_rs = "0.3"
 tempfile = "3"
 trybuild = "1.0.98"
 loom = "0.7"
-semantic-code-testkit = { git = "https://github.com/Luiz-Frias/semantic-code-agents-rs" }
-semantic-code-adapters = { git = "https://github.com/Luiz-Frias/semantic-code-agents-rs" }
-semantic-code-domain = { git = "https://github.com/Luiz-Frias/semantic-code-agents-rs" }
-semantic-code-ports = { git = "https://github.com/Luiz-Frias/semantic-code-agents-rs" }
+semantic-code-testkit = "0.2.0"
+semantic-code-adapters = { version = "0.2.0", default-features = false }
+semantic-code-domain = "0.2.0"
+semantic-code-ports = "0.2.0"
 tracing-subscriber = "0.3"
 
-# Sibling-checkout overrides for standalone development.
-# [patch.crates-io]
-# semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared" }
-# semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector" }
-# semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit" }
-# semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters" }
-# semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain" }
-# semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports" }
+# ─────────────────────────────────────────────────────────────────────────────
+# Local overrides for sibling-checkout development.
+# Uses [patch.crates-io] so parent workspaces (sca, bench-lab-rs) that also
+# patch crates-io resolve to the same local crates — no version conflicts.
+# ─────────────────────────────────────────────────────────────────────────────
+[patch.crates-io]
+semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared" }
+semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector" }
+semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit" }
+semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters" }
+semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain" }
+semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports" }
 
 # =============================================================================
 # PROFILES

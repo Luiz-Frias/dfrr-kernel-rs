@@ -19,6 +19,8 @@ prototype → test → harden → expand loop with clear policy constraints.
 
 ## Optional add-ons
 - `.cursor/rules/rust/modules/60_perf_and_memory_hotpaths.mdc` (if hot paths emerge)
+- `.cursor/rules/rust/modules/0100_simd_portable_core_and_memory.mdc` (if explicit SIMD kernels are introduced)
+- `.cursor/rules/rust/modules/0110_simd_validation_benchmarking_and_stability.mdc` (if SIMD correctness/perf gates are required)
 - `.cursor/rules/rust/modules/20_types_traits_api_design.mdc` (if public APIs or plugin traits)
 - `.cursor/rules/rust/modules/35_state_machines_and_builders.mdc` (if workflows have complex states)
 - `.cursor/rules/rust/modules/50_macros_codegen_and_cfg.mdc` (if macro/codegen is involved)
