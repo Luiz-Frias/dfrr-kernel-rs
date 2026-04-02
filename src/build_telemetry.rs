@@ -96,10 +96,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[expect(
-    clippy::missing_const_for_fn,
-    reason = "test-only thread-local overrides make the runtime shape intentional"
-)]
+#[cfg(not(test))]
+const fn current_stage_telemetry_config() -> StageTelemetryConfig {
+    StageTelemetryConfig::production()
+}
+
+#[cfg(test)]
 fn current_stage_telemetry_config() -> StageTelemetryConfig {
     #[cfg(test)]
     if let Some(config) = TEST_STAGE_TELEMETRY_CONFIG.with(std::cell::Cell::get) {
