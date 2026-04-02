@@ -1579,6 +1579,86 @@ mod tests {
     }
 
     #[test]
+    fn load_dfrr_state_uses_requested_runtime_path() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors};
+
+        let raw_vectors: Vec<Vec<f32>> = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.7, 0.7, 0.0, 0.0],
+        ];
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(Vec::as_slice).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        build_graph(&mut graph, &vectors, config)?;
+        let clustered = build_clustered_rank_index(&vectors, 2)?;
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+        let state = DfrrReadyState {
+            graph,
+            vectors: crate::kernel::DfrrVectorRuntimeStore::Legacy(vectors),
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id: vec!["node_0".into(), "node_1".into(), "node_2".into()],
+        };
+        let identity = DfrrStateIdentity {
+            collection_identity: "runtime-path-override".into(),
+            state_fingerprint: 5150,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x5150),
+            node_count: 3,
+            dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+        };
+        let v2_dir = temp_root();
+        fs::create_dir_all(&v2_dir)?;
+        write_dfrr_state(&v2_dir, &state, &identity)?;
+
+        let legacy_loaded = load_dfrr_state(&v2_dir, &identity, None)?;
+        let legacy_loaded = legacy_loaded.expect("legacy restore should load persisted state");
+        assert_eq!(
+            legacy_loaded.configured_vector_runtime_path,
+            DfrrVectorRuntimePathKind::LegacyVectorIndexV0
+        );
+        assert_eq!(
+            legacy_loaded.resolved_vector_runtime_path,
+            DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0
+        );
+
+        let segmented_identity = DfrrStateIdentity {
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::SegmentedSourceV1,
+            ..identity
+        };
+        let segmented_loaded = load_dfrr_state(&v2_dir, &segmented_identity, None)?;
+        let segmented_loaded =
+            segmented_loaded.expect("segmented restore should load persisted state");
+        assert_eq!(
+            segmented_loaded.configured_vector_runtime_path,
+            DfrrVectorRuntimePathKind::SegmentedSourceV1
+        );
+        assert_eq!(
+            segmented_loaded.resolved_vector_runtime_path,
+            DfrrResolvedVectorRuntimePathKind::SegmentedSourceV1
+        );
+
+        fs::remove_dir_all(&v2_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn dfrr_state_persists_rank_index_deterministically() -> Result<(), Box<dyn std::error::Error>>
     {
         use crate::build::build_graph;
