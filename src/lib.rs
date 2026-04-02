@@ -84,11 +84,11 @@ pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
     VECTORS_FILE_NAME, write_f32_snapshot, write_quantized_snapshot,
 };
-pub use types::{NodeId, NodeIdError};
+pub use types::{NodeId, NodeIdError, SegmentId, SegmentIdError};
 pub use vectors::{
-    BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, QuantizedVectors,
-    StoredVectorSlice, VectorStore, VectorStoreFormat, VectorStoreMetadata,
-    quantize_query_to_binary,
+    BinaryVectors, Float32SegmentLayout, Float32Vectors, LegacyContiguousVectorStore,
+    NodeVectorAddress, QuantizedVectors, SegmentedFloat32Manifest, StoredVectorSlice, VectorStore,
+    VectorStoreFormat, VectorStoreMetadata, quantize_query_to_binary,
 };
 
 /// Returns the `dfrr_hnsw` crate version.
