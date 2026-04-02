@@ -9,7 +9,7 @@ use crate::graph::FlatGraph;
 use crate::kernel::DfrrReadyState;
 use crate::mmap::{MmapBytes, MmapGraph};
 use crate::vectors::{
-    BinaryVectors, Float32Vectors, QuantizedVectors, VectorStore, VectorStoreFormat,
+    BinaryVectors, Float32Vectors, QuantizedVectors, VectorStoreFormat,
 };
 use crc32fast::Hasher;
 use semantic_code_shared::CancellationToken;
@@ -769,11 +769,12 @@ pub(crate) fn write_dfrr_state(
     };
 
     // Write graph + f32 vectors using existing infrastructure.
-    write_f32_snapshot(
-        dfrr_dir,
-        &state.graph,
-        state.legacy_contiguous_vectors().as_inner(),
-    )?;
+    let legacy_vectors = state.legacy_contiguous_vectors().map_err(|error| {
+        SnapshotError::InvalidManifestLayout {
+            reason: format!("failed to materialize legacy contiguous vectors for persistence: {error}"),
+        }
+    })?;
+    write_f32_snapshot(dfrr_dir, &state.graph, &legacy_vectors)?;
 
     // Write binary vectors as raw LE u64 bytes.
     let bv_payload = binary_vectors_to_bytes(&state.binary_vectors);
@@ -924,7 +925,7 @@ pub(crate) fn load_dfrr_state(
     // We consume the vector MmapBytes from the snapshot to avoid copying
     // ~1 GB of f32 data into the heap.
     check_restore_cancelled(cancellation, "restore-vectors")?;
-    let vectors = reconstruct_f32_vectors(snapshot.vectors, dimension)?;
+    let legacy_vectors = reconstruct_f32_vectors(snapshot.vectors, dimension)?;
 
     // Load and validate binary vectors.
     let binary_vectors = load_binary_vectors(&paths, &meta, cancellation)?;
@@ -943,11 +944,44 @@ pub(crate) fn load_dfrr_state(
         "restored DFRR kernel state from persisted snapshot"
     );
 
+    let vectors = match meta.configured_vector_runtime_path {
+        DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => {
+            crate::kernel::DfrrVectorRuntimeStore::Legacy(legacy_vectors)
+        },
+        DfrrVectorRuntimePathKind::SegmentedSourceV1 => {
+            let segment_groups = rank_index
+                .cluster_node_groups()
+                .into_iter()
+                .map(|(cluster_id, nodes)| {
+                    Ok((
+                        crate::SegmentId::new(cluster_id.as_u32()).map_err(|error| {
+                            SnapshotError::InvalidManifestLayout {
+                                reason: format!(
+                                    "invalid segment id derived from cluster {} during restore: {error}",
+                                    cluster_id.as_u32()
+                                ),
+                            }
+                        })?,
+                        nodes,
+                    ))
+                })
+                .collect::<Result<Vec<_>, SnapshotError>>()?;
+
+            let segmented =
+                crate::SegmentedFloatVectors::from_legacy_grouped(&legacy_vectors, &segment_groups)
+                    .map_err(|error| SnapshotError::InvalidManifestLayout {
+                        reason: format!("failed to rebuild segmented runtime vectors: {error}"),
+                    })?;
+            crate::kernel::DfrrVectorRuntimeStore::Segmented(segmented)
+        },
+    };
+    let resolved_vector_runtime_path = vectors.resolved_path();
+
     Ok(Some(DfrrReadyState {
         graph,
         vectors,
         configured_vector_runtime_path: meta.configured_vector_runtime_path,
-        resolved_vector_runtime_path: meta.resolved_vector_runtime_path,
+        resolved_vector_runtime_path,
         binary_vectors,
         rank_index,
         query_strategy: meta.query_strategy,
@@ -1414,7 +1448,7 @@ mod tests {
         use crate::dfrr::clustering::build_clustered_rank_index;
         use crate::dfrr::rank::QueryRankStrategy;
         use crate::kernel::DfrrReadyState;
-        use crate::vectors::{BinaryVectors, Float32Vectors, VectorStore};
+        use crate::vectors::{BinaryVectors, Float32Vectors};
 
         // Build a small DFRR state from 8 random-ish vectors (dim=4).
         let raw_vectors: Vec<Vec<f32>> = vec![
@@ -1460,11 +1494,16 @@ mod tests {
             .normalize(0.5);
         let original_global_rank = clustered.rank_index.global_percentile_rank(0.7)?;
 
+        let vectors = crate::kernel::build_runtime_vectors(
+            DfrrVectorRuntimePathKind::SegmentedSourceV1,
+            vectors,
+            &clustered.rank_index,
+        )?;
         let state = DfrrReadyState {
             graph,
             vectors,
-            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
-            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::SegmentedSourceV1,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::SegmentedSourceV1,
             binary_vectors,
             rank_index: clustered.rank_index,
             query_strategy,
@@ -1583,7 +1622,7 @@ mod tests {
         };
         let state = DfrrReadyState {
             graph: graph_a,
-            vectors,
+            vectors: crate::kernel::DfrrVectorRuntimeStore::Legacy(vectors),
             configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
             resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
@@ -1681,7 +1720,7 @@ mod tests {
         };
         let state = DfrrReadyState {
             graph,
-            vectors,
+            vectors: crate::kernel::DfrrVectorRuntimeStore::Legacy(vectors),
             configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
             resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
@@ -1742,7 +1781,7 @@ mod tests {
 
         let state = DfrrReadyState {
             graph,
-            vectors,
+            vectors: crate::kernel::DfrrVectorRuntimeStore::Legacy(vectors),
             configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
             resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
