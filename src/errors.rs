@@ -1550,3 +1550,29 @@ impl From<IndexStateError> for ErrorEnvelope {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// PQ errors → ErrorEnvelope
+// ---------------------------------------------------------------------------
+
+impl From<crate::pq::error::PQError> for ErrorEnvelope {
+    fn from(error: crate::pq::error::PQError) -> Self {
+        use crate::pq::error::PQError;
+
+        let code = match &error {
+            PQError::DimensionMismatch { .. } => ErrorCode::new("pq", "dimension_mismatch"),
+            PQError::InsufficientTrainingData { .. } => {
+                ErrorCode::new("pq", "insufficient_training_data")
+            },
+            PQError::InvalidConfig { .. } => ErrorCode::new("pq", "invalid_config"),
+            PQError::TrainingFailed { .. } => ErrorCode::new("pq", "training_failed"),
+            PQError::CodebookDimensionMismatch { .. } => {
+                ErrorCode::new("pq", "codebook_dimension_mismatch")
+            },
+            PQError::CodeLengthMismatch { .. } => ErrorCode::new("pq", "code_length_mismatch"),
+            PQError::VectorStoreAccess { .. } => ErrorCode::new("pq", "vector_store_access"),
+        };
+
+        Self::unexpected(code, error.to_string(), ErrorClass::NonRetriable)
+    }
+}
