@@ -101,9 +101,81 @@ impl PQTightnessReport {
     pub const fn min_samples_for_decision() -> usize {
         MIN_SAMPLES_FOR_DECISION
     }
+
+    /// Persist this report as JSON to the given directory.
+    ///
+    /// Writes `pq_tightness_report.json` into `dir`. Creates the directory
+    /// if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO-wrapped error if directory creation or file write fails.
+    pub fn persist_to_dir(&self, dir: &std::path::Path) -> Result<(), PQReportPersistError> {
+        std::fs::create_dir_all(dir).map_err(|e| PQReportPersistError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+        let path = dir.join(PQ_REPORT_FILE_NAME);
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| PQReportPersistError::Serialize {
+                reason: e.to_string(),
+            })?;
+        std::fs::write(&path, json).map_err(|e| PQReportPersistError::Io { path, source: e })
+    }
+
+    /// Load a previously persisted report from the given directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file doesn't exist or contains invalid JSON.
+    pub fn load_from_dir(dir: &std::path::Path) -> Result<Option<Self>, PQReportPersistError> {
+        let path = dir.join(PQ_REPORT_FILE_NAME);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let json = std::fs::read_to_string(&path).map_err(|e| PQReportPersistError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        let report =
+            serde_json::from_str(&json).map_err(|e| PQReportPersistError::Deserialize {
+                path,
+                reason: e.to_string(),
+            })?;
+        Ok(Some(report))
+    }
 }
 
-/// Nearest-rank percentile from a sorted slice.
+/// File name for persisted PQ tightness reports.
+pub const PQ_REPORT_FILE_NAME: &str = "pq_tightness_report.json";
+
+/// Errors for PQ report persistence.
+#[derive(Debug, thiserror::Error)]
+pub enum PQReportPersistError {
+    /// IO error reading or writing the report file.
+    #[error("PQ report IO error at {}: {source}", path.display())]
+    Io {
+        /// File or directory path.
+        path: std::path::PathBuf,
+        /// Underlying IO error.
+        source: std::io::Error,
+    },
+    /// Serialization error.
+    #[error("PQ report serialization failed: {reason}")]
+    Serialize {
+        /// Error description.
+        reason: String,
+    },
+    /// Deserialization error.
+    #[error("PQ report deserialization failed at {}: {reason}", path.display())]
+    Deserialize {
+        /// File path.
+        path: std::path::PathBuf,
+        /// Error description.
+        reason: String,
+    },
+}
+
 /// Nearest-rank percentile from a sorted slice.
 ///
 /// `p_thousandths` is the percentile × 1000 (e.g., 500 = median, 950 = p95).
@@ -289,5 +361,45 @@ mod tests {
         let json = serde_json::to_string_pretty(&report).unwrap();
         let deserialized: PQTightnessReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, deserialized);
+    }
+
+    #[test]
+    fn persist_and_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = PQTightnessReport {
+            sample_count: 100,
+            overall: RatioStats {
+                count: 100,
+                median: 1.3,
+                p95: 1.7,
+                p99: 2.0,
+            },
+            intra_cluster: RatioStats {
+                count: 60,
+                median: 1.2,
+                p95: 1.5,
+                p99: 1.8,
+            },
+            cross_cluster: RatioStats {
+                count: 40,
+                median: 1.5,
+                p95: 2.0,
+                p99: 2.3,
+            },
+            embedding_model: Some("test-persist".to_owned()),
+        };
+
+        report.persist_to_dir(dir.path()).unwrap();
+        let loaded = PQTightnessReport::load_from_dir(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report, loaded);
+    }
+
+    #[test]
+    fn load_from_empty_dir_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = PQTightnessReport::load_from_dir(dir.path()).unwrap();
+        assert!(loaded.is_none());
     }
 }
