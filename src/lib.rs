@@ -45,7 +45,10 @@ pub mod types;
 pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
-pub use config::{ClusterCount, ClusteringConfig, DfrrConfig, EfSearch, QueryRankStrategyKind};
+pub use config::{
+    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch,
+    QueryRankStrategyKind,
+};
 pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
     build_clustered_rank_index_with_resolution, build_stride_centroids,
@@ -83,8 +86,9 @@ pub use snapshot::{
 };
 pub use types::{NodeId, NodeIdError};
 pub use vectors::{
-    BinaryVectors, Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore,
-    VectorStoreFormat, VectorStoreMetadata, quantize_query_to_binary,
+    BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, QuantizedVectors,
+    StoredVectorSlice, VectorStore, VectorStoreFormat, VectorStoreMetadata,
+    quantize_query_to_binary,
 };
 
 /// Returns the `dfrr_hnsw` crate version.

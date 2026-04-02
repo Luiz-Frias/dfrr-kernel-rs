@@ -1414,7 +1414,11 @@ impl From<VectorStoreError> for ErrorEnvelope {
             | VectorStoreError::ReadOnlyBackend { operation } => {
                 envelope = envelope.with_metadata("operation", operation.to_string());
             },
-            VectorStoreError::MmapAlignment { kind, got, required } => {
+            VectorStoreError::MmapAlignment {
+                kind,
+                got,
+                required,
+            } => {
                 envelope = envelope
                     .with_metadata("kind", (*kind).to_string())
                     .with_metadata("got", got.to_string())
