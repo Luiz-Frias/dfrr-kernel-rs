@@ -412,7 +412,6 @@ impl DfrrKernelConfig {
         hasher.write_u8(1);
         hasher.write_dfrr_config(self.graph_config);
         hasher.write_clustering_config(self.clustering);
-        hasher.write_vector_runtime_path(self.vector_runtime_path);
         DfrrReadyStateConfigFingerprint::new(hasher.finish())
     }
 }
@@ -493,13 +492,6 @@ impl StableFingerprint64 {
         }
     }
 
-    fn write_vector_runtime_path(&mut self, path: DfrrVectorRuntimePathKind) {
-        match path {
-            DfrrVectorRuntimePathKind::SegmentedSourceV1 => self.write_u8(0),
-            DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => self.write_u8(1),
-        }
-    }
-
     const fn finish(self) -> u64 {
         self.state
     }
@@ -526,10 +518,6 @@ mod tests {
             },
             ..base
         };
-        let changed_runtime_path = DfrrKernelConfig {
-            vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
-            ..base
-        };
 
         assert_ne!(
             base.ready_state_config_fingerprint(),
@@ -539,14 +527,10 @@ mod tests {
             base.ready_state_config_fingerprint(),
             changed_clusters.ready_state_config_fingerprint()
         );
-        assert_ne!(
-            base.ready_state_config_fingerprint(),
-            changed_runtime_path.ready_state_config_fingerprint()
-        );
     }
 
     #[test]
-    fn ready_state_fingerprint_ignores_loop_only_search_knobs() {
+    fn ready_state_fingerprint_ignores_runtime_only_knobs() {
         let base = DfrrKernelConfig::default();
         let changed_loop = DfrrKernelConfig {
             loop_config: DfrrLoopConfig {
@@ -555,10 +539,18 @@ mod tests {
             },
             ..base
         };
+        let changed_runtime_path = DfrrKernelConfig {
+            vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            ..base
+        };
 
         assert_eq!(
             base.ready_state_config_fingerprint(),
             changed_loop.ready_state_config_fingerprint()
+        );
+        assert_eq!(
+            base.ready_state_config_fingerprint(),
+            changed_runtime_path.ready_state_config_fingerprint()
         );
     }
 }
