@@ -76,13 +76,24 @@ impl DfrrVectorRuntimeStore {
         }
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.len(),
+            Self::Segmented(vectors) => vectors.len(),
+        }
+    }
+
     pub(crate) fn materialize_legacy_contiguous(&self) -> Result<Float32Vectors, ErrorEnvelope> {
         match self {
             Self::Legacy(vectors) => Ok(vectors.clone()),
             Self::Segmented(vectors) => vectors.to_legacy_contiguous().map_err(|error| {
                 ErrorEnvelope::unexpected(
                     ErrorCode::new("vector", "dfrr_segmented_materialize_legacy"),
-                    format!("failed to materialize segmented vectors as contiguous floats: {error}"),
+                    format!(
+                        "failed to materialize segmented vectors as contiguous floats: {error}"
+                    ),
                     ErrorClass::NonRetriable,
                 )
             }),
@@ -142,12 +153,14 @@ impl DfrrReadyState {
     }
 
     #[must_use]
-    fn search_vector_store(&self) -> DfrrVectorRuntimeStoreRef<'_> {
+    const fn search_vector_store(&self) -> DfrrVectorRuntimeStoreRef<'_> {
         match &self.vectors {
             DfrrVectorRuntimeStore::Legacy(vectors) => {
                 DfrrVectorRuntimeStoreRef::Legacy(LegacyContiguousVectorStore::new(vectors))
             },
-            DfrrVectorRuntimeStore::Segmented(vectors) => DfrrVectorRuntimeStoreRef::Segmented(vectors),
+            DfrrVectorRuntimeStore::Segmented(vectors) => {
+                DfrrVectorRuntimeStoreRef::Segmented(vectors)
+            },
         }
     }
 }
@@ -1049,56 +1062,56 @@ impl VectorKernel for DfrrKernel {
                 let entry = coordinator.entry_for_key(&binding.ready_key)?;
                 loop {
                     if binding.snapshot_dir.is_some() {
-                        let work =
-                            DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
+                        let work = Self::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
                         coordinator.register_binding(binding.clone())?;
                         match work {
                             EntryWork::Ready(_state) => return Ok(()),
                             EntryWork::Wait => {
-                                DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                                Self::wait_for_ready_state(&entry, cancellation)?;
                                 continue;
                             },
                             EntryWork::Leader => {},
                         }
 
-                        match DfrrKernel::try_restore_ready_state(&binding, cancellation) {
+                        match Self::try_restore_ready_state(&binding, cancellation) {
                             Ok(Some(state)) => {
                                 coordinator.publish_ready_state(&entry, &binding, &state)?;
                                 return Ok(());
                             },
-                            Ok(None) => match DfrrKernel::promote_restore_to_building(&entry)? {
+                            Ok(None) => match Self::promote_restore_to_building(&entry)? {
                                 EntryWork::Ready(_state) => return Ok(()),
                                 EntryWork::Wait => {
-                                    DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                                    Self::wait_for_ready_state(&entry, cancellation)?;
                                     continue;
                                 },
                                 EntryWork::Leader => {},
                             },
                             Err(error) => {
-                                DfrrKernel::publish_error_state(&entry, &error)?;
+                                Self::publish_error_state(&entry, &error)?;
                                 return Err(error);
                             },
                         }
                     } else {
-                        let work = DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Building)?;
+                        let work = Self::claim_terminal_phase(&entry, EntryPhase::Building)?;
                         coordinator.register_binding(binding.clone())?;
                         match work {
                             EntryWork::Ready(_state) => return Ok(()),
                             EntryWork::Wait => {
-                                DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                                Self::wait_for_ready_state(&entry, cancellation)?;
                                 continue;
                             },
                             EntryWork::Leader => {},
                         }
                     }
 
-                    match coordinator.build_ready_state_from_source(&binding, source, cancellation) {
+                    match coordinator.build_ready_state_from_source(&binding, source, cancellation)
+                    {
                         Ok(state) => {
                             coordinator.publish_ready_state(&entry, &binding, &state)?;
                             return Ok(());
                         },
                         Err(error) => {
-                            DfrrKernel::publish_error_state(&entry, &error)?;
+                            Self::publish_error_state(&entry, &error)?;
                             return Err(error);
                         },
                     }
@@ -1428,7 +1441,7 @@ fn build_dfrr_state_from_rows(
     let borrowed_rows = rows.rows().collect::<Vec<_>>();
     let vector_slices = borrowed_rows
         .iter()
-        .map(|row| row.vector())
+        .map(ExactVectorRowView::vector)
         .collect::<Vec<_>>();
     let node_to_id = borrowed_rows
         .iter()
@@ -1491,7 +1504,8 @@ fn build_dfrr_state_from_vector_slices(
     .map_err(map_dfrr_clustering_error)?;
 
     let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
-    let vectors = build_runtime_vectors(config.vector_runtime_path, vectors, &clustered.rank_index)?;
+    let vectors =
+        build_runtime_vectors(config.vector_runtime_path, vectors, &clustered.rank_index)?;
     let resolved_vector_runtime_path = vectors.resolved_path();
 
     tracing::info!(
@@ -1569,7 +1583,9 @@ pub(crate) fn build_runtime_vectors(
     rank_index: &RankIndex,
 ) -> Result<DfrrVectorRuntimeStore, ErrorEnvelope> {
     match configured_path {
-        DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => Ok(DfrrVectorRuntimeStore::Legacy(vectors)),
+        DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => {
+            Ok(DfrrVectorRuntimeStore::Legacy(vectors))
+        },
         DfrrVectorRuntimePathKind::SegmentedSourceV1 => {
             let segment_groups = rank_index
                 .cluster_node_groups()

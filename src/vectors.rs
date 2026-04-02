@@ -1106,15 +1106,18 @@ impl SegmentedFloatVectors {
                 VectorStoreError::SegmentCountConversionOverflow { value: nodes.len() }
             })?;
             let mut payload = Vec::with_capacity(
-                nodes.len()
+                nodes
+                    .len()
                     .checked_mul(dimension)
                     .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?,
             );
             for (row_offset, &node) in nodes.iter().enumerate() {
                 let node_index = node.try_to_usize()?;
-                let slot = addresses.get_mut(node_index).ok_or(VectorStoreError::InvalidNodeIndex {
-                    node: node.as_u32(),
-                    vector_count: u32::try_from(expected_count).unwrap_or(u32::MAX),
+                let slot = addresses.get_mut(node_index).ok_or_else(|| {
+                    VectorStoreError::InvalidNodeIndex {
+                        node: node.as_u32(),
+                        vector_count: u32::try_from(expected_count).unwrap_or(u32::MAX),
+                    }
                 })?;
                 if slot.is_some() {
                     return Err(VectorStoreError::InvalidSegmentLayout {
@@ -1160,13 +1163,12 @@ impl SegmentedFloatVectors {
             });
         }
 
-        let addresses = addresses
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or(VectorStoreError::SegmentAddressCountMismatch {
+        let addresses = addresses.into_iter().collect::<Option<Vec<_>>>().ok_or(
+            VectorStoreError::SegmentAddressCountMismatch {
                 expected: expected_count,
                 found: assigned_count,
-            })?;
+            },
+        )?;
 
         Self::from_manifest_and_segments(
             SegmentedFloat32Manifest {
