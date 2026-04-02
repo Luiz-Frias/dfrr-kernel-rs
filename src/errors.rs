@@ -548,6 +548,22 @@ pub enum VectorStoreError {
         /// Operation that is not supported.
         operation: &'static str,
     },
+    /// Mmap payload does not satisfy alignment or length requirements for f32 reinterpretation.
+    #[error("mmap alignment error: {kind} (got={got}, required={required})")]
+    MmapAlignment {
+        /// Short description of the alignment violation kind.
+        kind: &'static str,
+        /// Observed numeric value (byte length, address, or 0 when not applicable).
+        got: usize,
+        /// Required alignment or size constraint (0 when not applicable).
+        required: usize,
+    },
+    /// Attempted mutation on a read-only memory-mapped vector store.
+    #[error("vector store backend is read-only (mmap): {operation}")]
+    ReadOnlyBackend {
+        /// Operation that requires mutation.
+        operation: &'static str,
+    },
 }
 
 /// Errors for clustering operations during DFRR state initialization.
@@ -1394,8 +1410,15 @@ impl From<VectorStoreError> for ErrorEnvelope {
             VectorStoreError::Quantization(inner) => {
                 envelope = envelope.with_metadata("quantization_error", inner.to_string());
             },
-            VectorStoreError::UnsupportedBackend { operation, .. } => {
+            VectorStoreError::UnsupportedBackend { operation, .. }
+            | VectorStoreError::ReadOnlyBackend { operation } => {
                 envelope = envelope.with_metadata("operation", operation.to_string());
+            },
+            VectorStoreError::MmapAlignment { kind, got, required } => {
+                envelope = envelope
+                    .with_metadata("kind", (*kind).to_string())
+                    .with_metadata("got", got.to_string())
+                    .with_metadata("required", required.to_string());
             },
         }
         envelope
