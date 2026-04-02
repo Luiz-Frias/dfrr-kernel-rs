@@ -8,9 +8,7 @@ use crate::errors::{GraphError, SnapshotError};
 use crate::graph::FlatGraph;
 use crate::kernel::DfrrReadyState;
 use crate::mmap::{MmapBytes, MmapGraph};
-use crate::vectors::{
-    BinaryVectors, Float32Vectors, QuantizedVectors, VectorStoreFormat,
-};
+use crate::vectors::{BinaryVectors, Float32Vectors, QuantizedVectors, VectorStoreFormat};
 use crc32fast::Hasher;
 use semantic_code_shared::CancellationToken;
 use serde::{Deserialize, Serialize};
@@ -771,7 +769,9 @@ pub(crate) fn write_dfrr_state(
     // Write graph + f32 vectors using existing infrastructure.
     let legacy_vectors = state.legacy_contiguous_vectors().map_err(|error| {
         SnapshotError::InvalidManifestLayout {
-            reason: format!("failed to materialize legacy contiguous vectors for persistence: {error}"),
+            reason: format!(
+                "failed to materialize legacy contiguous vectors for persistence: {error}"
+            ),
         }
     })?;
     write_f32_snapshot(dfrr_dir, &state.graph, &legacy_vectors)?;
