@@ -49,6 +49,10 @@ pub use config::{
     ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch,
     QueryRankStrategyKind,
 };
+pub use dfrr::batch::{
+    SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
+    bounded_batch_channel, score_segment_batches,
+};
 pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
     build_clustered_rank_index_with_resolution, build_stride_centroids,

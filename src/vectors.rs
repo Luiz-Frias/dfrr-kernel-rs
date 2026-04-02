@@ -1094,16 +1094,21 @@ impl SegmentedFloatVectors {
         &self.manifest
     }
 
-    fn vector_slice_f32(&self, node: NodeId) -> Result<&[f32], VectorStoreError> {
+    /// Resolve the physical segment address for a logical node.
+    pub fn node_address(&self, node: NodeId) -> Result<NodeVectorAddress, VectorStoreError> {
         let node_index = node.try_to_usize()?;
-        let address =
-            self.manifest
-                .addresses
-                .get(node_index)
-                .ok_or(VectorStoreError::InvalidNodeIndex {
-                    node: node.as_u32(),
-                    vector_count: self.count_u32()?,
-                })?;
+        self.manifest
+            .addresses
+            .get(node_index)
+            .copied()
+            .ok_or(VectorStoreError::InvalidNodeIndex {
+                node: node.as_u32(),
+                vector_count: self.count_u32()?,
+            })
+    }
+
+    fn vector_slice_f32(&self, node: NodeId) -> Result<&[f32], VectorStoreError> {
+        let address = self.node_address(node)?;
         let segment_index = *self.segment_lookup.get(&address.segment_id).ok_or(
             VectorStoreError::InvalidSegmentLayout {
                 segment_id: address.segment_id.as_u32(),
