@@ -1550,7 +1550,7 @@ mod tests {
         #[allow(clippy::unwrap_used, reason = "test assertion")]
         let assignments = assign_to_nearest_centroid(&store, &centroids).unwrap();
 
-        let mut sizes = vec![0_usize; 4];
+        let mut sizes = [0_usize; 4];
         for a in &assignments {
             #[allow(clippy::indexing_slicing, reason = "cluster id < 4 by construction")]
             {
