@@ -953,37 +953,14 @@ pub(crate) fn load_dfrr_state(
         "restored DFRR kernel state from persisted snapshot"
     );
 
-    let vectors = match expected.requested_vector_runtime_path {
-        DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => {
-            crate::kernel::DfrrVectorRuntimeStore::Legacy(legacy_vectors)
-        },
-        DfrrVectorRuntimePathKind::SegmentedSourceV1 => {
-            let segment_groups = rank_index
-                .cluster_node_groups()
-                .into_iter()
-                .map(|(cluster_id, nodes)| {
-                    Ok((
-                        crate::SegmentId::new(cluster_id.as_u32()).map_err(|error| {
-                            SnapshotError::InvalidManifestLayout {
-                                reason: format!(
-                                    "invalid segment id derived from cluster {} during restore: {error}",
-                                    cluster_id.as_u32()
-                                ),
-                            }
-                        })?,
-                        nodes,
-                    ))
-                })
-                .collect::<Result<Vec<_>, SnapshotError>>()?;
-
-            let segmented =
-                crate::SegmentedFloatVectors::from_legacy_grouped(&legacy_vectors, &segment_groups)
-                    .map_err(|error| SnapshotError::InvalidManifestLayout {
-                        reason: format!("failed to rebuild segmented runtime vectors: {error}"),
-                    })?;
-            crate::kernel::DfrrVectorRuntimeStore::Segmented(segmented)
-        },
-    };
+    let vectors = crate::kernel::build_runtime_vectors(
+        expected.requested_vector_runtime_path,
+        legacy_vectors,
+        &rank_index,
+    )
+    .map_err(|error| SnapshotError::InvalidManifestLayout {
+        reason: format!("failed to rebuild runtime vectors during restore: {error}"),
+    })?;
     let resolved_vector_runtime_path = vectors.resolved_path();
 
     Ok(Some(DfrrReadyState {

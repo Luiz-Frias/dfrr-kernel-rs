@@ -927,12 +927,10 @@ impl RankIndex {
     pub fn cluster_node_groups(&self) -> Vec<(ClusterId, Vec<NodeId>)> {
         self.clusters
             .iter()
-            .map(|(&cluster_id, distribution)| {
-                let mut nodes = Vec::with_capacity(distribution.total_nodes);
-                for tied_nodes in distribution.distances.values() {
-                    nodes.extend(tied_nodes.iter().copied());
-                }
-                (cluster_id, nodes)
+            .filter_map(|(&cluster_id, _distribution)| {
+                self.cluster_node_ids(cluster_id)
+                    .ok()
+                    .map(|nodes| (cluster_id, nodes))
             })
             .collect()
     }
