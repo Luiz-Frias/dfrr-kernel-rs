@@ -578,9 +578,21 @@ impl Float32Vectors {
                 // - Lifetime: the returned slice borrows `self`, which owns
                 //   the `MmapBytes`. The mmap stays mapped for the lifetime
                 //   of `self` (RAII unmapped on drop).
-                // - Content: the mmap contains native-endian f32 values
-                //   written by `write_f32_snapshot` on this platform.
+
+                // - Content: the mmap contains little-endian f32 values
+                //   written by `write_f32_snapshot`.
+                #[cfg(target_endian = "little")]
                 unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count) }
+                #[cfg(target_endian = "big")]
+                {
+                    // Decode little-endian bytes to native format
+                    let mut vectors = Vec::with_capacity(*float_count);
+                    for chunk in bytes.chunks_exact(4) {
+                        vectors.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                    vectors.into_boxed_slice()
+                }
+
             },
         }
     }
