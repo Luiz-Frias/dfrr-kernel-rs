@@ -240,6 +240,7 @@ struct WarmBinding {
     ready_key: KernelStateKey,
     snapshot_dir: Option<PathBuf>,
     allow_persist: bool,
+    requested_vector_runtime_path: DfrrVectorRuntimePathKind,
 }
 
 impl WarmBinding {
@@ -247,6 +248,7 @@ impl WarmBinding {
         index: &VectorIndex,
         context: &VectorKernelWarmContext,
         config_fingerprint: DfrrReadyStateConfigFingerprint,
+        requested_vector_runtime_path: DfrrVectorRuntimePathKind,
     ) -> Self {
         let collection_identity = Arc::<str>::from(context.collection_identity.clone());
         Self {
@@ -254,6 +256,7 @@ impl WarmBinding {
             ready_key: KernelStateKey::from_index(index, collection_identity, config_fingerprint),
             snapshot_dir: context.snapshot_dir.clone(),
             allow_persist: context.allow_persist,
+            requested_vector_runtime_path,
         }
     }
 }
@@ -1042,7 +1045,12 @@ impl VectorKernel for DfrrKernel {
         context: &VectorKernelWarmContext,
         cancellation: Option<&CancellationToken>,
     ) -> semantic_code_shared::Result<()> {
-        let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
+        let binding = WarmBinding::from_context(
+            index,
+            context,
+            self.config_fingerprint,
+            self.config.vector_runtime_path,
+        );
         self.ensure_warm_ready_for(index, &binding, cancellation)
             .map(|_| ())
     }
@@ -1057,7 +1065,12 @@ impl VectorKernel for DfrrKernel {
         match source {
             VectorKernelWarmSource::LegacyVectorIndex(_) => self.warm(index, context, cancellation),
             VectorKernelWarmSource::PublishedGeneration(source) => {
-                let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
+                let binding = WarmBinding::from_context(
+                    index,
+                    context,
+                    self.config_fingerprint,
+                    self.config.vector_runtime_path,
+                );
                 let coordinator = DfrrReadyStateCoordinator::new(self);
                 let entry = coordinator.entry_for_key(&binding.ready_key)?;
                 loop {
@@ -1249,6 +1262,7 @@ fn persisted_identity(binding: &WarmBinding) -> Result<DfrrStateIdentity, ErrorE
             .with_metadata("count", binding.ready_key.active_count.to_string())
         })?,
         dimension: binding.ready_key.dimension,
+        requested_vector_runtime_path: binding.requested_vector_runtime_path,
     })
 }
 
@@ -1857,6 +1871,7 @@ mod tests {
             config_fingerprint: DfrrKernelConfig::default().ready_state_config_fingerprint(),
             node_count: 0,
             dimension: 0,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::SegmentedSourceV1,
         };
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -2074,6 +2089,7 @@ mod tests {
             &index,
             &VectorKernelWarmContext::new("failed-search", None, false),
             kernel.config_fingerprint,
+            kernel.config.vector_runtime_path,
         );
         let entry = kernel.entry_for_key(&binding.ready_key)?;
         {

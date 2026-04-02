@@ -713,6 +713,8 @@ pub(crate) struct DfrrStateIdentity {
     pub node_count: u32,
     /// Expected vector dimension for the state.
     pub dimension: u32,
+    /// Runtime path requested by the active kernel config.
+    pub requested_vector_runtime_path: DfrrVectorRuntimePathKind,
 }
 
 /// Resolved paths for DFRR state companion files.
@@ -767,14 +769,21 @@ pub(crate) fn write_dfrr_state(
     };
 
     // Write graph + f32 vectors using existing infrastructure.
-    let legacy_vectors = state.legacy_contiguous_vectors().map_err(|error| {
-        SnapshotError::InvalidManifestLayout {
-            reason: format!(
-                "failed to materialize legacy contiguous vectors for persistence: {error}"
-            ),
-        }
-    })?;
-    write_f32_snapshot(dfrr_dir, &state.graph, &legacy_vectors)?;
+    match &state.vectors {
+        crate::kernel::DfrrVectorRuntimeStore::Legacy(vectors) => {
+            write_f32_snapshot(dfrr_dir, &state.graph, vectors)?;
+        },
+        crate::kernel::DfrrVectorRuntimeStore::Segmented(_) => {
+            let legacy_vectors = state.legacy_contiguous_vectors().map_err(|error| {
+                SnapshotError::InvalidManifestLayout {
+                    reason: format!(
+                        "failed to materialize legacy contiguous vectors for persistence: {error}"
+                    ),
+                }
+            })?;
+            write_f32_snapshot(dfrr_dir, &state.graph, &legacy_vectors)?;
+        },
+    }
 
     // Write binary vectors as raw LE u64 bytes.
     let bv_payload = binary_vectors_to_bytes(&state.binary_vectors);
@@ -944,7 +953,7 @@ pub(crate) fn load_dfrr_state(
         "restored DFRR kernel state from persisted snapshot"
     );
 
-    let vectors = match meta.configured_vector_runtime_path {
+    let vectors = match expected.requested_vector_runtime_path {
         DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => {
             crate::kernel::DfrrVectorRuntimeStore::Legacy(legacy_vectors)
         },
@@ -980,7 +989,7 @@ pub(crate) fn load_dfrr_state(
     Ok(Some(DfrrReadyState {
         graph,
         vectors,
-        configured_vector_runtime_path: meta.configured_vector_runtime_path,
+        configured_vector_runtime_path: expected.requested_vector_runtime_path,
         resolved_vector_runtime_path,
         binary_vectors,
         rank_index,
@@ -1515,6 +1524,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xabc),
             node_count: 8,
             dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::SegmentedSourceV1,
         };
 
         // Write state to a temp directory (simulating a V2 snapshot dir).
@@ -1644,6 +1654,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x111),
             node_count: 4,
             dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
         };
         let second_identity = DfrrStateIdentity {
             collection_identity: "deterministic-rank-b".into(),
@@ -1651,6 +1662,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x222),
             node_count: 4,
             dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
         };
 
         write_dfrr_state(&first_dir, &state, &first_identity)?;
@@ -1676,6 +1688,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xdef),
             node_count: 1,
             dimension: 2,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
         };
         let v2_dir = temp_root();
         let state_paths = DfrrStatePaths::new(&v2_dir, identity.config_fingerprint);
@@ -1734,6 +1747,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x909),
             node_count: 2,
             dimension: 2,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
         };
         let v2_dir = temp_root();
         fs::create_dir_all(&v2_dir)?;
@@ -1799,6 +1813,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xaaa),
             node_count: 4,
             dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
         };
         let second = DfrrStateIdentity {
             collection_identity: "config-a".into(),
@@ -1806,6 +1821,7 @@ mod tests {
             config_fingerprint: DfrrReadyStateConfigFingerprint::new(0xbbb),
             node_count: 4,
             dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
         };
 
         write_dfrr_state(&v2_dir, &state, &first)?;
@@ -1818,6 +1834,86 @@ mod tests {
         assert_ne!(first_root.meta, second_root.meta);
         assert!(load_dfrr_state(&v2_dir, &first, None)?.is_some());
         assert!(load_dfrr_state(&v2_dir, &second, None)?.is_some());
+
+        fs::remove_dir_all(&v2_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn load_dfrr_state_uses_requested_runtime_path() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::build::build_graph;
+        use crate::config::DfrrConfig;
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::rank::QueryRankStrategy;
+        use crate::kernel::DfrrReadyState;
+        use crate::vectors::{BinaryVectors, Float32Vectors};
+
+        let raw_vectors: Vec<Vec<f32>> = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.7, 0.7, 0.0, 0.0],
+        ];
+        let vectors = Float32Vectors::from_f32(&raw_vectors)?;
+        let bv_slices: Vec<&[f32]> = raw_vectors.iter().map(Vec::as_slice).collect();
+        let binary_vectors = BinaryVectors::from_f32_vectors(bv_slices.as_slice())?;
+        let config = DfrrConfig {
+            max_neighbors: 4,
+            ..DfrrConfig::default()
+        };
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)?;
+        build_graph(&mut graph, &vectors, config)?;
+        let clustered = build_clustered_rank_index(&vectors, 2)?;
+        let query_strategy = QueryRankStrategy::StaticCluster {
+            cluster_id: clustered.default_cluster,
+        };
+        let state = DfrrReadyState {
+            graph,
+            vectors: crate::kernel::DfrrVectorRuntimeStore::Legacy(vectors),
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
+            binary_vectors,
+            rank_index: clustered.rank_index,
+            query_strategy,
+            node_to_id: vec!["node_0".into(), "node_1".into(), "node_2".into()],
+        };
+        let identity = DfrrStateIdentity {
+            collection_identity: "runtime-path-override".into(),
+            state_fingerprint: 5150,
+            config_fingerprint: DfrrReadyStateConfigFingerprint::new(0x5150),
+            node_count: 3,
+            dimension: 4,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+        };
+        let v2_dir = temp_root();
+        fs::create_dir_all(&v2_dir)?;
+        write_dfrr_state(&v2_dir, &state, &identity)?;
+
+        let legacy_loaded = load_dfrr_state(&v2_dir, &identity, None)?;
+        let legacy_loaded = legacy_loaded.expect("legacy restore should load persisted state");
+        assert_eq!(
+            legacy_loaded.configured_vector_runtime_path,
+            DfrrVectorRuntimePathKind::LegacyVectorIndexV0
+        );
+        assert_eq!(
+            legacy_loaded.resolved_vector_runtime_path,
+            DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0
+        );
+
+        let segmented_identity = DfrrStateIdentity {
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::SegmentedSourceV1,
+            ..identity
+        };
+        let segmented_loaded = load_dfrr_state(&v2_dir, &segmented_identity, None)?;
+        let segmented_loaded =
+            segmented_loaded.expect("segmented restore should load persisted state");
+        assert_eq!(
+            segmented_loaded.configured_vector_runtime_path,
+            DfrrVectorRuntimePathKind::SegmentedSourceV1
+        );
+        assert_eq!(
+            segmented_loaded.resolved_vector_runtime_path,
+            DfrrResolvedVectorRuntimePathKind::SegmentedSourceV1
+        );
 
         fs::remove_dir_all(&v2_dir)?;
         Ok(())
