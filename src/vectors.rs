@@ -1108,10 +1108,6 @@ impl SegmentedFloatVectors {
     ///
     /// Each tuple represents one physical segment and the logical nodes that
     /// should be packed into it in the provided order.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "segmented vector construction requires step-by-step manifest + layout + data copy orchestration"
-    )]
     pub fn from_legacy_grouped(
         vectors: &Float32Vectors,
         segment_nodes: &[(SegmentId, Vec<NodeId>)],
