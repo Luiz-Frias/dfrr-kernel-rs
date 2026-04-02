@@ -33,6 +33,8 @@ pub mod index_state;
 pub mod kernel;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;
+/// Product Quantization shadow instrumentation (Phase 08).
+pub mod pq;
 /// Reverse Cuthill-McKee graph reordering for cache-friendly traversal.
 pub mod reorder;
 /// Baseline search API for phase 04.
@@ -76,6 +78,9 @@ pub use graph::{FlatGraph, LevelGraph};
 pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};
 pub use kernel::{DfrrKernel, DfrrKernelConfig};
 pub use mmap::{MmapBytes, MmapGraph};
+pub use pq::codebook::PQCodebook;
+pub use pq::config::{PQConfig, ShadowPQConfig};
+pub use pq::error::PQError;
 pub use reorder::reorder_graph;
 pub use search::{
     DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult,
