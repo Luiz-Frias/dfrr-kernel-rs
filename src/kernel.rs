@@ -16,9 +16,10 @@ use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
 use crate::snapshot::DfrrStateIdentity;
-use crate::types::NodeId;
+use crate::types::{NodeId, SegmentId};
 use crate::vectors::{
-    BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, StoredVectorSlice, VectorStore,
+    BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, SegmentedFloatVectors,
+    StoredVectorSlice, VectorStore,
 };
 use semantic_code_shared::{CancellationToken, ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
@@ -40,7 +41,7 @@ const DEFERRED_PERSIST_MAX_IN_FLIGHT: usize = 2;
 #[derive(Debug)]
 pub(crate) struct DfrrReadyState {
     pub(crate) graph: FlatGraph,
-    pub(crate) vectors: Float32Vectors,
+    pub(crate) vectors: DfrrVectorRuntimeStore,
     pub(crate) configured_vector_runtime_path: DfrrVectorRuntimePathKind,
     pub(crate) resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind,
     pub(crate) binary_vectors: BinaryVectors,
@@ -51,18 +52,109 @@ pub(crate) struct DfrrReadyState {
     pub(crate) node_to_id: Vec<Box<str>>,
 }
 
-impl DfrrReadyState {
+#[derive(Debug, Clone)]
+pub(crate) enum DfrrVectorRuntimeStore {
+    Legacy(Float32Vectors),
+    Segmented(SegmentedFloatVectors),
+}
+
+impl DfrrVectorRuntimeStore {
     #[must_use]
-    pub(crate) const fn legacy_contiguous_vectors(&self) -> LegacyContiguousVectorStore<'_> {
-        LegacyContiguousVectorStore::new(&self.vectors)
+    pub(crate) const fn resolved_path(&self) -> DfrrResolvedVectorRuntimePathKind {
+        match self {
+            Self::Legacy(_) => DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
+            Self::Segmented(_) => DfrrResolvedVectorRuntimePathKind::SegmentedSourceV1,
+        }
     }
 
     #[must_use]
-    pub(crate) const fn search_vector_store(&self) -> LegacyContiguousVectorStore<'_> {
-        match self.resolved_vector_runtime_path {
-            DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0 => {
-                self.legacy_contiguous_vectors()
+    pub(crate) fn dimension(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.dimension(),
+            Self::Segmented(vectors) => vectors.dimension(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.len(),
+            Self::Segmented(vectors) => vectors.len(),
+        }
+    }
+
+    pub(crate) fn materialize_legacy_contiguous(&self) -> Result<Float32Vectors, ErrorEnvelope> {
+        match self {
+            Self::Legacy(vectors) => Ok(vectors.clone()),
+            Self::Segmented(vectors) => vectors.to_legacy_contiguous().map_err(|error| {
+                ErrorEnvelope::unexpected(
+                    ErrorCode::new("vector", "dfrr_segmented_materialize_legacy"),
+                    format!("failed to materialize segmented vectors as contiguous floats: {error}"),
+                    ErrorClass::NonRetriable,
+                )
+            }),
+        }
+    }
+}
+
+enum DfrrVectorRuntimeStoreRef<'a> {
+    Legacy(LegacyContiguousVectorStore<'a>),
+    Segmented(&'a SegmentedFloatVectors),
+}
+
+impl VectorStore for DfrrVectorRuntimeStoreRef<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.len(),
+            Self::Segmented(vectors) => vectors.len(),
+        }
+    }
+
+    fn dimension(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.dimension(),
+            Self::Segmented(vectors) => vectors.dimension(),
+        }
+    }
+
+    fn vector_slice(&self, node: NodeId) -> Result<StoredVectorSlice<'_>, crate::VectorStoreError> {
+        match self {
+            Self::Legacy(vectors) => vectors.vector_slice(node),
+            Self::Segmented(vectors) => vectors.vector_slice(node),
+        }
+    }
+
+    fn dequantize_into(
+        &self,
+        node: NodeId,
+        output: &mut [f32],
+    ) -> Result<(), crate::VectorStoreError> {
+        match self {
+            Self::Legacy(vectors) => vectors.dequantize_into(node, output),
+            Self::Segmented(vectors) => vectors.dequantize_into(node, output),
+        }
+    }
+
+    fn prefetch_node(&self, node: NodeId) {
+        match self {
+            Self::Legacy(vectors) => vectors.prefetch_node(node),
+            Self::Segmented(vectors) => vectors.prefetch_node(node),
+        }
+    }
+}
+
+impl DfrrReadyState {
+    pub(crate) fn legacy_contiguous_vectors(&self) -> Result<Float32Vectors, ErrorEnvelope> {
+        self.vectors.materialize_legacy_contiguous()
+    }
+
+    #[must_use]
+    fn search_vector_store(&self) -> DfrrVectorRuntimeStoreRef<'_> {
+        match &self.vectors {
+            DfrrVectorRuntimeStore::Legacy(vectors) => {
+                DfrrVectorRuntimeStoreRef::Legacy(LegacyContiguousVectorStore::new(vectors))
             },
+            DfrrVectorRuntimeStore::Segmented(vectors) => DfrrVectorRuntimeStoreRef::Segmented(vectors),
         }
     }
 }
@@ -1271,7 +1363,8 @@ fn build_dfrr_state(
     .map_err(map_dfrr_clustering_error)?;
 
     let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
-    let resolved_vector_runtime_path = resolve_vector_runtime_path(config.vector_runtime_path);
+    let vectors = build_runtime_vectors(config.vector_runtime_path, vectors, &clustered.rank_index)?;
+    let resolved_vector_runtime_path = vectors.resolved_path();
 
     tracing::info!(
         nodes = node_to_id.len(),
@@ -1321,14 +1414,15 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
     let query_strategy = QueryRankStrategy::StaticCluster {
         cluster_id: default_cluster,
     };
-    let vectors = Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
+    let legacy_vectors = Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_vector_build"),
             format!("failed to build empty Float32Vectors: {error}"),
         )
     })?;
-    let binary_vectors = build_binary_vectors(&vectors)?;
-    let resolved_vector_runtime_path = resolve_vector_runtime_path(config.vector_runtime_path);
+    let binary_vectors = build_binary_vectors(&legacy_vectors)?;
+    let vectors = build_runtime_vectors(config.vector_runtime_path, legacy_vectors, &rank_index)?;
+    let resolved_vector_runtime_path = vectors.resolved_path();
     Ok(DfrrReadyState {
         graph,
         vectors,
@@ -1341,14 +1435,42 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
     })
 }
 
-const fn resolve_vector_runtime_path(
-    _configured_path: DfrrVectorRuntimePathKind,
-) -> DfrrResolvedVectorRuntimePathKind {
-    // The segmented runtime path is introduced incrementally. Until the
-    // segmented storage and restore path land, all configured modes resolve to
-    // the named legacy adapter rather than silently reaching into raw
-    // `Float32Vectors`.
-    DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0
+pub(crate) fn build_runtime_vectors(
+    configured_path: DfrrVectorRuntimePathKind,
+    vectors: Float32Vectors,
+    rank_index: &RankIndex,
+) -> Result<DfrrVectorRuntimeStore, ErrorEnvelope> {
+    match configured_path {
+        DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => Ok(DfrrVectorRuntimeStore::Legacy(vectors)),
+        DfrrVectorRuntimePathKind::SegmentedSourceV1 => {
+            let segment_groups = rank_index
+                .cluster_node_groups()
+                .into_iter()
+                .map(|(cluster_id, nodes)| {
+                    Ok((
+                        SegmentId::new(cluster_id.as_u32()).map_err(|error| {
+                            ErrorEnvelope::invariant(
+                                ErrorCode::new("vector", "dfrr_segment_id_invalid"),
+                                format!("invalid segment id derived from cluster {cluster_id:?}: {error}"),
+                            )
+                        })?,
+                        nodes,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ErrorEnvelope>>()?;
+
+            let segmented =
+                SegmentedFloatVectors::from_legacy_grouped(&vectors, segment_groups.as_slice())
+                    .map_err(|error| {
+                        ErrorEnvelope::unexpected(
+                            ErrorCode::new("vector", "dfrr_segmented_vector_build"),
+                            format!("failed to build segmented runtime vectors: {error}"),
+                            ErrorClass::NonRetriable,
+                        )
+                    })?;
+            Ok(DfrrVectorRuntimeStore::Segmented(segmented))
+        },
+    }
 }
 
 /// Map configuration-level [`QueryRankStrategyKind`] to the runtime

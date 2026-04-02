@@ -258,6 +258,8 @@ pub enum DfrrVectorRuntimePathKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DfrrResolvedVectorRuntimePathKind {
+    /// Canonical segmented vector runtime path.
+    SegmentedSourceV1,
     /// Current contiguous `Float32Vectors` runtime via the legacy adapter.
     #[default]
     LegacyVectorIndexV0,

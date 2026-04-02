@@ -1074,6 +1074,112 @@ impl SegmentedFloatVectors {
         )
     }
 
+    /// Partition a legacy contiguous float store into explicit segment/node groups.
+    ///
+    /// Each tuple represents one physical segment and the logical nodes that
+    /// should be packed into it in the provided order.
+    pub fn from_legacy_grouped(
+        vectors: &Float32Vectors,
+        segment_nodes: &[(SegmentId, Vec<NodeId>)],
+    ) -> Result<Self, VectorStoreError> {
+        if vectors.is_empty() {
+            return Self::from_manifest_and_segments(
+                SegmentedFloat32Manifest {
+                    dimension: 0,
+                    addresses: Vec::new(),
+                    segments: Vec::new(),
+                },
+                Vec::new(),
+            );
+        }
+
+        let expected_count = vectors.len();
+        let dimension = vectors.dimension();
+        let mut addresses = vec![None; expected_count];
+        let mut segment_layouts = Vec::with_capacity(segment_nodes.len());
+        let mut segments = Vec::with_capacity(segment_nodes.len());
+        let mut assigned_count = 0_usize;
+        let mut next_byte_offset = 0_u64;
+
+        for (segment_id, nodes) in segment_nodes {
+            let row_count_u32 = u32::try_from(nodes.len()).map_err(|_| {
+                VectorStoreError::SegmentCountConversionOverflow { value: nodes.len() }
+            })?;
+            let mut payload = Vec::with_capacity(
+                nodes.len()
+                    .checked_mul(dimension)
+                    .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?,
+            );
+            for (row_offset, &node) in nodes.iter().enumerate() {
+                let node_index = node.try_to_usize()?;
+                let slot = addresses.get_mut(node_index).ok_or(VectorStoreError::InvalidNodeIndex {
+                    node: node.as_u32(),
+                    vector_count: u32::try_from(expected_count).unwrap_or(u32::MAX),
+                })?;
+                if slot.is_some() {
+                    return Err(VectorStoreError::InvalidSegmentLayout {
+                        segment_id: segment_id.as_u32(),
+                        reason: "node assigned to more than one segment",
+                    });
+                }
+                let row = match vectors.vector_slice(node)? {
+                    StoredVectorSlice::F32(values) => values,
+                    StoredVectorSlice::U8(_) => {
+                        return Err(VectorStoreError::UnsupportedBackend {
+                            operation: "from_legacy_grouped_expected_f32",
+                        });
+                    },
+                };
+                payload.extend_from_slice(row);
+                *slot = Some(NodeVectorAddress {
+                    segment_id: *segment_id,
+                    row_offset: u32::try_from(row_offset).map_err(|_| {
+                        VectorStoreError::SegmentCountConversionOverflow { value: row_offset }
+                    })?,
+                });
+                assigned_count += 1;
+            }
+
+            let byte_length = Self::payload_byte_length(payload.len(), expected_count, dimension)?;
+            segment_layouts.push(Float32SegmentLayout {
+                segment_id: *segment_id,
+                row_count: row_count_u32,
+                byte_offset: next_byte_offset,
+                byte_length,
+            });
+            next_byte_offset = next_byte_offset
+                .checked_add(byte_length)
+                .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?;
+            segments.push(payload);
+        }
+
+        if assigned_count != expected_count {
+            return Err(VectorStoreError::SegmentAddressCountMismatch {
+                expected: expected_count,
+                found: assigned_count,
+            });
+        }
+
+        let addresses = addresses
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(VectorStoreError::SegmentAddressCountMismatch {
+                expected: expected_count,
+                found: assigned_count,
+            })?;
+
+        Self::from_manifest_and_segments(
+            SegmentedFloat32Manifest {
+                dimension: u32::try_from(dimension).map_err(|_| {
+                    VectorStoreError::DimensionConversionOverflow { value: dimension }
+                })?,
+                addresses,
+                segments: segment_layouts,
+            },
+            segments,
+        )
+    }
+
     /// Materialize the segmented rows back into the legacy contiguous float store.
     pub fn to_legacy_contiguous(&self) -> Result<Float32Vectors, VectorStoreError> {
         let mut rows = Vec::with_capacity(
@@ -1813,6 +1919,46 @@ mod tests {
             segmented.vector_slice(node(2))?,
             StoredVectorSlice::F32(&[5.0_f32, 6.0_f32])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_float_vectors_support_grouped_node_assignment() -> Result<(), VectorStoreError> {
+        let legacy = Float32Vectors::from_f32(&[
+            vec![1.0_f32, 2.0_f32],
+            vec![3.0_f32, 4.0_f32],
+            vec![5.0_f32, 6.0_f32],
+        ])?;
+        let grouped = SegmentedFloatVectors::from_legacy_grouped(
+            &legacy,
+            &[
+                (SegmentId::new(7)?, vec![node(2), node(0)]),
+                (SegmentId::new(8)?, vec![node(1)]),
+            ],
+        )?;
+
+        assert_eq!(
+            grouped.node_address(node(0))?,
+            NodeVectorAddress {
+                segment_id: SegmentId::new(7)?,
+                row_offset: 1,
+            }
+        );
+        assert_eq!(
+            grouped.node_address(node(1))?,
+            NodeVectorAddress {
+                segment_id: SegmentId::new(8)?,
+                row_offset: 0,
+            }
+        );
+        assert_eq!(
+            grouped.node_address(node(2))?,
+            NodeVectorAddress {
+                segment_id: SegmentId::new(7)?,
+                row_offset: 0,
+            }
+        );
+        assert_eq!(grouped.to_legacy_contiguous()?, legacy);
         Ok(())
     }
 }
