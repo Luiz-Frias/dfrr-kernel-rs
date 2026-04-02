@@ -81,6 +81,8 @@ pub use mmap::{MmapBytes, MmapGraph};
 pub use pq::codebook::PQCodebook;
 pub use pq::config::{PQConfig, ShadowPQConfig};
 pub use pq::error::PQError;
+pub use pq::report::{PQDecision, PQTightnessReport};
+pub use pq::shadow::ShadowPQCollector;
 pub use reorder::reorder_graph;
 pub use search::{
     DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult,

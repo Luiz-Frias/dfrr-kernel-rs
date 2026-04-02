@@ -24,3 +24,7 @@ pub mod codebook;
 pub mod config;
 /// Typed PQ error variants.
 pub mod error;
+/// PQ tightness report and decision gate.
+pub mod report;
+/// Shadow PQ collector — parasitic Lane 3 measurement.
+pub mod shadow;
