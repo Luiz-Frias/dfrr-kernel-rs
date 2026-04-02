@@ -23,8 +23,9 @@ use crate::vectors::{
 };
 use semantic_code_shared::{CancellationToken, ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
-    KernelSearchStats, VectorIndex, VectorIndexStateKey, VectorKernel, VectorKernelKind,
-    VectorKernelWarmContext, VectorMatch, VectorSearchBackend, VectorSearchOutput,
+    ExactVectorRowSource, ExactVectorRowView, KernelSearchStats, PublishedGenerationKernelSource,
+    VectorIndex, VectorIndexStateKey, VectorKernel, VectorKernelKind, VectorKernelWarmContext,
+    VectorKernelWarmSource, VectorMatch, VectorSearchBackend, VectorSearchOutput,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -72,14 +73,6 @@ impl DfrrVectorRuntimeStore {
         match self {
             Self::Legacy(vectors) => vectors.dimension(),
             Self::Segmented(vectors) => vectors.dimension(),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Legacy(vectors) => vectors.len(),
-            Self::Segmented(vectors) => vectors.len(),
         }
     }
 
@@ -746,6 +739,37 @@ impl<'a> DfrrReadyStateCoordinator<'a> {
         }
         Ok(state)
     }
+
+    fn build_ready_state_from_source(
+        &self,
+        binding: &WarmBinding,
+        source: &PublishedGenerationKernelSource,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let state = Arc::new(build_dfrr_state_from_rows(
+            source.exact_rows(),
+            self.kernel.config,
+            cancellation,
+        )?);
+        if binding.allow_persist
+            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
+        {
+            let identity = persisted_identity(binding)?;
+            let task = DeferredPersistTask {
+                snapshot_dir: snapshot_dir.to_path_buf(),
+                state: Arc::clone(&state),
+                identity,
+            };
+            if let Err(error) = self.kernel.deferred_persist.schedule(task, cancellation) {
+                tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
+                    %error,
+                    "failed to schedule deferred DFRR persistence (non-fatal)"
+                );
+            }
+        }
+        Ok(state)
+    }
 }
 
 impl DfrrKernel {
@@ -1008,6 +1032,79 @@ impl VectorKernel for DfrrKernel {
         let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
         self.ensure_warm_ready_for(index, &binding, cancellation)
             .map(|_| ())
+    }
+
+    fn warm_from_source(
+        &self,
+        index: &VectorIndex,
+        source: VectorKernelWarmSource<'_>,
+        context: &VectorKernelWarmContext,
+        cancellation: Option<&CancellationToken>,
+    ) -> semantic_code_shared::Result<()> {
+        match source {
+            VectorKernelWarmSource::LegacyVectorIndex(_) => self.warm(index, context, cancellation),
+            VectorKernelWarmSource::PublishedGeneration(source) => {
+                let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
+                let coordinator = DfrrReadyStateCoordinator::new(self);
+                let entry = coordinator.entry_for_key(&binding.ready_key)?;
+                loop {
+                    if binding.snapshot_dir.is_some() {
+                        let work =
+                            DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
+                        coordinator.register_binding(binding.clone())?;
+                        match work {
+                            EntryWork::Ready(_state) => return Ok(()),
+                            EntryWork::Wait => {
+                                DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                                continue;
+                            },
+                            EntryWork::Leader => {},
+                        }
+
+                        match DfrrKernel::try_restore_ready_state(&binding, cancellation) {
+                            Ok(Some(state)) => {
+                                coordinator.publish_ready_state(&entry, &binding, &state)?;
+                                return Ok(());
+                            },
+                            Ok(None) => match DfrrKernel::promote_restore_to_building(&entry)? {
+                                EntryWork::Ready(_state) => return Ok(()),
+                                EntryWork::Wait => {
+                                    DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                                    continue;
+                                },
+                                EntryWork::Leader => {},
+                            },
+                            Err(error) => {
+                                DfrrKernel::publish_error_state(&entry, &error)?;
+                                return Err(error);
+                            },
+                        }
+                    } else {
+                        let work = DfrrKernel::claim_terminal_phase(&entry, EntryPhase::Building)?;
+                        coordinator.register_binding(binding.clone())?;
+                        match work {
+                            EntryWork::Ready(_state) => return Ok(()),
+                            EntryWork::Wait => {
+                                DfrrKernel::wait_for_ready_state(&entry, cancellation)?;
+                                continue;
+                            },
+                            EntryWork::Leader => {},
+                        }
+                    }
+
+                    match coordinator.build_ready_state_from_source(&binding, source, cancellation) {
+                        Ok(state) => {
+                            coordinator.publish_ready_state(&entry, &binding, &state)?;
+                            return Ok(());
+                        },
+                        Err(error) => {
+                            DfrrKernel::publish_error_state(&entry, &error)?;
+                            return Err(error);
+                        },
+                    }
+                }
+            },
+        }
     }
 
     fn search_with_config_override(
@@ -1314,9 +1411,40 @@ fn build_dfrr_state(
         .iter()
         .map(|record| record.vector.as_slice())
         .collect();
-    let mut node_to_id: Vec<Box<str>> = active.iter().map(|record| record.id.clone()).collect();
+    let node_to_id: Vec<Box<str>> = active.iter().map(|record| record.id.clone()).collect();
 
-    let mut vectors = Float32Vectors::from_f32(vector_slices.as_slice()).map_err(|error| {
+    build_dfrr_state_from_vector_slices(vector_slices.as_slice(), node_to_id, config, cancellation)
+}
+
+fn build_dfrr_state_from_rows(
+    rows: &semantic_code_vector::ExactVectorRows,
+    config: DfrrKernelConfig,
+    cancellation: Option<&CancellationToken>,
+) -> Result<DfrrReadyState, ErrorEnvelope> {
+    if rows.row_count() == 0 {
+        return empty_dfrr_state(config);
+    }
+
+    let borrowed_rows = rows.rows().collect::<Vec<_>>();
+    let vector_slices = borrowed_rows
+        .iter()
+        .map(|row| row.vector())
+        .collect::<Vec<_>>();
+    let node_to_id = borrowed_rows
+        .iter()
+        .map(|row| Box::<str>::from(row.id()))
+        .collect::<Vec<_>>();
+
+    build_dfrr_state_from_vector_slices(vector_slices.as_slice(), node_to_id, config, cancellation)
+}
+
+fn build_dfrr_state_from_vector_slices(
+    vector_slices: &[&[f32]],
+    mut node_to_id: Vec<Box<str>>,
+    config: DfrrKernelConfig,
+    cancellation: Option<&CancellationToken>,
+) -> Result<DfrrReadyState, ErrorEnvelope> {
+    let mut vectors = Float32Vectors::from_f32(vector_slices).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_vector_build"),
             format!("failed to build Float32Vectors: {error}"),
