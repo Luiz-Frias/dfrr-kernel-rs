@@ -132,7 +132,12 @@ impl FlatCosineIndex {
 
         let mut scratch = vec![0.0_f32; dim];
         let mut results = Vec::with_capacity(self.len());
-        let mut shadow_pairs: Vec<(f32, f32)> = Vec::new();
+        let shadow_capacity = if shadow_collector.is_some() {
+            self.len()
+        } else {
+            0
+        };
+        let mut shadow_pairs: Vec<(f32, f32)> = Vec::with_capacity(shadow_capacity);
 
         for idx in 0..self.len() {
             let node = NodeId::try_from_usize(idx)
@@ -1025,5 +1030,69 @@ mod tests {
             semantic_code_shared::ErrorCode::new("dfrr", "index_state_query_during_transition")
         );
         assert_eq!(envelope.class, semantic_code_shared::ErrorClass::Retriable);
+    }
+
+    // P08.M2 — full shadow PQ lifecycle: staging → building → ready with report
+    #[tokio::test]
+    async fn shadow_pq_lifecycle_produces_report_on_promote() {
+        let vectors = tiny_vectors();
+        let shadow_config = crate::pq::config::ShadowPQConfig {
+            enabled: true,
+            sample_rate: 1.0,
+            codebook: crate::pq::config::PQConfig {
+                n_sub: 1,
+                n_centroids: 2,
+                min_training_vectors: 2,
+                sub_dim: 2,
+            },
+            seed: 42,
+        };
+
+        let state = IndexState::staging_with_shadow_pq(vectors, shadow_config).unwrap();
+        assert!(state.is_staging());
+
+        // Query to accumulate shadow observations.
+        let results = state.query(&[0.95, 0.05], 2).unwrap();
+        assert!(!results.is_empty());
+
+        // Promote through building → ready.
+        let config = tiny_dfrr_config();
+        let promote = PromoteConfig {
+            completeness_threshold: 0.0,
+            recall_threshold: 0.0,
+            recall_k: 1,
+            sample_count: 1,
+        };
+
+        let mut state = state.try_promote(config, promote).await.unwrap();
+        assert!(state.is_building());
+
+        let ready_state = loop {
+            match state.try_promote(config, promote).await {
+                Ok(s) if s.is_ready() => break s,
+                Err((next, IndexStateError::QueryDuringTransition)) => {
+                    state = next;
+                    sleep(Duration::from_millis(1)).await;
+                },
+                Ok(s) => break s,
+                Err((_, err)) => panic!("promotion failed: {err}"),
+            }
+        };
+
+        // Verify shadow PQ report was extracted on promotion.
+        match &ready_state {
+            IndexState::Ready {
+                shadow_pq_report, ..
+            } => {
+                let report = shadow_pq_report
+                    .as_ref()
+                    .expect("shadow PQ report should be present after promotion");
+                assert!(
+                    report.sample_count > 0,
+                    "report should have observations from staging queries"
+                );
+            },
+            _ => panic!("expected Ready state"),
+        }
     }
 }

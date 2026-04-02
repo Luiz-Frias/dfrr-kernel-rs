@@ -155,7 +155,10 @@ impl PQCodebook {
             let centroid_block = self
                 .centroids
                 .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .unwrap_or_default();
+                .ok_or(PQError::CodebookDimensionMismatch {
+                    expected: self.dimension,
+                    found: sub_idx * sub_dim,
+                })?;
 
             let mut best_code = 0_u8;
             let mut best_dist = f32::MAX;
@@ -207,7 +210,10 @@ impl PQCodebook {
             let centroid_block = self
                 .centroids
                 .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .unwrap_or_default();
+                .ok_or(PQError::CodebookDimensionMismatch {
+                    expected: self.dimension,
+                    found: sub_idx * sub_dim,
+                })?;
 
             for centroid in centroid_block.chunks_exact(sub_dim) {
                 table.push(squared_l2(q_sub, centroid));
