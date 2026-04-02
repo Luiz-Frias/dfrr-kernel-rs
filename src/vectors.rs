@@ -256,8 +256,9 @@ enum VectorStorage {
     /// Read-only memory-mapped f32 payload (restore-from-snapshot path).
     ///
     /// The `MmapBytes` contains the raw little-endian f32 bytes written by
-    /// `write_f32_snapshot`. We reinterpret them as `&[f32]` at access time
-    /// via pointer arithmetic with alignment guarantees from the OS mmap.
+    /// `write_f32_snapshot`. Little-endian targets reinterpret them directly;
+    /// big-endian targets decode them during construction and store them in
+    /// owned native-endian memory instead.
     Mapped {
         /// Memory-mapped backing store.
         mmap: MmapBytes,
@@ -428,7 +429,7 @@ impl Float32Vectors {
         let float_count = bytes.len() / 4;
 
         // Validate dimension consistency.
-        if dimension == 0 {
+        let count = if dimension == 0 {
             if float_count != 0 {
                 return Err(VectorStoreError::MmapAlignment {
                     kind: "dimension is 0 but mmap contains data",
@@ -436,26 +437,60 @@ impl Float32Vectors {
                     required: 0,
                 });
             }
-            return Ok(Self {
-                dimension: 0,
-                count: 0,
-                storage: VectorStorage::Mapped { mmap, float_count },
-            });
-        }
-
-        if !float_count.is_multiple_of(dimension) {
+            0
+        } else if !float_count.is_multiple_of(dimension) {
             return Err(VectorStoreError::VectorLengthMismatch {
                 expected: dimension,
                 found: float_count % dimension,
             });
-        }
+        } else {
+            float_count / dimension
+        };
 
-        let count = float_count / dimension;
-        Ok(Self {
+        Ok(Self::from_validated_mmap(
+            mmap,
+            float_count,
+            dimension,
+            count,
+        ))
+    }
+
+    #[cfg(target_endian = "little")]
+    const fn from_validated_mmap(
+        mmap: MmapBytes,
+        float_count: usize,
+        dimension: usize,
+        count: usize,
+    ) -> Self {
+        Self {
             dimension,
             count,
             storage: VectorStorage::Mapped { mmap, float_count },
-        })
+        }
+    }
+
+    #[cfg(target_endian = "big")]
+    fn from_validated_mmap(
+        mmap: MmapBytes,
+        float_count: usize,
+        dimension: usize,
+        count: usize,
+    ) -> Self {
+        let vectors = Self::decode_le_f32_bytes(mmap.as_slice(), float_count);
+        Self {
+            dimension,
+            count,
+            storage: VectorStorage::Owned(vectors),
+        }
+    }
+
+    #[cfg(any(test, target_endian = "big"))]
+    fn decode_le_f32_bytes(bytes: &[u8], float_count: usize) -> Vec<f32> {
+        let mut vectors = Vec::with_capacity(float_count);
+        for chunk in bytes.chunks_exact(4) {
+            vectors.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        vectors
     }
 
     /// Append one vector.
@@ -579,21 +614,10 @@ impl Float32Vectors {
                 //   the `MmapBytes`. The mmap stays mapped for the lifetime
                 //   of `self` (RAII unmapped on drop).
 
-                // - Content: the mmap contains little-endian f32 values
-                //   written by `write_f32_snapshot`.
-                #[cfg(target_endian = "little")]
-                unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count)
-                }
-                #[cfg(target_endian = "big")]
-                {
-                    // Decode little-endian bytes to native format
-                    let mut vectors = Vec::with_capacity(*float_count);
-                    for chunk in bytes.chunks_exact(4) {
-                        vectors.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                    }
-                    vectors.into_boxed_slice()
-                }
+                // - Content: `VectorStorage::Mapped` is only constructed on
+                //   little-endian targets, so the little-endian snapshot bytes
+                //   match native `f32` layout.
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count) }
             },
         }
     }
@@ -989,6 +1013,19 @@ impl SegmentedFloatVectors {
         Ok(addresses)
     }
 
+    fn empty_manifest(dimension: usize) -> Result<SegmentedFloat32Manifest, VectorStoreError> {
+        Ok(SegmentedFloat32Manifest {
+            dimension: u32::try_from(dimension)
+                .map_err(|_| VectorStoreError::DimensionConversionOverflow { value: dimension })?,
+            addresses: Vec::new(),
+            segments: Vec::new(),
+        })
+    }
+
+    fn grouped_row_count(segment_nodes: &[(SegmentId, Vec<NodeId>)]) -> usize {
+        segment_nodes.iter().map(|(_, nodes)| nodes.len()).sum()
+    }
+
     fn payload_byte_length(
         payload_len: usize,
         expected_count: usize,
@@ -1008,19 +1045,8 @@ impl SegmentedFloatVectors {
         vectors: &Float32Vectors,
         segment_row_counts: &[usize],
     ) -> Result<Self, VectorStoreError> {
-        if vectors.is_empty() {
-            return Self::from_manifest_and_segments(
-                SegmentedFloat32Manifest {
-                    dimension: 0,
-                    addresses: Vec::new(),
-                    segments: Vec::new(),
-                },
-                Vec::new(),
-            );
-        }
-
-        let expected_count = vectors.len();
         let dimension = vectors.dimension();
+        let expected_count = vectors.len();
         let total_rows =
             Self::total_rows_for_segments(segment_row_counts, expected_count, dimension)?;
         if total_rows != expected_count {
@@ -1028,6 +1054,10 @@ impl SegmentedFloatVectors {
                 expected: expected_count,
                 found: total_rows,
             });
+        }
+
+        if vectors.is_empty() {
+            return Self::from_manifest_and_segments(Self::empty_manifest(dimension)?, Vec::new());
         }
 
         let mut segments = Vec::with_capacity(segment_row_counts.len());
@@ -1082,19 +1112,20 @@ impl SegmentedFloatVectors {
         vectors: &Float32Vectors,
         segment_nodes: &[(SegmentId, Vec<NodeId>)],
     ) -> Result<Self, VectorStoreError> {
-        if vectors.is_empty() {
-            return Self::from_manifest_and_segments(
-                SegmentedFloat32Manifest {
-                    dimension: 0,
-                    addresses: Vec::new(),
-                    segments: Vec::new(),
-                },
-                Vec::new(),
-            );
-        }
-
         let expected_count = vectors.len();
         let dimension = vectors.dimension();
+        let grouped_rows = Self::grouped_row_count(segment_nodes);
+        if grouped_rows != expected_count {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: expected_count,
+                found: grouped_rows,
+            });
+        }
+
+        if vectors.is_empty() {
+            return Self::from_manifest_and_segments(Self::empty_manifest(dimension)?, Vec::new());
+        }
+
         let mut addresses = vec![None; expected_count];
         let mut segment_layouts = Vec::with_capacity(segment_nodes.len());
         let mut segments = Vec::with_capacity(segment_nodes.len());
@@ -1596,7 +1627,9 @@ mod tests {
         NodeVectorAddress, SegmentedFloat32Manifest, SegmentedFloatVectors, StoredVectorSlice,
         VectorStore, VectorStoreError, quantize_query_to_binary,
     };
+    use crate::mmap::MmapBytes;
     use crate::types::{NodeId, SegmentId};
+    use std::io::Write;
 
     fn node(raw: u32) -> NodeId {
         match NodeId::new(raw) {
@@ -1922,6 +1955,105 @@ mod tests {
             StoredVectorSlice::F32(&[5.0_f32, 6.0_f32])
         );
         Ok(())
+    }
+
+    #[test]
+    fn decode_le_f32_bytes_materializes_native_values() {
+        let bytes = [
+            0x00_u8, 0x00, 0x80, 0x3f, // 1.0
+            0x00, 0x00, 0x20, 0xc0, // -2.5
+        ];
+
+        assert_eq!(
+            Float32Vectors::decode_le_f32_bytes(&bytes, 2),
+            vec![1.0_f32, -2.5_f32]
+        );
+    }
+
+    #[test]
+    fn mmap_constructor_roundtrips_little_endian_payload() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(&1.25_f32.to_le_bytes())?;
+        file.write_all(&(-2.5_f32).to_le_bytes())?;
+        file.flush()?;
+
+        let mmap = MmapBytes::open_readonly(file.path(), 8)?;
+        let vectors = Float32Vectors::from_mmap(mmap, 2)?;
+
+        assert_eq!(vectors.dimension(), 2);
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors.flat_buffer(), &[1.25_f32, -2.5_f32]);
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_float_vectors_preserve_dimension_for_empty_legacy_contiguous()
+    -> Result<(), VectorStoreError> {
+        let legacy = Float32Vectors::from_flat(4, Vec::new())?;
+        let segmented = SegmentedFloatVectors::from_legacy_contiguous(&legacy, &[])?;
+
+        assert_eq!(segmented.dimension(), 4);
+        assert_eq!(segmented.manifest().dimension, 4);
+        assert_eq!(segmented.to_legacy_contiguous()?, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_float_vectors_reject_nonzero_segment_rows_for_empty_legacy_contiguous() {
+        let legacy = Float32Vectors::from_flat(4, Vec::new());
+        assert!(legacy.is_ok());
+        let legacy = match legacy {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+
+        let result = SegmentedFloatVectors::from_legacy_contiguous(&legacy, &[1]);
+        assert_eq!(
+            result,
+            Err(VectorStoreError::VectorLengthMismatch {
+                expected: 0,
+                found: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn segmented_float_vectors_preserve_dimension_for_empty_grouped_legacy_vectors()
+    -> Result<(), VectorStoreError> {
+        let legacy = Float32Vectors::from_flat(4, Vec::new())?;
+        let grouped = SegmentedFloatVectors::from_legacy_grouped(&legacy, &[])?;
+
+        assert_eq!(grouped.dimension(), 4);
+        assert_eq!(grouped.manifest().dimension, 4);
+        assert_eq!(grouped.to_legacy_contiguous()?, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_float_vectors_reject_nonempty_group_assignments_for_empty_store() {
+        let legacy = Float32Vectors::from_flat(4, Vec::new());
+        assert!(legacy.is_ok());
+        let legacy = match legacy {
+            Ok(vectors) => vectors,
+            Err(_) => return,
+        };
+        let segment_id = SegmentId::new(0);
+        assert!(segment_id.is_ok());
+        let segment_id = match segment_id {
+            Ok(segment_id) => segment_id,
+            Err(_) => return,
+        };
+
+        let result =
+            SegmentedFloatVectors::from_legacy_grouped(&legacy, &[(segment_id, vec![node(0)])]);
+        assert_eq!(
+            result,
+            Err(VectorStoreError::VectorLengthMismatch {
+                expected: 0,
+                found: 1,
+            })
+        );
     }
 
     #[test]

@@ -82,7 +82,7 @@ impl From<NodeId> for u32 {
 /// `u32::MAX` is reserved as a sentinel value so the segmented storage path
 /// can represent "no segment" explicitly in future migrations if needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "u32", into = "u32")]
 pub struct SegmentId(u32);
 
 impl SegmentId {
@@ -207,4 +207,27 @@ pub enum SegmentIdError {
         /// Raw u32 value.
         raw: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SegmentId, SegmentIdError};
+
+    #[test]
+    fn segment_id_deserialize_rejects_reserved_sentinel() {
+        let error = serde_json::from_str::<SegmentId>(&u32::MAX.to_string());
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn segment_id_try_from_rejects_reserved_sentinel() {
+        assert_eq!(
+            SegmentId::try_from(u32::MAX),
+            Err(SegmentIdError::OutOfRange {
+                raw: u32::MAX,
+                max: SegmentId::MAX_RAW,
+                sentinel: SegmentId::SENTINEL_RAW,
+            })
+        );
+    }
 }
