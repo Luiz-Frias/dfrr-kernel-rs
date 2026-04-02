@@ -87,8 +87,9 @@ pub use snapshot::{
 pub use types::{NodeId, NodeIdError, SegmentId, SegmentIdError};
 pub use vectors::{
     BinaryVectors, Float32SegmentLayout, Float32Vectors, LegacyContiguousVectorStore,
-    NodeVectorAddress, QuantizedVectors, SegmentedFloat32Manifest, StoredVectorSlice, VectorStore,
-    VectorStoreFormat, VectorStoreMetadata, quantize_query_to_binary,
+    NodeVectorAddress, QuantizedVectors, SegmentedFloat32Manifest, SegmentedFloatVectors,
+    StoredVectorSlice, VectorStore, VectorStoreFormat, VectorStoreMetadata,
+    quantize_query_to_binary,
 };
 
 /// Returns the `dfrr_hnsw` crate version.

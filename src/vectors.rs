@@ -582,7 +582,9 @@ impl Float32Vectors {
                 // - Content: the mmap contains little-endian f32 values
                 //   written by `write_f32_snapshot`.
                 #[cfg(target_endian = "little")]
-                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count) }
+                unsafe {
+                    std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count)
+                }
                 #[cfg(target_endian = "big")]
                 {
                     // Decode little-endian bytes to native format
@@ -592,7 +594,6 @@ impl Float32Vectors {
                     }
                     vectors.into_boxed_slice()
                 }
-
             },
         }
     }
@@ -864,6 +865,332 @@ impl SegmentedFloat32Manifest {
         }
 
         Ok(())
+    }
+}
+
+/// Segmented float storage keyed by logical `NodeId`.
+///
+/// This keeps logical node order stable while allowing physical vector rows to
+/// live in separate segment buffers. The first implementation uses owned
+/// `Vec<f32>` segment payloads; later commits can add mmap-backed segments
+/// without changing the manifest/addressing contract.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentedFloatVectors {
+    dimension: usize,
+    count: usize,
+    manifest: SegmentedFloat32Manifest,
+    segment_lookup: std::collections::BTreeMap<SegmentId, usize>,
+    segments: Vec<Vec<f32>>,
+}
+
+impl SegmentedFloatVectors {
+    /// Build segmented float storage from a validated manifest and owned segment payloads.
+    pub fn from_manifest_and_segments(
+        manifest: SegmentedFloat32Manifest,
+        segments: Vec<Vec<f32>>,
+    ) -> Result<Self, VectorStoreError> {
+        let count = manifest.addresses.len();
+        manifest.validate_for_nodes(count)?;
+        if manifest.segments.len() != segments.len() {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: manifest.segments.len(),
+                found: segments.len(),
+            });
+        }
+
+        let dimension = usize::try_from(manifest.dimension).map_err(|_| {
+            VectorStoreError::DimensionConversionOverflow {
+                value: manifest.dimension as usize,
+            }
+        })?;
+        let mut segment_lookup = std::collections::BTreeMap::new();
+        for (segment_index, (layout, payload)) in
+            manifest.segments.iter().zip(&segments).enumerate()
+        {
+            let expected_floats = usize::try_from(layout.row_count)
+                .ok()
+                .and_then(|rows| rows.checked_mul(dimension))
+                .ok_or_else(|| VectorStoreError::CapacityOverflow {
+                    vectors: usize::try_from(layout.row_count).unwrap_or(usize::MAX),
+                    dimension,
+                })?;
+            if payload.len() != expected_floats {
+                return Err(VectorStoreError::InvalidSegmentLayout {
+                    segment_id: layout.segment_id.as_u32(),
+                    reason: "segment payload length does not match row_count × dimension",
+                });
+            }
+            segment_lookup.insert(layout.segment_id, segment_index);
+        }
+
+        Ok(Self {
+            dimension,
+            count,
+            manifest,
+            segment_lookup,
+            segments,
+        })
+    }
+
+    fn checked_capacity_error(
+        vectors: usize,
+        dimension: usize,
+    ) -> impl FnOnce() -> VectorStoreError {
+        move || VectorStoreError::CapacityOverflow { vectors, dimension }
+    }
+
+    fn total_rows_for_segments(
+        segment_row_counts: &[usize],
+        expected_count: usize,
+        dimension: usize,
+    ) -> Result<usize, VectorStoreError> {
+        segment_row_counts.iter().try_fold(0_usize, |acc, &count| {
+            acc.checked_add(count)
+                .ok_or_else(Self::checked_capacity_error(expected_count, dimension))
+        })
+    }
+
+    fn legacy_segment_payload(
+        vectors: &Float32Vectors,
+        next_row: usize,
+        row_count: usize,
+        expected_count: usize,
+    ) -> Result<Vec<f32>, VectorStoreError> {
+        let dimension = vectors.dimension();
+        let start = next_row
+            .checked_mul(dimension)
+            .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?;
+        let row_floats = row_count
+            .checked_mul(dimension)
+            .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?;
+        let end = start
+            .checked_add(row_floats)
+            .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?;
+        vectors
+            .flat_buffer()
+            .get(start..end)
+            .ok_or_else(Self::checked_capacity_error(expected_count, dimension))
+            .map(ToOwned::to_owned)
+    }
+
+    fn legacy_segment_addresses(
+        segment_id: SegmentId,
+        row_count: usize,
+    ) -> Result<Vec<NodeVectorAddress>, VectorStoreError> {
+        let mut addresses = Vec::with_capacity(row_count);
+        for row_offset in 0..row_count {
+            addresses.push(NodeVectorAddress {
+                segment_id,
+                row_offset: u32::try_from(row_offset).map_err(|_| {
+                    VectorStoreError::SegmentCountConversionOverflow { value: row_offset }
+                })?,
+            });
+        }
+        Ok(addresses)
+    }
+
+    fn payload_byte_length(
+        payload_len: usize,
+        expected_count: usize,
+        dimension: usize,
+    ) -> Result<u64, VectorStoreError> {
+        u64::try_from(payload_len)
+            .ok()
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(Self::checked_capacity_error(expected_count, dimension))
+    }
+
+    /// Partition a legacy contiguous float store into owned segments.
+    ///
+    /// `segment_row_counts` defines the physical row count of each segment in
+    /// logical node order. The counts must sum to the total vector count.
+    pub fn from_legacy_contiguous(
+        vectors: &Float32Vectors,
+        segment_row_counts: &[usize],
+    ) -> Result<Self, VectorStoreError> {
+        if vectors.is_empty() {
+            return Self::from_manifest_and_segments(
+                SegmentedFloat32Manifest {
+                    dimension: 0,
+                    addresses: Vec::new(),
+                    segments: Vec::new(),
+                },
+                Vec::new(),
+            );
+        }
+
+        let expected_count = vectors.len();
+        let dimension = vectors.dimension();
+        let total_rows =
+            Self::total_rows_for_segments(segment_row_counts, expected_count, dimension)?;
+        if total_rows != expected_count {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: expected_count,
+                found: total_rows,
+            });
+        }
+
+        let mut segments = Vec::with_capacity(segment_row_counts.len());
+        let mut segment_layouts = Vec::with_capacity(segment_row_counts.len());
+        let mut addresses = Vec::with_capacity(expected_count);
+        let mut next_row = 0_usize;
+        let mut next_byte_offset = 0_u64;
+
+        for (segment_index, &row_count) in segment_row_counts.iter().enumerate() {
+            let segment_id = SegmentId::try_from(segment_index)?;
+            let row_count_u32 = u32::try_from(row_count).map_err(|_| {
+                VectorStoreError::SegmentCountConversionOverflow { value: row_count }
+            })?;
+            let payload =
+                Self::legacy_segment_payload(vectors, next_row, row_count, expected_count)?;
+            let byte_length = Self::payload_byte_length(payload.len(), expected_count, dimension)?;
+            segment_layouts.push(Float32SegmentLayout {
+                segment_id,
+                row_count: row_count_u32,
+                byte_offset: next_byte_offset,
+                byte_length,
+            });
+            next_byte_offset = next_byte_offset
+                .checked_add(byte_length)
+                .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?;
+
+            addresses.extend(Self::legacy_segment_addresses(segment_id, row_count)?);
+
+            next_row = next_row
+                .checked_add(row_count)
+                .ok_or_else(Self::checked_capacity_error(expected_count, dimension))?;
+            segments.push(payload);
+        }
+
+        Self::from_manifest_and_segments(
+            SegmentedFloat32Manifest {
+                dimension: u32::try_from(dimension).map_err(|_| {
+                    VectorStoreError::DimensionConversionOverflow { value: dimension }
+                })?,
+                addresses,
+                segments: segment_layouts,
+            },
+            segments,
+        )
+    }
+
+    /// Materialize the segmented rows back into the legacy contiguous float store.
+    pub fn to_legacy_contiguous(&self) -> Result<Float32Vectors, VectorStoreError> {
+        let mut rows = Vec::with_capacity(
+            self.count
+                .checked_mul(self.dimension)
+                .ok_or_else(Self::checked_capacity_error(self.count, self.dimension))?,
+        );
+        for node_index in 0..self.count {
+            let node = NodeId::try_from_usize(node_index)?;
+            rows.extend_from_slice(self.vector_slice_f32(node)?);
+        }
+        Float32Vectors::from_flat(self.dimension, rows)
+    }
+
+    /// Borrow the manifest that defines logical-node to physical-segment mapping.
+    #[must_use]
+    pub const fn manifest(&self) -> &SegmentedFloat32Manifest {
+        &self.manifest
+    }
+
+    fn vector_slice_f32(&self, node: NodeId) -> Result<&[f32], VectorStoreError> {
+        let node_index = node.try_to_usize()?;
+        let address =
+            self.manifest
+                .addresses
+                .get(node_index)
+                .ok_or(VectorStoreError::InvalidNodeIndex {
+                    node: node.as_u32(),
+                    vector_count: self.count_u32()?,
+                })?;
+        let segment_index = *self.segment_lookup.get(&address.segment_id).ok_or(
+            VectorStoreError::InvalidSegmentLayout {
+                segment_id: address.segment_id.as_u32(),
+                reason: "segment address references an unknown segment_id",
+            },
+        )?;
+        let layout = self.manifest.segments.get(segment_index).ok_or(
+            VectorStoreError::InvalidSegmentLayout {
+                segment_id: address.segment_id.as_u32(),
+                reason: "segment lookup points outside the manifest segment list",
+            },
+        )?;
+        let payload =
+            self.segments
+                .get(segment_index)
+                .ok_or(VectorStoreError::InvalidSegmentLayout {
+                    segment_id: address.segment_id.as_u32(),
+                    reason: "segment lookup points outside the loaded segment payloads",
+                })?;
+
+        let row_offset = usize::try_from(address.row_offset).map_err(|_| {
+            VectorStoreError::SegmentCountConversionOverflow {
+                value: address.row_offset as usize,
+            }
+        })?;
+        let start = row_offset.checked_mul(self.dimension).ok_or(
+            VectorStoreError::IndexArithmeticOverflow {
+                node: node.as_u32(),
+                dimension: self.dimension,
+            },
+        )?;
+        let end =
+            start
+                .checked_add(self.dimension)
+                .ok_or(VectorStoreError::IndexArithmeticOverflow {
+                    node: node.as_u32(),
+                    dimension: self.dimension,
+                })?;
+
+        payload
+            .get(start..end)
+            .ok_or(VectorStoreError::SegmentAddressOutOfBounds {
+                node: node.as_u32(),
+                segment_id: layout.segment_id.as_u32(),
+                row_offset: address.row_offset,
+                segment_rows: layout.row_count,
+            })
+    }
+
+    fn count_u32(&self) -> Result<u32, VectorStoreError> {
+        self.count
+            .try_into()
+            .map_err(|_| VectorStoreError::VectorCountConversionOverflow { value: self.count })
+    }
+}
+
+impl VectorStore for SegmentedFloatVectors {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    fn vector_slice(&self, node: NodeId) -> Result<StoredVectorSlice<'_>, VectorStoreError> {
+        self.vector_slice_f32(node).map(StoredVectorSlice::F32)
+    }
+
+    fn dequantize_into(&self, node: NodeId, output: &mut [f32]) -> Result<(), VectorStoreError> {
+        if output.len() != self.dimension {
+            return Err(VectorStoreError::VectorLengthMismatch {
+                expected: self.dimension,
+                found: output.len(),
+            });
+        }
+        output.copy_from_slice(self.vector_slice_f32(node)?);
+        Ok(())
+    }
+
+    fn prefetch_node(&self, node: NodeId) {
+        if let Ok(slice) = self.vector_slice_f32(node)
+            && let Some(first) = slice.first()
+        {
+            let ptr: *const u8 = std::ptr::from_ref(first).cast::<u8>();
+            crate::dfrr::prefetch::prefetch_read_data(ptr);
+        }
     }
 }
 
@@ -1153,8 +1480,8 @@ const fn words_for_dimension(dimension: usize) -> usize {
 mod tests {
     use super::{
         BinaryVectors, Float32SegmentLayout, Float32Vectors, LegacyContiguousVectorStore,
-        NodeVectorAddress, SegmentedFloat32Manifest, StoredVectorSlice, VectorStore,
-        VectorStoreError, quantize_query_to_binary,
+        NodeVectorAddress, SegmentedFloat32Manifest, SegmentedFloatVectors, StoredVectorSlice,
+        VectorStore, VectorStoreError, quantize_query_to_binary,
     };
     use crate::types::{NodeId, SegmentId};
 
@@ -1406,6 +1733,80 @@ mod tests {
                 row_offset: 1,
                 segment_rows: 1,
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_float_vectors_lookup_matches_manifest_addresses() -> Result<(), VectorStoreError> {
+        let manifest = SegmentedFloat32Manifest {
+            dimension: 2,
+            addresses: vec![
+                NodeVectorAddress {
+                    segment_id: SegmentId::new(1)?,
+                    row_offset: 0,
+                },
+                NodeVectorAddress {
+                    segment_id: SegmentId::new(0)?,
+                    row_offset: 1,
+                },
+                NodeVectorAddress {
+                    segment_id: SegmentId::new(1)?,
+                    row_offset: 1,
+                },
+            ],
+            segments: vec![
+                Float32SegmentLayout {
+                    segment_id: SegmentId::new(0)?,
+                    row_count: 2,
+                    byte_offset: 0,
+                    byte_length: 2 * 2 * 4,
+                },
+                Float32SegmentLayout {
+                    segment_id: SegmentId::new(1)?,
+                    row_count: 2,
+                    byte_offset: 2 * 2 * 4,
+                    byte_length: 2 * 2 * 4,
+                },
+            ],
+        };
+        let vectors = SegmentedFloatVectors::from_manifest_and_segments(
+            manifest.clone(),
+            vec![vec![10.0, 11.0, 20.0, 21.0], vec![1.0, 2.0, 3.0, 4.0]],
+        )?;
+
+        assert_eq!(vectors.manifest(), &manifest);
+        assert_eq!(
+            vectors.vector_slice(node(0))?,
+            StoredVectorSlice::F32(&[1.0_f32, 2.0_f32])
+        );
+        assert_eq!(
+            vectors.vector_slice(node(1))?,
+            StoredVectorSlice::F32(&[20.0_f32, 21.0_f32])
+        );
+        assert_eq!(
+            vectors.vector_slice(node(2))?,
+            StoredVectorSlice::F32(&[3.0_f32, 4.0_f32])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_float_vectors_roundtrip_with_legacy_contiguous() -> Result<(), VectorStoreError> {
+        let legacy = Float32Vectors::from_f32(&[
+            vec![1.0_f32, 2.0_f32],
+            vec![3.0_f32, 4.0_f32],
+            vec![5.0_f32, 6.0_f32],
+        ])?;
+        let segmented = SegmentedFloatVectors::from_legacy_contiguous(&legacy, &[2, 1])?;
+        let rebuilt = segmented.to_legacy_contiguous()?;
+
+        assert_eq!(segmented.len(), legacy.len());
+        assert_eq!(segmented.dimension(), legacy.dimension());
+        assert_eq!(rebuilt, legacy);
+        assert_eq!(
+            segmented.vector_slice(node(2))?,
+            StoredVectorSlice::F32(&[5.0_f32, 6.0_f32])
         );
         Ok(())
     }
