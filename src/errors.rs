@@ -824,6 +824,12 @@ pub enum IndexStateError {
     /// or promotion has already completed.
     #[error("index promotion is currently in-flight or already completed")]
     QueryDuringTransition,
+    /// Shadow PQ initialization failed (codebook training or encoding).
+    #[error("shadow PQ initialization failed: {reason}")]
+    ShadowPQInit {
+        /// Failure description.
+        reason: String,
+    },
 }
 
 impl GraphError {
@@ -1547,6 +1553,11 @@ impl From<IndexStateError> for ErrorEnvelope {
                 ErrorClass::Retriable,
             )
             .with_metadata("action", "retry_after_transition_completes"),
+            IndexStateError::ShadowPQInit { reason } => Self::unexpected(
+                ErrorCode::new("dfrr", "shadow_pq_init_failed"),
+                format!("shadow PQ initialization failed: {reason}"),
+                ErrorClass::NonRetriable,
+            ),
         }
     }
 }
