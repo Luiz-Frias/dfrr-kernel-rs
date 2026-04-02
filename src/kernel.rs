@@ -7,14 +7,19 @@
 //! build.
 
 use crate::build::build_graph_cancellable;
-use crate::config::{ClusteringConfig, DfrrReadyStateConfigFingerprint, QueryRankStrategyKind};
+use crate::config::{
+    ClusteringConfig, DfrrReadyStateConfigFingerprint, DfrrResolvedVectorRuntimePathKind,
+    DfrrVectorRuntimePathKind, QueryRankStrategyKind,
+};
 use crate::dfrr::clustering::build_clustered_rank_index_with_algorithm_cancellable;
 use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
 use crate::snapshot::DfrrStateIdentity;
 use crate::types::NodeId;
-use crate::vectors::{BinaryVectors, Float32Vectors, StoredVectorSlice, VectorStore};
+use crate::vectors::{
+    BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, StoredVectorSlice, VectorStore,
+};
 use semantic_code_shared::{CancellationToken, ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
     KernelSearchStats, VectorIndex, VectorIndexStateKey, VectorKernel, VectorKernelKind,
@@ -36,12 +41,30 @@ const DEFERRED_PERSIST_MAX_IN_FLIGHT: usize = 2;
 pub(crate) struct DfrrReadyState {
     pub(crate) graph: FlatGraph,
     pub(crate) vectors: Float32Vectors,
+    pub(crate) configured_vector_runtime_path: DfrrVectorRuntimePathKind,
+    pub(crate) resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind,
     pub(crate) binary_vectors: BinaryVectors,
     pub(crate) rank_index: RankIndex,
     /// Resolved query-aware routing strategy built from config at init time.
     pub(crate) query_strategy: QueryRankStrategy,
     /// Maps DFRR `NodeId(i)` → original string ID from `VectorIndex`.
     pub(crate) node_to_id: Vec<Box<str>>,
+}
+
+impl DfrrReadyState {
+    #[must_use]
+    pub(crate) const fn legacy_contiguous_vectors(&self) -> LegacyContiguousVectorStore<'_> {
+        LegacyContiguousVectorStore::new(&self.vectors)
+    }
+
+    #[must_use]
+    pub(crate) const fn search_vector_store(&self) -> LegacyContiguousVectorStore<'_> {
+        match self.resolved_vector_runtime_path {
+            DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0 => {
+                self.legacy_contiguous_vectors()
+            },
+        }
+    }
 }
 
 /// Real DFRR kernel that implements `VectorKernel`.
@@ -848,9 +871,10 @@ impl DfrrKernel {
         variant: DfrrSearchVariant,
     ) -> semantic_code_shared::Result<(crate::dfrr::search::DfrrSearchResult, Duration)> {
         let search_start = std::time::Instant::now();
+        let vector_store = state.search_vector_store();
         let result = dfrr_search_with_strategy(
             &state.graph,
-            &state.vectors,
+            &vector_store,
             Some(&state.binary_vectors),
             query,
             limit,
@@ -1247,17 +1271,22 @@ fn build_dfrr_state(
     .map_err(map_dfrr_clustering_error)?;
 
     let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
+    let resolved_vector_runtime_path = resolve_vector_runtime_path(config.vector_runtime_path);
 
     tracing::info!(
         nodes = node_to_id.len(),
         graph_levels = graph.level_count(),
         clusters = clustered.effective_cluster_count,
+        configured_vector_runtime_path = ?config.vector_runtime_path,
+        resolved_vector_runtime_path = ?resolved_vector_runtime_path,
         "DFRR kernel state initialized with clustering"
     );
 
     Ok(DfrrReadyState {
         graph,
         vectors,
+        configured_vector_runtime_path: config.vector_runtime_path,
+        resolved_vector_runtime_path,
         binary_vectors,
         rank_index: clustered.rank_index,
         query_strategy,
@@ -1299,14 +1328,27 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
         )
     })?;
     let binary_vectors = build_binary_vectors(&vectors)?;
+    let resolved_vector_runtime_path = resolve_vector_runtime_path(config.vector_runtime_path);
     Ok(DfrrReadyState {
         graph,
         vectors,
+        configured_vector_runtime_path: config.vector_runtime_path,
+        resolved_vector_runtime_path,
         binary_vectors,
         rank_index,
         query_strategy,
         node_to_id: Vec::new(),
     })
+}
+
+const fn resolve_vector_runtime_path(
+    _configured_path: DfrrVectorRuntimePathKind,
+) -> DfrrResolvedVectorRuntimePathKind {
+    // The segmented runtime path is introduced incrementally. Until the
+    // segmented storage and restore path land, all configured modes resolve to
+    // the named legacy adapter rather than silently reaching into raw
+    // `Float32Vectors`.
+    DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0
 }
 
 /// Map configuration-level [`QueryRankStrategyKind`] to the runtime

@@ -1,6 +1,8 @@
 //! DFRR snapshot manifest and persistence helpers.
 
-use crate::config::DfrrReadyStateConfigFingerprint;
+use crate::config::{
+    DfrrReadyStateConfigFingerprint, DfrrResolvedVectorRuntimePathKind, DfrrVectorRuntimePathKind,
+};
 use crate::dfrr::rank::{QueryRankStrategy, RankIndex};
 use crate::errors::{GraphError, SnapshotError};
 use crate::graph::FlatGraph;
@@ -674,6 +676,12 @@ pub(crate) struct DfrrStateMetadata {
     pub search_core_model: PersistedSearchCoreModel,
     /// Query-aware routing strategy.
     pub query_strategy: QueryRankStrategy,
+    /// Configured vector runtime path used when the ready state was written.
+    #[serde(default = "default_legacy_vector_runtime_path")]
+    pub configured_vector_runtime_path: DfrrVectorRuntimePathKind,
+    /// Concrete vector runtime path resolved when the ready state was written.
+    #[serde(default = "default_legacy_resolved_vector_runtime_path")]
+    pub resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind,
     /// `BinaryVectors` dimension.
     pub binary_vectors_dimension: u32,
     /// `BinaryVectors` words per vector.
@@ -684,6 +692,14 @@ pub(crate) struct DfrrStateMetadata {
     pub rank_index_crc32: u32,
     /// CRC32 of `node_to_id.json`.
     pub node_to_id_crc32: u32,
+}
+
+const fn default_legacy_vector_runtime_path() -> DfrrVectorRuntimePathKind {
+    DfrrVectorRuntimePathKind::LegacyVectorIndexV0
+}
+
+const fn default_legacy_resolved_vector_runtime_path() -> DfrrResolvedVectorRuntimePathKind {
+    DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0
 }
 
 /// Compatibility identity for persisted DFRR ready-state.
@@ -753,7 +769,11 @@ pub(crate) fn write_dfrr_state(
     };
 
     // Write graph + f32 vectors using existing infrastructure.
-    write_f32_snapshot(dfrr_dir, &state.graph, &state.vectors)?;
+    write_f32_snapshot(
+        dfrr_dir,
+        &state.graph,
+        state.legacy_contiguous_vectors().as_inner(),
+    )?;
 
     // Write binary vectors as raw LE u64 bytes.
     let bv_payload = binary_vectors_to_bytes(&state.binary_vectors);
@@ -808,6 +828,8 @@ pub(crate) fn write_dfrr_state(
         config_fingerprint: identity.config_fingerprint,
         search_core_model: PersistedSearchCoreModel::SharedPercentileCoreV1,
         query_strategy: state.query_strategy,
+        configured_vector_runtime_path: state.configured_vector_runtime_path,
+        resolved_vector_runtime_path: state.resolved_vector_runtime_path,
         binary_vectors_dimension: bv_dimension,
         binary_vectors_words_per_vector: bv_words,
         binary_vectors_crc32: bv_crc32,
@@ -924,6 +946,8 @@ pub(crate) fn load_dfrr_state(
     Ok(Some(DfrrReadyState {
         graph,
         vectors,
+        configured_vector_runtime_path: meta.configured_vector_runtime_path,
+        resolved_vector_runtime_path: meta.resolved_vector_runtime_path,
         binary_vectors,
         rank_index,
         query_strategy: meta.query_strategy,
@@ -1439,6 +1463,8 @@ mod tests {
         let state = DfrrReadyState {
             graph,
             vectors,
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
             rank_index: clustered.rank_index,
             query_strategy,
@@ -1470,8 +1496,24 @@ mod tests {
         assert_eq!(loaded.node_to_id, state.node_to_id);
         assert_eq!(loaded.query_strategy, state.query_strategy);
         assert_eq!(
+            loaded.configured_vector_runtime_path,
+            state.configured_vector_runtime_path
+        );
+        assert_eq!(
+            loaded.resolved_vector_runtime_path,
+            state.resolved_vector_runtime_path
+        );
+        assert_eq!(
             meta.search_core_model,
             PersistedSearchCoreModel::SharedPercentileCoreV1
+        );
+        assert_eq!(
+            meta.configured_vector_runtime_path,
+            state.configured_vector_runtime_path
+        );
+        assert_eq!(
+            meta.resolved_vector_runtime_path,
+            state.resolved_vector_runtime_path
         );
         assert_eq!(loaded.vectors.dimension(), state.vectors.dimension());
         assert_eq!(loaded.vectors.len(), state.vectors.len());
@@ -1542,6 +1584,8 @@ mod tests {
         let state = DfrrReadyState {
             graph: graph_a,
             vectors,
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
             rank_index: clustered.rank_index,
             query_strategy,
@@ -1638,6 +1682,8 @@ mod tests {
         let state = DfrrReadyState {
             graph,
             vectors,
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
             rank_index: clustered.rank_index,
             query_strategy,
@@ -1697,6 +1743,8 @@ mod tests {
         let state = DfrrReadyState {
             graph,
             vectors,
+            configured_vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
             binary_vectors,
             rank_index: clustered.rank_index,
             query_strategy,

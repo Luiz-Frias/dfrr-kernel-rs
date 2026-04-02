@@ -256,11 +256,8 @@ enum VectorStorage {
     /// Read-only memory-mapped f32 payload (restore-from-snapshot path).
     ///
     /// The `MmapBytes` contains the raw little-endian f32 bytes written by
-    /// `write_f32_snapshot`.
-    ///
-    /// This backend is only used on little-endian targets where the snapshot
-    /// byte layout matches native `f32`, so access can stay zero-copy via
-    /// pointer arithmetic with alignment guarantees from the OS mmap.
+    /// `write_f32_snapshot`. We reinterpret them as `&[f32]` at access time
+    /// via pointer arithmetic with alignment guarantees from the OS mmap.
     Mapped {
         /// Memory-mapped backing store.
         mmap: MmapBytes,
@@ -273,9 +270,7 @@ impl std::fmt::Debug for VectorStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Owned(v) => f.debug_tuple("Owned").field(&v.len()).finish(),
-            Self::Mapped { float_count, .. } => {
-                f.debug_tuple("Mapped").field(float_count).finish()
-            }
+            Self::Mapped { float_count, .. } => f.debug_tuple("Mapped").field(float_count).finish(),
         }
     }
 }
@@ -402,8 +397,6 @@ impl Float32Vectors {
     ///
     /// The mmap must contain `count × dimension` little-endian f32 values
     /// written contiguously (the format produced by `write_f32_snapshot`).
-    /// Little-endian targets keep the mmap zero-copy; big-endian targets
-    /// decode the little-endian payload into owned memory before access.
     ///
     /// # Alignment
     ///
@@ -435,7 +428,7 @@ impl Float32Vectors {
         let float_count = bytes.len() / 4;
 
         // Validate dimension consistency.
-        let count = if dimension == 0 {
+        if dimension == 0 {
             if float_count != 0 {
                 return Err(VectorStoreError::MmapAlignment {
                     kind: "dimension is 0 but mmap contains data",
@@ -443,60 +436,26 @@ impl Float32Vectors {
                     required: 0,
                 });
             }
-            0
-        } else if !float_count.is_multiple_of(dimension) {
+            return Ok(Self {
+                dimension: 0,
+                count: 0,
+                storage: VectorStorage::Mapped { mmap, float_count },
+            });
+        }
+
+        if !float_count.is_multiple_of(dimension) {
             return Err(VectorStoreError::VectorLengthMismatch {
                 expected: dimension,
                 found: float_count % dimension,
             });
-        } else {
-            float_count / dimension
-        };
+        }
 
-        Ok(Self::from_validated_mmap(
-            mmap,
-            float_count,
-            dimension,
-            count,
-        ))
-    }
-
-    #[cfg(target_endian = "little")]
-    fn from_validated_mmap(
-        mmap: MmapBytes,
-        float_count: usize,
-        dimension: usize,
-        count: usize,
-    ) -> Self {
-        Self {
+        let count = float_count / dimension;
+        Ok(Self {
             dimension,
             count,
             storage: VectorStorage::Mapped { mmap, float_count },
-        }
-    }
-
-    #[cfg(target_endian = "big")]
-    fn from_validated_mmap(
-        mmap: MmapBytes,
-        float_count: usize,
-        dimension: usize,
-        count: usize,
-    ) -> Self {
-        let vectors = Self::decode_le_f32_bytes(mmap.as_slice(), float_count);
-        Self {
-            dimension,
-            count,
-            storage: VectorStorage::Owned(vectors),
-        }
-    }
-
-    #[cfg(any(test, target_endian = "big"))]
-    fn decode_le_f32_bytes(bytes: &[u8], float_count: usize) -> Vec<f32> {
-        let mut vectors = Vec::with_capacity(float_count);
-        for chunk in bytes.chunks_exact(4) {
-            vectors.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        vectors
+        })
     }
 
     /// Append one vector.
@@ -516,7 +475,7 @@ impl Float32Vectors {
                 return Err(VectorStoreError::ReadOnlyBackend {
                     operation: "add_vector",
                 });
-            }
+            },
         };
 
         let node = NodeId::try_from_usize(self.count)?;
@@ -556,11 +515,11 @@ impl Float32Vectors {
                     payload.extend_from_slice(&value.to_le_bytes());
                 }
                 payload
-            }
+            },
             VectorStorage::Mapped { mmap, .. } => {
                 // The mmap already contains the raw LE f32 bytes.
                 mmap.as_slice().to_vec()
-            }
+            },
         }
     }
 
@@ -619,13 +578,10 @@ impl Float32Vectors {
                 // - Lifetime: the returned slice borrows `self`, which owns
                 //   the `MmapBytes`. The mmap stays mapped for the lifetime
                 //   of `self` (RAII unmapped on drop).
-                // - Content: `VectorStorage::Mapped` is only constructed on
-                //   little-endian targets, so the little-endian snapshot bytes
-                //   match native `f32` layout.
-                unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count)
-                }
-            }
+                // - Content: the mmap contains native-endian f32 values
+                //   written by `write_f32_snapshot` on this platform.
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), *float_count) }
+            },
         }
     }
 
@@ -711,6 +667,51 @@ impl VectorStore for Float32Vectors {
             let ptr: *const u8 = std::ptr::from_ref(element).cast::<u8>();
             crate::dfrr::prefetch::prefetch_read_data(ptr);
         }
+    }
+}
+
+/// Explicit compatibility adapter for the deprecated contiguous float runtime.
+///
+/// This keeps the legacy path named and isolated while the segmented runtime
+/// path is introduced incrementally in follow-on commits.
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyContiguousVectorStore<'a> {
+    inner: &'a Float32Vectors,
+}
+
+impl<'a> LegacyContiguousVectorStore<'a> {
+    /// Wrap the legacy contiguous float store.
+    #[must_use]
+    pub const fn new(inner: &'a Float32Vectors) -> Self {
+        Self { inner }
+    }
+
+    /// Borrow the wrapped float store.
+    #[must_use]
+    pub const fn as_inner(self) -> &'a Float32Vectors {
+        self.inner
+    }
+}
+
+impl VectorStore for LegacyContiguousVectorStore<'_> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn vector_slice(&self, node: NodeId) -> Result<StoredVectorSlice<'_>, VectorStoreError> {
+        self.inner.vector_slice(node)
+    }
+
+    fn dequantize_into(&self, node: NodeId, output: &mut [f32]) -> Result<(), VectorStoreError> {
+        self.inner.dequantize_into(node, output)
+    }
+
+    fn prefetch_node(&self, node: NodeId) {
+        self.inner.prefetch_node(node);
     }
 }
 
@@ -998,7 +999,10 @@ const fn words_for_dimension(dimension: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryVectors, Float32Vectors, VectorStoreError, quantize_query_to_binary};
+    use super::{
+        BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, StoredVectorSlice, VectorStore,
+        VectorStoreError, quantize_query_to_binary,
+    };
     use crate::types::NodeId;
 
     fn node(raw: u32) -> NodeId {
@@ -1173,13 +1177,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_le_f32_bytes_matches_snapshot_payload_format() {
-        let vectors = Float32Vectors::from_f32(&[vec![1.0_f32, -2.5_f32], vec![0.25_f32, 4.0_f32]])
-            .unwrap_or_else(|error| panic!("test vectors should build: {error}"));
-        let payload = vectors.snapshot_payload();
+    fn legacy_contiguous_adapter_delegates_to_float32_vectors() -> Result<(), VectorStoreError> {
+        let vectors = Float32Vectors::from_f32(&[vec![1.0_f32, 2.0_f32], vec![3.0_f32, 4.0_f32]])?;
+        let adapter = LegacyContiguousVectorStore::new(&vectors);
 
-        let decoded = Float32Vectors::decode_le_f32_bytes(&payload, 4);
+        assert_eq!(adapter.len(), vectors.len());
+        assert_eq!(adapter.dimension(), vectors.dimension());
+        assert_eq!(
+            adapter.vector_slice(node(1))?,
+            StoredVectorSlice::F32(&[3.0_f32, 4.0_f32])
+        );
 
-        assert_eq!(decoded, vec![1.0, -2.5, 0.25, 4.0]);
+        Ok(())
     }
 }
