@@ -1561,6 +1561,9 @@ impl From<crate::pq::error::PQError> for ErrorEnvelope {
 
         let code = match &error {
             PQError::DimensionMismatch { .. } => ErrorCode::new("pq", "dimension_mismatch"),
+            PQError::ConfigDimensionMismatch { .. } => {
+                ErrorCode::new("pq", "config_dimension_mismatch")
+            },
             PQError::InsufficientTrainingData { .. } => {
                 ErrorCode::new("pq", "insufficient_training_data")
             },
@@ -1570,6 +1573,9 @@ impl From<crate::pq::error::PQError> for ErrorEnvelope {
                 ErrorCode::new("pq", "codebook_dimension_mismatch")
             },
             PQError::CodeLengthMismatch { .. } => ErrorCode::new("pq", "code_length_mismatch"),
+            PQError::DistanceTableLengthMismatch { .. } => {
+                ErrorCode::new("pq", "distance_table_length_mismatch")
+            },
             PQError::VectorStoreAccess { .. } => ErrorCode::new("pq", "vector_store_access"),
         };
 

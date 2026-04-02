@@ -5,17 +5,26 @@ use thiserror::Error;
 /// Errors for PQ codebook training, encoding, and reporting.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PQError {
-    /// Vector dimension is not evenly divisible by the configured sub-vector count.
+    /// Vector dimension is not evenly divisible by the configured sub-vector size.
     #[error(
-        "dimension {dimension} is not evenly divisible by n_sub {n_sub} (remainder {remainder})"
+        "dimension {dimension} is not evenly divisible by sub_dim {sub_dim} (remainder {remainder})"
     )]
     DimensionMismatch {
         /// Full vector dimensionality.
         dimension: usize,
-        /// Configured sub-vector count.
-        n_sub: usize,
+        /// Configured sub-vector dimensionality.
+        sub_dim: usize,
         /// Non-zero remainder.
         remainder: usize,
+    },
+
+    /// Provided dimension does not match the configured PQ layout.
+    #[error("PQ config dimension mismatch: expected {expected}, got {found}")]
+    ConfigDimensionMismatch {
+        /// Expected full dimension from `n_sub * sub_dim`.
+        expected: usize,
+        /// Provided full dimension.
+        found: usize,
     },
 
     /// Not enough training vectors for reliable codebook construction.
@@ -62,6 +71,15 @@ pub enum PQError {
         /// Expected number of codes (`n_sub`).
         expected: usize,
         /// Provided code length.
+        found: usize,
+    },
+
+    /// Distance table length does not match the codebook's ADC layout.
+    #[error("distance table length mismatch: expected {expected} entries, got {found}")]
+    DistanceTableLengthMismatch {
+        /// Expected number of table entries (`n_sub * n_centroids`).
+        expected: usize,
+        /// Provided table length.
         found: usize,
     },
 

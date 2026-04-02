@@ -45,7 +45,7 @@ impl PQCodebook {
     ///
     /// - [`PQError::InvalidConfig`] if config validation fails.
     /// - [`PQError::InsufficientTrainingData`] if fewer vectors than `min_training_vectors`.
-    /// - [`PQError::DimensionMismatch`] if vector dimension doesn't match config.
+    /// - [`PQError::ConfigDimensionMismatch`] if vector dimension doesn't match config.
     /// - [`PQError::TrainingFailed`] if k-means fails for any sub-vector.
     /// - [`PQError::VectorStoreAccess`] if the vector store returns errors.
     pub fn train(vectors: &impl VectorStore, config: PQConfig, seed: u64) -> Result<Self, PQError> {
@@ -224,7 +224,8 @@ impl PQCodebook {
     ///
     /// # Errors
     ///
-    /// Returns [`PQError::CodeLengthMismatch`] if `code.len() != n_sub`.
+    /// Returns [`PQError::CodeLengthMismatch`] if `code.len() != n_sub`, or
+    /// [`PQError::DistanceTableLengthMismatch`] if `table.len() != n_sub * n_centroids`.
     pub fn asymmetric_distance(&self, table: &[f32], code: &[u8]) -> Result<f32, PQError> {
         if code.len() != self.config.n_sub {
             return Err(PQError::CodeLengthMismatch {
@@ -234,6 +235,14 @@ impl PQCodebook {
         }
 
         let n_centroids = self.config.n_centroids;
+        let expected_table_len = self.config.n_sub * n_centroids;
+        if table.len() != expected_table_len {
+            return Err(PQError::DistanceTableLengthMismatch {
+                expected: expected_table_len,
+                found: table.len(),
+            });
+        }
+
         let mut dist = 0.0_f32;
         for (sub_idx, &c) in code.iter().enumerate() {
             if let Some(&d) = table.get(sub_idx * n_centroids + usize::from(c)) {
@@ -333,8 +342,8 @@ fn kmeans(
             break;
         }
 
-        // Recompute centroids: accumulate then divide.
-        centroids.fill(0.0);
+        // Recompute centroids: accumulate then divide, preserving empty clusters.
+        let mut next_centroids = vec![0.0_f32; k * dim];
         let mut counts = vec![0_usize; k];
 
         for (i, vec_row) in data_rows.iter().enumerate() {
@@ -342,22 +351,26 @@ fn kmeans(
             if let Some(count) = counts.get_mut(c) {
                 *count += 1;
             }
-            if let Some(c_row) = centroids.get_mut(c * dim..(c + 1) * dim) {
+            if let Some(c_row) = next_centroids.get_mut(c * dim..(c + 1) * dim) {
                 for (dst, &src) in c_row.iter_mut().zip(vec_row.iter()) {
                     *dst += src;
                 }
             }
         }
 
-        for (c, centroid_row) in centroids.chunks_exact_mut(dim).enumerate() {
+        for (c, centroid_row) in next_centroids.chunks_exact_mut(dim).enumerate() {
             let count = counts.get(c).copied().unwrap_or(0);
             if count > 0 {
                 let count_f = count as f32;
                 for val in centroid_row.iter_mut() {
                     *val /= count_f;
                 }
+            } else if let Some(previous_row) = centroids.get(c * dim..(c + 1) * dim) {
+                centroid_row.copy_from_slice(previous_row);
             }
         }
+
+        centroids = next_centroids;
     }
 
     Ok(centroids)
@@ -522,5 +535,34 @@ mod tests {
                 found: 1
             }
         ));
+    }
+
+    #[test]
+    fn truncated_distance_table_returns_error() {
+        let vectors = fixture_vectors();
+        let config = tiny_config();
+        let codebook = PQCodebook::train(&vectors, config, 42).unwrap();
+
+        let query = vec![0.5_f32; 8];
+        let mut table = codebook.build_distance_table(&query).unwrap();
+        table.pop();
+        let codes = codebook.encode(&query).unwrap();
+
+        let err = codebook.asymmetric_distance(&table, &codes).unwrap_err();
+        assert!(matches!(
+            err,
+            PQError::DistanceTableLengthMismatch {
+                expected: 4,
+                found: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn kmeans_preserves_empty_cluster_centroid() {
+        let data = [0.0_f32, 10.0, 10.0, 10.0];
+        let centroids = kmeans(&data, 1, 3, 5, 0).unwrap();
+
+        assert_eq!(centroids, vec![0.0, 10.0, 10.0]);
     }
 }
