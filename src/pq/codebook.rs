@@ -152,10 +152,20 @@ impl PQCodebook {
 
         let mut codes = Vec::with_capacity(self.config.n_sub);
         for (sub_idx, sub_vector) in vector.chunks_exact(sub_dim).enumerate() {
-            let centroid_block = self
-                .centroids
-                .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .unwrap_or_default();
+            let start_idx = sub_idx * centroid_stride;
+            let end_idx = (sub_idx + 1) * centroid_stride;
+
+            if end_idx > self.centroids.len() {
+                return Err(PQError::TrainingFailed {
+                    sub_index: sub_idx,
+                    reason: format!(
+                        "malformed codebook: centroid range [{start_idx}..{end_idx}) exceeds centroids.len() {}",
+                        self.centroids.len()
+                    ),
+                });
+            }
+
+            let centroid_block = &self.centroids[start_idx..end_idx];
 
             let mut best_code = 0_u8;
             let mut best_dist = f32::MAX;
@@ -204,10 +214,20 @@ impl PQCodebook {
         let mut table = Vec::with_capacity(table_size);
 
         for (sub_idx, q_sub) in query.chunks_exact(sub_dim).enumerate() {
-            let centroid_block = self
-                .centroids
-                .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .unwrap_or_default();
+            let start_idx = sub_idx * centroid_stride;
+            let end_idx = (sub_idx + 1) * centroid_stride;
+
+            if end_idx > self.centroids.len() {
+                return Err(PQError::TrainingFailed {
+                    sub_index: sub_idx,
+                    reason: format!(
+                        "malformed codebook: centroid range [{start_idx}..{end_idx}) exceeds centroids.len() {}",
+                        self.centroids.len()
+                    ),
+                });
+            }
+
+            let centroid_block = &self.centroids[start_idx..end_idx];
 
             for centroid in centroid_block.chunks_exact(sub_dim) {
                 table.push(squared_l2(q_sub, centroid));
@@ -305,7 +325,9 @@ fn kmeans(
         }
     }
 
-    let mut assignments = vec![0_usize; n];
+    // Use sentinel value (usize::MAX) to force first iteration to compute.
+    let mut assignments = vec![usize::MAX; n];
+    let mut converged = false;
 
     for _iter in 0..max_iters {
         // Assign each vector to the nearest centroid.
@@ -330,10 +352,13 @@ fn kmeans(
         }
 
         if !changed {
+            converged = true;
             break;
         }
 
         // Recompute centroids: accumulate then divide.
+        // Save previous centroids before zeroing for empty cluster handling.
+        let prev_centroids = centroids.clone();
         centroids.fill(0.0);
         let mut counts = vec![0_usize; k];
 
@@ -356,8 +381,21 @@ fn kmeans(
                 for val in centroid_row.iter_mut() {
                     *val /= count_f;
                 }
+            } else {
+                // Empty cluster: restore previous centroid or reseed from data.
+                if let Some(prev) = prev_centroids.get(c * dim..(c + 1) * dim) {
+                    centroid_row.copy_from_slice(prev);
+                } else if let Some(data_row) = data_rows.get(c % data_rows.len()) {
+                    centroid_row.copy_from_slice(data_row);
+                }
             }
         }
+    }
+
+    if !converged {
+        return Err(format!(
+            "k-means did not converge after {max_iters} iterations"
+        ));
     }
 
     Ok(centroids)

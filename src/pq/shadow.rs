@@ -96,6 +96,29 @@ impl ShadowPQCollector {
     ///
     /// Returns [`PQError`] if codebook training or vector encoding fails.
     pub fn build(vectors: &impl VectorStore, config: ShadowPQConfig) -> Result<Self, PQError> {
+        // Validate config before doing any heavy work.
+        if !config.enabled {
+            // Return a stub collector with empty codes when disabled.
+            return Ok(Self {
+                codebook: Arc::new(PQCodebook::train(
+                    vectors,
+                    config.codebook,
+                    config.seed,
+                )?),
+                codes: Vec::new(),
+                n_sub: config.codebook.n_sub,
+                observations: Mutex::new(ObservationBuffer::new(0)),
+                config,
+            });
+        }
+
+        if !config.sample_rate.is_finite() || config.sample_rate < 0.0 || config.sample_rate > 1.0
+        {
+            return Err(PQError::InvalidConfig {
+                reason: "sample_rate must be finite and within [0.0, 1.0]",
+            });
+        }
+
         let codebook = PQCodebook::train(vectors, config.codebook, config.seed)?;
         let n_sub = codebook.n_sub();
         let n_vectors = vectors.len();
@@ -156,12 +179,29 @@ impl ShadowPQCollector {
     /// `query_cluster` and `candidate_cluster` are `None` when cluster
     /// information is not available (Lane 1 flat search does not resolve clusters).
     pub fn record_raw_batch(&self, pairs: &[(f32, f32)]) {
+        self.record_raw_batch_with_clusters(pairs, None, None);
+    }
+
+    /// Record a batch of raw `(true_distance, pq_distance)` pairs with cluster context.
+    ///
+    /// When cluster identifiers are provided, the observations are classified as
+    /// intra-cluster or cross-cluster for separate percentile reporting.
+    ///
+    /// Takes the `Mutex` lock **once** for the entire batch.
+    pub fn record_raw_batch_with_clusters(
+        &self,
+        pairs: &[(f32, f32)],
+        query_cluster: Option<ClusterId>,
+        candidate_cluster: Option<ClusterId>,
+    ) {
         if pairs.is_empty() {
             return;
         }
         let observations: Vec<ShadowObservation> = pairs
             .iter()
-            .map(|&(true_dist, pq_dist)| make_observation(true_dist, pq_dist, None, None))
+            .map(|&(true_dist, pq_dist)| {
+                make_observation(true_dist, pq_dist, query_cluster, candidate_cluster)
+            })
             .collect();
         if let Ok(mut buf) = self.observations.lock() {
             buf.extend_from_slice(&observations);
@@ -191,12 +231,12 @@ impl ShadowPQCollector {
     /// Build the tightness report from accumulated observations.
     #[must_use]
     pub fn report(&self) -> PQTightnessReport {
-        let snapshot = self
-            .observations
-            .lock()
-            .map_or_else(|_| Vec::new(), |buf| buf.data.clone());
+        let (snapshot, total_recorded) = self.observations.lock().map_or_else(
+            |_| (Vec::new(), 0),
+            |buf| (buf.data.clone(), buf.total_recorded),
+        );
 
-        let sample_count = snapshot.len();
+        let sample_count = total_recorded;
         let mut all_ratios: Vec<f32> = snapshot.iter().map(|o| o.ratio).collect();
         let mut intra_ratios: Vec<f32> = snapshot
             .iter()

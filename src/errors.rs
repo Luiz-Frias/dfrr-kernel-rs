@@ -825,10 +825,11 @@ pub enum IndexStateError {
     #[error("index promotion is currently in-flight or already completed")]
     QueryDuringTransition,
     /// Shadow PQ initialization failed (codebook training or encoding).
-    #[error("shadow PQ initialization failed: {reason}")]
+    #[error("shadow PQ initialization failed")]
     ShadowPQInit {
-        /// Failure description.
-        reason: String,
+        /// Underlying PQ error.
+        #[source]
+        source: crate::pq::error::PQError,
     },
 }
 
@@ -1553,11 +1554,12 @@ impl From<IndexStateError> for ErrorEnvelope {
                 ErrorClass::Retriable,
             )
             .with_metadata("action", "retry_after_transition_completes"),
-            IndexStateError::ShadowPQInit { reason } => Self::unexpected(
-                ErrorCode::new("dfrr", "shadow_pq_init_failed"),
-                format!("shadow PQ initialization failed: {reason}"),
-                ErrorClass::NonRetriable,
-            ),
+            IndexStateError::ShadowPQInit { source } => {
+                let mut envelope = Self::from(source.clone())
+                    .with_metadata("stage", "shadow_pq_init");
+                envelope.code = ErrorCode::new("dfrr", "shadow_pq_init_failed");
+                envelope
+            },
         }
     }
 }
