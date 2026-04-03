@@ -47,6 +47,15 @@ pub enum PQError {
         reason: String,
     },
 
+    /// Codebook centroid buffer does not match the configured shape.
+    #[error("invalid codebook centroid layout: expected {expected} values, found {found}")]
+    InvalidCodebookLayout {
+        /// Expected flattened centroid buffer length from the codebook config.
+        expected: usize,
+        /// Actual flattened centroid buffer length.
+        found: usize,
+    },
+
     /// Query or vector dimension does not match the trained codebook.
     #[error("codebook dimension mismatch: expected {expected}, got {found}")]
     CodebookDimensionMismatch {
