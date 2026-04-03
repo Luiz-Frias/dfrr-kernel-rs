@@ -1576,6 +1576,7 @@ impl From<crate::pq::error::PQError> for ErrorEnvelope {
             PQError::DistanceTableLengthMismatch { .. } => {
                 ErrorCode::new("pq", "distance_table_length_mismatch")
             },
+            PQError::InvalidCodeValue { .. } => ErrorCode::new("pq", "invalid_code_value"),
             PQError::VectorStoreAccess { .. } => ErrorCode::new("pq", "vector_store_access"),
         };
 

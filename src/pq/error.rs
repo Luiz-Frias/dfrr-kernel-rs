@@ -83,6 +83,17 @@ pub enum PQError {
         found: usize,
     },
 
+    /// A code byte points outside the configured centroid range for a sub-vector.
+    #[error("invalid code value at sub-vector {sub_index}: got {code}, expected < {n_centroids}")]
+    InvalidCodeValue {
+        /// Zero-based sub-vector partition index.
+        sub_index: usize,
+        /// Invalid centroid code.
+        code: u8,
+        /// Configured centroids per sub-quantizer.
+        n_centroids: usize,
+    },
+
     /// The vector store returned an error during training data extraction.
     #[error("vector store access failed during PQ training: {reason}")]
     VectorStoreAccess {

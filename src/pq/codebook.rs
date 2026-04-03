@@ -224,8 +224,9 @@ impl PQCodebook {
     ///
     /// # Errors
     ///
-    /// Returns [`PQError::CodeLengthMismatch`] if `code.len() != n_sub`, or
-    /// [`PQError::DistanceTableLengthMismatch`] if `table.len() != n_sub * n_centroids`.
+    /// Returns [`PQError::CodeLengthMismatch`] if `code.len() != n_sub`,
+    /// [`PQError::DistanceTableLengthMismatch`] if `table.len() != n_sub * n_centroids`,
+    /// or [`PQError::InvalidCodeValue`] if any code byte is `>= n_centroids`.
     pub fn asymmetric_distance(&self, table: &[f32], code: &[u8]) -> Result<f32, PQError> {
         if code.len() != self.config.n_sub {
             return Err(PQError::CodeLengthMismatch {
@@ -245,9 +246,15 @@ impl PQCodebook {
 
         let mut dist = 0.0_f32;
         for (sub_idx, &c) in code.iter().enumerate() {
-            if let Some(&d) = table.get(sub_idx * n_centroids + usize::from(c)) {
-                dist += d;
+            let centroid_idx = usize::from(c);
+            if centroid_idx >= n_centroids {
+                return Err(PQError::InvalidCodeValue {
+                    sub_index: sub_idx,
+                    code: c,
+                    n_centroids,
+                });
             }
+            dist += table[sub_idx * n_centroids + centroid_idx];
         }
         Ok(dist)
     }
@@ -554,6 +561,26 @@ mod tests {
             PQError::DistanceTableLengthMismatch {
                 expected: 4,
                 found: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn out_of_range_code_value_returns_error() {
+        let vectors = fixture_vectors();
+        let config = tiny_config();
+        let codebook = PQCodebook::train(&vectors, config, 42).unwrap();
+
+        let query = vec![0.5_f32; 8];
+        let table = codebook.build_distance_table(&query).unwrap();
+
+        let err = codebook.asymmetric_distance(&table, &[2, 0]).unwrap_err();
+        assert!(matches!(
+            err,
+            PQError::InvalidCodeValue {
+                sub_index: 0,
+                code: 2,
+                n_centroids: 2
             }
         ));
     }
