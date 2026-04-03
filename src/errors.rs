@@ -1577,6 +1577,9 @@ impl From<crate::pq::error::PQError> for ErrorEnvelope {
             },
             PQError::InvalidConfig { .. } => ErrorCode::new("pq", "invalid_config"),
             PQError::TrainingFailed { .. } => ErrorCode::new("pq", "training_failed"),
+            PQError::InvalidCodebookLayout { .. } => {
+                ErrorCode::new("pq", "invalid_codebook_layout")
+            },
             PQError::CodebookDimensionMismatch { .. } => {
                 ErrorCode::new("pq", "codebook_dimension_mismatch")
             },

@@ -138,6 +138,7 @@ impl PQCodebook {
     /// # Errors
     ///
     /// Returns [`PQError::CodebookDimensionMismatch`] if `vector.len() != dimension`.
+    /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
     pub fn encode(&self, vector: &[f32]) -> Result<Vec<u8>, PQError> {
         if vector.len() != self.dimension {
             return Err(PQError::CodebookDimensionMismatch {
@@ -149,15 +150,16 @@ impl PQCodebook {
         let sub_dim = self.config.sub_dim;
         let n_centroids = self.config.n_centroids;
         let centroid_stride = n_centroids * sub_dim;
+        let expected_centroids = self.config.n_sub * centroid_stride;
 
         let mut codes = Vec::with_capacity(self.config.n_sub);
         for (sub_idx, sub_vector) in vector.chunks_exact(sub_dim).enumerate() {
             let centroid_block = self
                 .centroids
                 .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .ok_or(PQError::CodebookDimensionMismatch {
-                    expected: self.dimension,
-                    found: sub_idx * sub_dim,
+                .ok_or(PQError::InvalidCodebookLayout {
+                    expected: expected_centroids,
+                    found: self.centroids.len(),
                 })?;
 
             let mut best_code = 0_u8;
@@ -192,6 +194,7 @@ impl PQCodebook {
     /// # Errors
     ///
     /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len() != dimension`.
+    /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
     pub fn build_distance_table(&self, query: &[f32]) -> Result<Vec<f32>, PQError> {
         if query.len() != self.dimension {
             return Err(PQError::CodebookDimensionMismatch {
@@ -203,6 +206,7 @@ impl PQCodebook {
         let sub_dim = self.config.sub_dim;
         let n_centroids = self.config.n_centroids;
         let centroid_stride = n_centroids * sub_dim;
+        let expected_centroids = self.config.n_sub * centroid_stride;
         let table_size = self.config.n_sub * n_centroids;
         let mut table = Vec::with_capacity(table_size);
 
@@ -210,9 +214,9 @@ impl PQCodebook {
             let centroid_block = self
                 .centroids
                 .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .ok_or(PQError::CodebookDimensionMismatch {
-                    expected: self.dimension,
-                    found: sub_idx * sub_dim,
+                .ok_or(PQError::InvalidCodebookLayout {
+                    expected: expected_centroids,
+                    found: self.centroids.len(),
                 })?;
 
             for centroid in centroid_block.chunks_exact(sub_dim) {
@@ -447,6 +451,33 @@ mod tests {
             PQError::CodebookDimensionMismatch {
                 expected: 8,
                 found: 4
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_codebook_layout_returns_error() {
+        let codebook = PQCodebook {
+            config: tiny_config(),
+            dimension: 8,
+            centroids: vec![0.0_f32; 8],
+        };
+
+        let err = codebook.encode(&[0.0_f32; 8]).unwrap_err();
+        assert!(matches!(
+            err,
+            PQError::InvalidCodebookLayout {
+                expected: 16,
+                found: 8
+            }
+        ));
+
+        let err = codebook.build_distance_table(&[0.0_f32; 8]).unwrap_err();
+        assert!(matches!(
+            err,
+            PQError::InvalidCodebookLayout {
+                expected: 16,
+                found: 8
             }
         ));
     }
