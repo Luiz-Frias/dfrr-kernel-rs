@@ -104,39 +104,51 @@ impl PQTightnessReport {
 
     /// Persist this report as JSON to the given directory.
     ///
-    /// Writes `pq_tightness_report.json` into `dir`. Creates the directory
-    /// if it does not exist.
+    /// Writes `pq_tightness_report.json` into `dir` atomically by writing to a
+    /// temporary file first and then renaming it. Creates the directory if it
+    /// does not exist.
     ///
     /// # Errors
     ///
-    /// Returns an IO-wrapped error if directory creation or file write fails.
+    /// Returns an IO-wrapped error if directory creation, file write, or rename fails.
     pub fn persist_to_dir(&self, dir: &std::path::Path) -> Result<(), PQReportPersistError> {
         std::fs::create_dir_all(dir).map_err(|e| PQReportPersistError::Io {
             path: dir.to_path_buf(),
             source: e,
         })?;
-        let path = dir.join(PQ_REPORT_FILE_NAME);
         let json =
             serde_json::to_string_pretty(self).map_err(|e| PQReportPersistError::Serialize {
                 reason: e.to_string(),
             })?;
-        std::fs::write(&path, json).map_err(|e| PQReportPersistError::Io { path, source: e })
+        let tmp_path = dir.join(format!("{}.tmp", PQ_REPORT_FILE_NAME));
+        std::fs::write(&tmp_path, json).map_err(|e| PQReportPersistError::Io {
+            path: tmp_path.clone(),
+            source: e,
+        })?;
+        let final_path = dir.join(PQ_REPORT_FILE_NAME);
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| PQReportPersistError::Io {
+            path: final_path,
+            source: e,
+        })
     }
 
     /// Load a previously persisted report from the given directory.
     ///
+    /// Returns `Ok(None)` if the report file does not exist.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the file doesn't exist or contains invalid JSON.
+    /// Returns an error if reading the file fails for any reason other than
+    /// the file not being present, or if the file contains invalid JSON.
     pub fn load_from_dir(dir: &std::path::Path) -> Result<Option<Self>, PQReportPersistError> {
         let path = dir.join(PQ_REPORT_FILE_NAME);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let json = std::fs::read_to_string(&path).map_err(|e| PQReportPersistError::Io {
-            path: path.clone(),
-            source: e,
-        })?;
+        let json = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(PQReportPersistError::Io { path, source: e });
+            }
+        };
         let report =
             serde_json::from_str(&json).map_err(|e| PQReportPersistError::Deserialize {
                 path,
