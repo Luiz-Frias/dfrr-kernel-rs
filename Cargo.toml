@@ -76,13 +76,13 @@ tracing-subscriber = "0.3"
 # Uses [patch.crates-io] so parent workspaces (sca, bench-lab-rs) that also
 # patch crates-io resolve to the same local crates — no version conflicts.
 # ─────────────────────────────────────────────────────────────────────────────
-[patch.crates-io]
-semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared" }
-semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector" }
-semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit" }
-semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters" }
-semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain" }
-semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports" }
+# [patch.crates-io]
+# semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared" }
+# semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector" }
+# semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit" }
+# semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters" }
+# semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain" }
+# semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports" }
 
 # =============================================================================
 # PROFILES

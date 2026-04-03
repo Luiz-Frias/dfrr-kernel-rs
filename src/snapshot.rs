@@ -907,12 +907,15 @@ pub(crate) fn load_dfrr_state(
                  match the current collection state. Reindex to rebuild. \
                  collection: stored={} requested={}, \
                  nodes: stored={} requested={}, \
+                 dimension: stored={} requested={}, \
                  config_fp: stored={} requested={}, \
                  state_fp: stored={} requested={}",
                 meta.collection_identity,
                 expected.collection_identity,
                 meta.node_count,
                 expected.node_count,
+                meta.dimension,
+                expected.dimension,
                 meta.config_fingerprint,
                 expected.config_fingerprint,
                 meta.state_fingerprint,

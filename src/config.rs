@@ -548,6 +548,20 @@ mod tests {
             vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
             ..base
         };
+        let changed_shadow_pq = DfrrKernelConfig {
+            shadow_pq: Some(crate::pq::config::ShadowPQConfig {
+                enabled: true,
+                sample_rate: 1.0,
+                codebook: crate::pq::config::PQConfig {
+                    n_sub: 1,
+                    n_centroids: 2,
+                    min_training_vectors: 2,
+                    sub_dim: 2,
+                },
+                seed: 42,
+            }),
+            ..base
+        };
 
         assert_eq!(
             base.ready_state_config_fingerprint(),
@@ -556,6 +570,10 @@ mod tests {
         assert_eq!(
             base.ready_state_config_fingerprint(),
             changed_runtime_path.ready_state_config_fingerprint()
+        );
+        assert_eq!(
+            base.ready_state_config_fingerprint(),
+            changed_shadow_pq.ready_state_config_fingerprint()
         );
     }
 }

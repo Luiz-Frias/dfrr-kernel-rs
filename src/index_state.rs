@@ -134,10 +134,11 @@ impl FlatCosineIndex {
 
         let mut scratch = vec![0.0_f32; dim];
         let mut results = Vec::with_capacity(self.len());
-        let shadow_capacity = shadow_collector.map_or(0, |collector| {
-            collector.recommended_batch_capacity(self.len())
-        });
-        let mut shadow_pairs: Vec<(f32, f32)> = Vec::with_capacity(shadow_capacity);
+        let mut shadow_pairs: Vec<(f32, f32)> = if let Some(collector) = shadow_collector {
+            Vec::with_capacity(collector.recommended_batch_capacity(self.len()))
+        } else {
+            Vec::new()
+        };
 
         for idx in 0..self.len() {
             let node = NodeId::try_from_usize(idx)
