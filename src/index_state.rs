@@ -127,17 +127,17 @@ impl FlatCosineIndex {
             });
         }
 
+        let shadow_collector = shadow_collector.filter(|collector| collector.is_enabled());
+
         // Shadow PQ: build ADC table once per query (if active).
         let shadow_table = shadow_collector.and_then(|c| c.build_query_table(q).ok());
         let q_hash = query_hash(q);
 
         let mut scratch = vec![0.0_f32; dim];
         let mut results = Vec::with_capacity(self.len());
-        let shadow_capacity = if shadow_collector.is_some() {
-            self.len()
-        } else {
-            0
-        };
+        let shadow_capacity = shadow_collector.map_or(0, |collector| {
+            collector.recommended_batch_capacity(self.len())
+        });
         let mut shadow_pairs: Vec<(f32, f32)> = Vec::with_capacity(shadow_capacity);
 
         for idx in 0..self.len() {
@@ -306,6 +306,13 @@ impl IndexState {
         shadow_config: crate::pq::config::ShadowPQConfig,
     ) -> Result<Self, IndexStateError> {
         let completeness = if vectors.is_empty() { 0.0 } else { 1.0 };
+        if !shadow_config.enabled {
+            return Ok(Self::Staging {
+                flat_index: FlatCosineIndex::new(vectors),
+                completeness,
+                shadow_pq: None,
+            });
+        }
         let collector = ShadowPQCollector::build(&vectors, shadow_config).map_err(|e| {
             IndexStateError::ShadowPQInit {
                 reason: e.to_string(),
@@ -1138,6 +1145,28 @@ mod tests {
                 );
             },
             _ => panic!("expected Ready state"),
+        }
+    }
+
+    #[test]
+    fn staging_with_disabled_shadow_pq_skips_collector() {
+        let vectors = tiny_vectors();
+        let shadow_config = crate::pq::config::ShadowPQConfig {
+            enabled: false,
+            sample_rate: 1.0,
+            codebook: crate::pq::config::PQConfig {
+                n_sub: 1,
+                n_centroids: 2,
+                min_training_vectors: 2,
+                sub_dim: 2,
+            },
+            seed: 42,
+        };
+
+        let state = IndexState::staging_with_shadow_pq(vectors, shadow_config).unwrap();
+        match state {
+            IndexState::Staging { shadow_pq, .. } => assert!(shadow_pq.is_none()),
+            _ => panic!("expected Staging state"),
         }
     }
 }
