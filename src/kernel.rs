@@ -985,14 +985,13 @@ impl DfrrKernel {
             Err(crate::errors::SnapshotError::Cancelled { stage }) => {
                 Err(cancelled_ready_state_error(stage))
             },
-            Err(error) => {
-                tracing::warn!(
-                    snapshot_dir = %snapshot_dir.display(),
-                    %error,
-                    "failed to restore persisted DFRR state; rebuilding from collection data"
-                );
-                Ok(None)
-            },
+            Err(error) => Err(ErrorEnvelope::expected(
+                ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
+                format!(
+                    "failed to restore persisted DFRR state from {}: {error}",
+                    snapshot_dir.display()
+                ),
+            )),
         }
     }
 

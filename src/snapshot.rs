@@ -884,30 +884,41 @@ pub(crate) fn load_dfrr_state(
 
     let meta = load_dfrr_state_metadata(&paths)?;
 
+    // Fail-fast on version or identity mismatch. Never silently fall through
+    // to a full rebuild — that hides structural misalignment (wrong path,
+    // wrong collection identity, stale node count) behind a 50+ minute
+    // rebuild that masks the root cause. Surface the diagnostic immediately
+    // so the caller knows to reindex or fix the persistence layout.
     if meta.version != DFRR_STATE_VERSION {
-        tracing::warn!(
-            found = meta.version,
-            expected = DFRR_STATE_VERSION,
-            "DFRR state version mismatch; will rebuild"
-        );
-        return Ok(None);
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: format!(
+                "DFRR state version mismatch: persisted version {} does not match \
+                 expected version {}. Reindex to rebuild the ready state with the \
+                 current kernel version.",
+                meta.version, DFRR_STATE_VERSION
+            ),
+        });
     }
 
     if !dfrr_state_identity_matches(&meta, expected) {
-        tracing::info!(
-            requested_collection = %expected.collection_identity,
-            stored_collection = %meta.collection_identity,
-            requested_fingerprint = expected.state_fingerprint,
-            stored_fingerprint = meta.state_fingerprint,
-            requested_config_fingerprint = %expected.config_fingerprint,
-            stored_config_fingerprint = %meta.config_fingerprint,
-            requested_nodes = expected.node_count,
-            stored_nodes = meta.node_count,
-            requested_dim = expected.dimension,
-            stored_dim = meta.dimension,
-            "persisted DFRR state identity mismatch; rebuilding"
-        );
-        return Ok(None);
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: format!(
+                "DFRR state identity mismatch — the persisted ready state does not \
+                 match the current collection state. Reindex to rebuild. \
+                 collection: stored={} requested={}, \
+                 nodes: stored={} requested={}, \
+                 config_fp: stored={} requested={}, \
+                 state_fp: stored={} requested={}",
+                meta.collection_identity,
+                expected.collection_identity,
+                meta.node_count,
+                expected.node_count,
+                meta.config_fingerprint,
+                expected.config_fingerprint,
+                meta.state_fingerprint,
+                expected.state_fingerprint,
+            ),
+        });
     }
 
     // Load graph + f32 vectors via existing infrastructure.
@@ -1766,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn load_dfrr_state_rebuilds_on_version_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+    fn load_dfrr_state_rejects_version_mismatch() -> Result<(), Box<dyn std::error::Error>> {
         use crate::build::build_graph;
         use crate::config::DfrrConfig;
         use crate::dfrr::clustering::build_clustered_rank_index;
@@ -1815,7 +1826,13 @@ mod tests {
         meta.version = DFRR_STATE_VERSION - 1;
         fs::write(&paths.meta, serde_json::to_vec_pretty(&meta)?)?;
 
-        assert!(load_dfrr_state(&v2_dir, &identity, None)?.is_none());
+        let err = load_dfrr_state(&v2_dir, &identity, None)
+            .expect_err("version mismatch must fail-fast, not silently return None");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("version mismatch"),
+            "error should describe version mismatch, got: {msg}"
+        );
         fs::remove_dir_all(&v2_dir)?;
         Ok(())
     }
