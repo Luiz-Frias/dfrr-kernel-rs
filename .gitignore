@@ -65,6 +65,7 @@ secrets/
 Thumbs.db
 logs/
 *.log
+.claude/scheduled_tasks.lock
 .benchmarks/
 criterion/
 .tmp/
