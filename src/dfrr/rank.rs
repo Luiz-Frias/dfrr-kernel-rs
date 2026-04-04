@@ -905,32 +905,17 @@ impl RankIndex {
             .ok_or(RankIndexError::UnknownCluster { cluster_id })
     }
 
-    /// Deterministic node ordering for one cluster.
-    ///
-    /// Nodes are returned in the same stable order used by the internal
-    /// cluster distribution: ascending raw distance, then ascending `NodeId`
-    /// for ties.
-    pub fn cluster_node_ids(&self, cluster_id: ClusterId) -> Result<Vec<NodeId>, RankIndexError> {
-        let distribution = self
-            .clusters
-            .get(&cluster_id)
-            .ok_or(RankIndexError::UnknownCluster { cluster_id })?;
-        let mut nodes = Vec::with_capacity(distribution.total_nodes);
-        for tied_nodes in distribution.distances.values() {
-            nodes.extend(tied_nodes.iter().copied());
-        }
-        Ok(nodes)
-    }
-
     /// Deterministic cluster-to-node groups in ascending `ClusterId` order.
     #[must_use]
     pub fn cluster_node_groups(&self) -> Vec<(ClusterId, Vec<NodeId>)> {
         self.clusters
             .iter()
-            .filter_map(|(&cluster_id, _distribution)| {
-                self.cluster_node_ids(cluster_id)
-                    .ok()
-                    .map(|nodes| (cluster_id, nodes))
+            .map(|(&cluster_id, distribution)| {
+                let mut nodes = Vec::with_capacity(distribution.total_nodes);
+                for tied_nodes in distribution.distances.values() {
+                    nodes.extend(tied_nodes.iter().copied());
+                }
+                (cluster_id, nodes)
             })
             .collect()
     }
@@ -1430,6 +1415,19 @@ mod tests {
         assert_eq!(index.nodes_in_cluster(make_cluster(0)).unwrap(), 4);
         assert_eq!(index.nodes_in_cluster(make_cluster(1)).unwrap(), 3);
         assert!(index.nodes_in_cluster(make_cluster(99)).is_err());
+        assert_eq!(
+            index.cluster_node_groups(),
+            vec![
+                (
+                    make_cluster(0),
+                    vec![make_node(0), make_node(1), make_node(2), make_node(3)]
+                ),
+                (
+                    make_cluster(1),
+                    vec![make_node(4), make_node(5), make_node(6)]
+                ),
+            ]
+        );
     }
 
     // P05.M1.08 — serialization roundtrip

@@ -26,6 +26,8 @@ use crate::build::build_graph_with_progress;
 use crate::config::DfrrConfig;
 use crate::errors::{BuildError, GraphError, IndexStateError, SearchError};
 use crate::graph::FlatGraph;
+use crate::pq::report::PQTightnessReport;
+use crate::pq::shadow::{ShadowPQCollector, query_hash};
 use crate::search::{DfrrSearchConfig, SearchResult, search};
 use crate::types::NodeId;
 use crate::vectors::{Float32Vectors, VectorStore};
@@ -33,6 +35,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use tracing::warn;
 
 /// Promotion configuration for `try_promote`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,11 +88,26 @@ impl FlatCosineIndex {
         self.vectors.is_empty()
     }
 
-    /// Brute-force cosine similarity search.
+    /// Brute-force cosine similarity search (no shadow PQ).
+    pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, SearchError> {
+        self.query_with_shadow(q, k, None)
+    }
+
+    /// Brute-force cosine similarity search with optional shadow PQ recording.
     ///
     /// Returns the top-k results ordered by score (descending), with
     /// deterministic tie-breaking by `NodeId`.
-    pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, SearchError> {
+    ///
+    /// When `shadow` is `Some`, parasitically records `(true_distance, pq_distance)`
+    /// pairs for each sampled candidate. The ADC table is built **once** before the
+    /// candidate loop. Observations are batch-appended under a **single lock** after
+    /// the loop completes.
+    pub fn query_with_shadow(
+        &self,
+        q: &[f32],
+        k: usize,
+        shadow_collector: Option<&ShadowPQCollector>,
+    ) -> Result<Vec<SearchResult>, SearchError> {
         if k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
@@ -109,8 +127,23 @@ impl FlatCosineIndex {
             });
         }
 
+        // Shadow PQ: build ADC table once per query (if active).
+        let shadow_table = shadow_collector.and_then(|c| match c.build_query_table(q) {
+            Ok(table) => Some(table),
+            Err(e) => {
+                warn!(
+                    query_hash = query_hash(q),
+                    error = %e,
+                    "shadow PQ build_query_table failed, skipping shadow recording for this query"
+                );
+                None
+            },
+        });
+        let q_hash = query_hash(q);
+
         let mut scratch = vec![0.0_f32; dim];
         let mut results = Vec::with_capacity(self.len());
+        let mut shadow_pairs: Vec<(f32, f32)> = Vec::new();
 
         for idx in 0..self.len() {
             let node = NodeId::try_from_usize(idx)
@@ -134,10 +167,26 @@ impl FlatCosineIndex {
             let cosine = (dot(q, &scratch) / denom).clamp(-1.0, 1.0);
             let score = cosine.max(0.0);
 
+            // Shadow PQ: record observation if sampling selects this pair.
+            if let (Some(collector), Some(table)) = (shadow_collector, shadow_table.as_ref())
+                && collector.should_sample(q_hash, node)
+                && let Some(pq_dist) = collector.shadow_distance(table, node)
+            {
+                let true_dist = 1.0 - cosine; // angular distance
+                shadow_pairs.push((true_dist, pq_dist));
+            }
+
             results.push(SearchResult {
                 node,
                 score: f64::from(score),
             });
+        }
+
+        // Shadow PQ: batch-append under single lock (post-loop).
+        if let Some(collector) = shadow_collector
+            && !shadow_pairs.is_empty()
+        {
+            collector.record_raw_batch(&shadow_pairs);
         }
 
         // Sort: highest score first, then lowest node id for determinism.
@@ -176,6 +225,8 @@ pub enum IndexState {
         flat_index: FlatCosineIndex,
         /// Completeness: `indexed_count / total_count`.
         completeness: f32,
+        /// Lane 3: parasitic PQ measurement (optional, config-driven).
+        shadow_pq: Option<ShadowPQCollector>,
     },
     /// Lane 2: background HNSW build in progress.
     Building {
@@ -189,6 +240,8 @@ pub enum IndexState {
         dfrr_config: DfrrConfig,
         /// Promotion gate config used for the pending transition.
         promote_config: PromoteConfig,
+        /// Lane 3: parasitic PQ measurement (carried from Staging).
+        shadow_pq: Option<ShadowPQCollector>,
     },
     /// Lane 3: HNSW search after successful promotion.
     Ready {
@@ -198,6 +251,8 @@ pub enum IndexState {
         vectors: Float32Vectors,
         /// DFRR configuration used for search.
         dfrr_config: DfrrConfig,
+        /// Shadow PQ report extracted on promotion (if shadow was active).
+        shadow_pq_report: Option<PQTightnessReport>,
     },
 }
 
@@ -229,13 +284,38 @@ impl BuildTaskState {
 }
 
 impl IndexState {
-    /// Create a new staging state from vectors.
+    /// Create a new staging state from vectors (no shadow PQ).
     pub fn staging(vectors: Float32Vectors) -> Self {
         let completeness = if vectors.is_empty() { 0.0 } else { 1.0 };
         Self::Staging {
             flat_index: FlatCosineIndex::new(vectors),
             completeness,
+            shadow_pq: None,
         }
+    }
+
+    /// Create a staging state with shadow PQ collection enabled.
+    ///
+    /// Trains a PQ codebook and pre-encodes all vectors at construction time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexStateError::ShadowPQInit`] if codebook training or encoding fails.
+    pub fn staging_with_shadow_pq(
+        vectors: Float32Vectors,
+        shadow_config: crate::pq::config::ShadowPQConfig,
+    ) -> Result<Self, IndexStateError> {
+        let completeness = if vectors.is_empty() { 0.0 } else { 1.0 };
+        let collector = ShadowPQCollector::build(&vectors, shadow_config).map_err(|e| {
+            IndexStateError::ShadowPQInit {
+                reason: e.to_string(),
+            }
+        })?;
+        Ok(Self::Staging {
+            flat_index: FlatCosineIndex::new(vectors),
+            completeness,
+            shadow_pq: Some(collector),
+        })
     }
 
     /// Create a ready state from a pre-built graph and vectors.
@@ -244,15 +324,28 @@ impl IndexState {
             graph,
             vectors,
             dfrr_config,
+            shadow_pq_report: None,
         }
     }
 
     /// Dispatch a query to the active index variant.
+    ///
+    /// In Staging/Building mode, runs shadow PQ recording parasitically
+    /// if a collector is present (Lane 3).
     pub fn query(&self, q: &[f32], k: usize) -> Result<Vec<SearchResult>, IndexStateError> {
         match self {
-            Self::Staging { flat_index, .. } | Self::Building { flat_index, .. } => {
-                flat_index.query(q, k).map_err(IndexStateError::Search)
-            },
+            Self::Staging {
+                flat_index,
+                shadow_pq,
+                ..
+            }
+            | Self::Building {
+                flat_index,
+                shadow_pq,
+                ..
+            } => flat_index
+                .query_with_shadow(q, k, shadow_pq.as_ref())
+                .map_err(IndexStateError::Search),
             Self::Ready {
                 graph,
                 vectors,
@@ -322,12 +415,14 @@ impl IndexState {
             Self::Staging {
                 flat_index,
                 completeness,
+                shadow_pq,
             } => {
                 if completeness < promote_config.completeness_threshold {
                     return Err((
                         Self::Staging {
                             flat_index,
                             completeness,
+                            shadow_pq,
                         },
                         IndexStateError::PromoteFailed {
                             completeness,
@@ -367,6 +462,7 @@ impl IndexState {
                     vectors,
                     dfrr_config,
                     promote_config,
+                    shadow_pq,
                 })
             },
             Self::Building {
@@ -375,6 +471,7 @@ impl IndexState {
                 vectors,
                 dfrr_config,
                 promote_config,
+                shadow_pq,
             } => {
                 if build_task.is_running() {
                     return Err((
@@ -384,6 +481,7 @@ impl IndexState {
                             vectors,
                             dfrr_config,
                             promote_config,
+                            shadow_pq,
                         },
                         IndexStateError::QueryDuringTransition,
                     ));
@@ -397,6 +495,7 @@ impl IndexState {
                             Self::Staging {
                                 flat_index,
                                 completeness: task_completeness,
+                                shadow_pq,
                             },
                             IndexStateError::BuildError {
                                 reason: "background HNSW build failed".to_string(),
@@ -412,6 +511,7 @@ impl IndexState {
                             Self::Staging {
                                 flat_index,
                                 completeness: task_completeness,
+                                shadow_pq,
                             },
                             IndexStateError::BuildError {
                                 reason: "background HNSW build task failed".to_string(),
@@ -435,6 +535,7 @@ impl IndexState {
                             Self::Staging {
                                 flat_index,
                                 completeness: task_completeness,
+                                shadow_pq,
                             },
                             error,
                         ));
@@ -446,6 +547,7 @@ impl IndexState {
                         Self::Staging {
                             flat_index,
                             completeness: task_completeness,
+                            shadow_pq,
                         },
                         IndexStateError::RecallBelowThreshold {
                             k: promote_config.recall_k,
@@ -455,10 +557,14 @@ impl IndexState {
                     ));
                 }
 
+                // Extract shadow PQ report before dropping the collector.
+                let shadow_pq_report = shadow_pq.as_ref().map(ShadowPQCollector::report);
+
                 Ok(Self::Ready {
                     graph,
                     vectors,
                     dfrr_config,
+                    shadow_pq_report,
                 })
             },
             Self::Ready { .. } => Err((self, IndexStateError::QueryDuringTransition)),
@@ -918,6 +1024,7 @@ mod tests {
             vectors,
             dfrr_config: config,
             promote_config: PromoteConfig::default(),
+            shadow_pq: None,
         };
 
         let err = match state.try_promote(config, PromoteConfig::default()).await {
