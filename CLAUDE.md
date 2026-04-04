@@ -1,5 +1,11 @@
 # CLAUDE.md — dfrr-kernel-rs
 
+## Collaboration Principles
+
+- Present the seam before reaching for the keyboard — structural decisions first, implementation second
+- Default altitude is structural, not task-level — match it without correction
+- Co-design > implement-and-defend — the best decisions are made together in real-time
+
 This file provides guidance to Claude Code when working with code in this repository.
 
 ## Project Overview
