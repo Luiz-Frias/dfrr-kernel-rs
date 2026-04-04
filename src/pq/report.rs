@@ -104,17 +104,26 @@ impl PQTightnessReport {
 }
 
 /// Nearest-rank percentile from a sorted slice.
-/// Nearest-rank percentile from a sorted slice.
 ///
 /// `p_thousandths` is the percentile × 1000 (e.g., 500 = median, 950 = p95).
+/// Uses nearest-rank formula: rank = ceil(p/1000 * n), index = rank - 1.
 /// Pure integer arithmetic — no float-to-int casts.
 fn percentile(sorted: &[f32], p_thousandths: usize) -> f32 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let max_idx = sorted.len() - 1;
-    let idx = (max_idx * p_thousandths.min(1000)) / 1000;
-    sorted.get(idx.min(max_idx)).copied().unwrap_or(0.0)
+    if p_thousandths == 0 {
+        return sorted.first().copied().unwrap_or(0.0);
+    }
+
+    let n = sorted.len();
+    let p = p_thousandths.min(1000);
+
+    // Nearest-rank: rank = ceil(p/1000 * n) = (p * n + 999) / 1000.
+    let rank = (p * n).div_ceil(1000);
+    let idx = rank.saturating_sub(1);
+
+    sorted.get(idx.min(n - 1)).copied().unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------

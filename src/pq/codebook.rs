@@ -45,7 +45,7 @@ impl PQCodebook {
     ///
     /// - [`PQError::InvalidConfig`] if config validation fails.
     /// - [`PQError::InsufficientTrainingData`] if fewer vectors than `min_training_vectors`.
-    /// - [`PQError::DimensionMismatch`] if vector dimension doesn't match config.
+    /// - [`PQError::ConfigDimensionMismatch`] if vector dimension doesn't match config.
     /// - [`PQError::TrainingFailed`] if k-means fails for any sub-vector.
     /// - [`PQError::VectorStoreAccess`] if the vector store returns errors.
     pub fn train(vectors: &impl VectorStore, config: PQConfig, seed: u64) -> Result<Self, PQError> {
@@ -152,10 +152,18 @@ impl PQCodebook {
 
         let mut codes = Vec::with_capacity(self.config.n_sub);
         for (sub_idx, sub_vector) in vector.chunks_exact(sub_dim).enumerate() {
-            let centroid_block = self
-                .centroids
-                .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .unwrap_or_default();
+            let start_idx = sub_idx * centroid_stride;
+            let end_idx = (sub_idx + 1) * centroid_stride;
+            let centroid_block =
+                self.centroids
+                    .get(start_idx..end_idx)
+                    .ok_or_else(|| PQError::TrainingFailed {
+                        sub_index: sub_idx,
+                        reason: format!(
+                            "malformed codebook: centroid range [{start_idx}..{end_idx}) exceeds centroids.len() {}",
+                            self.centroids.len()
+                        ),
+                    })?;
 
             let mut best_code = 0_u8;
             let mut best_dist = f32::MAX;
@@ -204,10 +212,18 @@ impl PQCodebook {
         let mut table = Vec::with_capacity(table_size);
 
         for (sub_idx, q_sub) in query.chunks_exact(sub_dim).enumerate() {
-            let centroid_block = self
-                .centroids
-                .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .unwrap_or_default();
+            let start_idx = sub_idx * centroid_stride;
+            let end_idx = (sub_idx + 1) * centroid_stride;
+            let centroid_block =
+                self.centroids
+                    .get(start_idx..end_idx)
+                    .ok_or_else(|| PQError::TrainingFailed {
+                        sub_index: sub_idx,
+                        reason: format!(
+                            "malformed codebook: centroid range [{start_idx}..{end_idx}) exceeds centroids.len() {}",
+                            self.centroids.len()
+                        ),
+                    })?;
 
             for centroid in centroid_block.chunks_exact(sub_dim) {
                 table.push(squared_l2(q_sub, centroid));
@@ -224,7 +240,9 @@ impl PQCodebook {
     ///
     /// # Errors
     ///
-    /// Returns [`PQError::CodeLengthMismatch`] if `code.len() != n_sub`.
+    /// Returns [`PQError::CodeLengthMismatch`] if `code.len() != n_sub`,
+    /// [`PQError::DistanceTableLengthMismatch`] if `table.len() != n_sub * n_centroids`,
+    /// or [`PQError::InvalidCodeValue`] if any code byte is `>= n_centroids`.
     pub fn asymmetric_distance(&self, table: &[f32], code: &[u8]) -> Result<f32, PQError> {
         if code.len() != self.config.n_sub {
             return Err(PQError::CodeLengthMismatch {
@@ -234,11 +252,34 @@ impl PQCodebook {
         }
 
         let n_centroids = self.config.n_centroids;
+        let expected_table_len = self.config.n_sub * n_centroids;
+        if table.len() != expected_table_len {
+            return Err(PQError::DistanceTableLengthMismatch {
+                expected: expected_table_len,
+                found: table.len(),
+            });
+        }
+
         let mut dist = 0.0_f32;
         for (sub_idx, &c) in code.iter().enumerate() {
-            if let Some(&d) = table.get(sub_idx * n_centroids + usize::from(c)) {
-                dist += d;
+            let centroid_idx = usize::from(c);
+            if centroid_idx >= n_centroids {
+                return Err(PQError::InvalidCodeValue {
+                    sub_index: sub_idx,
+                    code: c,
+                    n_centroids,
+                });
             }
+            let table_idx = sub_idx * n_centroids + centroid_idx;
+            let table_dist =
+                table
+                    .get(table_idx)
+                    .copied()
+                    .ok_or(PQError::DistanceTableLengthMismatch {
+                        expected: expected_table_len,
+                        found: table.len(),
+                    })?;
+            dist += table_dist;
         }
         Ok(dist)
     }
@@ -305,7 +346,8 @@ fn kmeans(
         }
     }
 
-    let mut assignments = vec![0_usize; n];
+    let mut assignments = vec![usize::MAX; n];
+    let mut converged = false;
 
     for _iter in 0..max_iters {
         // Assign each vector to the nearest centroid.
@@ -330,10 +372,12 @@ fn kmeans(
         }
 
         if !changed {
+            converged = true;
             break;
         }
 
-        // Recompute centroids: accumulate then divide.
+        // Recompute centroids: accumulate then divide, preserving empty clusters.
+        let prev_centroids = centroids.clone();
         centroids.fill(0.0);
         let mut counts = vec![0_usize; k];
 
@@ -356,8 +400,16 @@ fn kmeans(
                 for val in centroid_row.iter_mut() {
                     *val /= count_f;
                 }
+            } else if let Some(previous_row) = prev_centroids.get(c * dim..(c + 1) * dim) {
+                centroid_row.copy_from_slice(previous_row);
             }
         }
+    }
+
+    if !converged {
+        return Err(format!(
+            "k-means did not converge after {max_iters} iterations"
+        ));
     }
 
     Ok(centroids)
@@ -522,5 +574,54 @@ mod tests {
                 found: 1
             }
         ));
+    }
+
+    #[test]
+    fn truncated_distance_table_returns_error() {
+        let vectors = fixture_vectors();
+        let config = tiny_config();
+        let codebook = PQCodebook::train(&vectors, config, 42).unwrap();
+
+        let query = vec![0.5_f32; 8];
+        let mut table = codebook.build_distance_table(&query).unwrap();
+        table.pop();
+        let codes = codebook.encode(&query).unwrap();
+
+        let err = codebook.asymmetric_distance(&table, &codes).unwrap_err();
+        assert!(matches!(
+            err,
+            PQError::DistanceTableLengthMismatch {
+                expected: 4,
+                found: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn out_of_range_code_value_returns_error() {
+        let vectors = fixture_vectors();
+        let config = tiny_config();
+        let codebook = PQCodebook::train(&vectors, config, 42).unwrap();
+
+        let query = vec![0.5_f32; 8];
+        let table = codebook.build_distance_table(&query).unwrap();
+
+        let err = codebook.asymmetric_distance(&table, &[2, 0]).unwrap_err();
+        assert!(matches!(
+            err,
+            PQError::InvalidCodeValue {
+                sub_index: 0,
+                code: 2,
+                n_centroids: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn kmeans_preserves_empty_cluster_centroid() {
+        let data = [0.0_f32, 10.0, 10.0, 10.0];
+        let centroids = kmeans(&data, 1, 3, 5, 0).unwrap();
+
+        assert_eq!(centroids, vec![0.0, 10.0, 10.0]);
     }
 }

@@ -35,6 +35,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use tracing::warn;
 
 /// Promotion configuration for `try_promote`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,7 +129,17 @@ impl FlatCosineIndex {
         }
 
         // Shadow PQ: build ADC table once per query (if active).
-        let shadow_table = shadow_collector.and_then(|c| c.build_query_table(q).ok());
+        let shadow_table = shadow_collector.and_then(|c| match c.build_query_table(q) {
+            Ok(table) => Some(table),
+            Err(e) => {
+                warn!(
+                    query_hash = query_hash(q),
+                    error = %e,
+                    "shadow PQ build_query_table failed, skipping shadow recording for this query"
+                );
+                None
+            },
+        });
         let q_hash = query_hash(q);
 
         let mut scratch = vec![0.0_f32; dim];
@@ -174,7 +185,9 @@ impl FlatCosineIndex {
         }
 
         // Shadow PQ: batch-append under single lock (post-loop).
-        if let Some(collector) = shadow_collector {
+        if let Some(collector) = shadow_collector
+            && !shadow_pairs.is_empty()
+        {
             collector.record_raw_batch(&shadow_pairs);
         }
 
