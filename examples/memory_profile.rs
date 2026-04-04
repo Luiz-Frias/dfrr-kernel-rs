@@ -124,7 +124,7 @@ fn run_dfrr(
         .map_err(|e| format!("Float32Vectors::from_flat failed: {e}"))?;
 
     let config = DfrrConfig {
-        max_neighbors: 16,
+        max_neighbors: 32,
         ef_construction: 200,
         ef_search: 50,
         max_levels: 16,
@@ -177,7 +177,7 @@ fn run_hnsw(flat: Vec<f32>, count: usize, dim: usize) -> Result<String, String> 
     let mut index = VectorIndex::new(
         dim_u32,
         HnswParams {
-            max_nb_connection: 16,
+            max_nb_connection: 32,
             max_layer: 16,
             ef_construction: 200,
             ef_search: 50,

@@ -5,7 +5,7 @@ use crate::errors::DfrrConfigError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-const DEFAULT_MAX_NEIGHBORS: u32 = 16;
+const DEFAULT_MAX_NEIGHBORS: u32 = 32;
 const DEFAULT_EF_CONSTRUCTION: u32 = 200;
 const DEFAULT_EF_SEARCH: u32 = 50;
 const DEFAULT_MAX_LEVELS: u8 = 16;
