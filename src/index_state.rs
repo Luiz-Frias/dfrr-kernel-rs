@@ -35,6 +35,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use tracing::warn;
 
 /// Promotion configuration for `try_promote`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,7 +131,17 @@ impl FlatCosineIndex {
         let shadow_collector = shadow_collector.filter(|collector| collector.is_enabled());
 
         // Shadow PQ: build ADC table once per query (if active).
-        let shadow_table = shadow_collector.and_then(|c| c.build_query_table(q).ok());
+        let shadow_table = shadow_collector.and_then(|c| match c.build_query_table(q) {
+            Ok(table) => Some(table),
+            Err(e) => {
+                warn!(
+                    query_hash = query_hash(q),
+                    error = %e,
+                    "shadow PQ build_query_table failed, skipping shadow recording for this query"
+                );
+                None
+            },
+        });
         let q_hash = query_hash(q);
 
         let mut scratch = vec![0.0_f32; dim];
@@ -179,7 +190,9 @@ impl FlatCosineIndex {
         }
 
         // Shadow PQ: batch-append under single lock (post-loop).
-        if let Some(collector) = shadow_collector {
+        if let Some(collector) = shadow_collector
+            && !shadow_pairs.is_empty()
+        {
             collector.record_raw_batch(&shadow_pairs);
         }
 
@@ -213,7 +226,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Exact squared L2 distance derived from norms and dot product.
 fn squared_l2_from_norms(query_norm_sq: f32, vector_norm_sq: f32, dot_product: f32) -> f32 {
     // Clamp tiny negatives from floating-point roundoff on identical vectors.
-    (query_norm_sq + vector_norm_sq - 2.0 * dot_product).max(0.0)
+    (2.0_f32.mul_add(-dot_product, query_norm_sq + vector_norm_sq)).max(0.0)
 }
 
 /// Index state across staging, background build, and ready query lanes.
@@ -1088,10 +1101,10 @@ mod tests {
     #[tokio::test]
     async fn shadow_pq_lifecycle_produces_report_on_promote() {
         let vectors = tiny_vectors();
-        let shadow_config = crate::pq::config::ShadowPQConfig {
+        let shadow_config = ShadowPQConfig {
             enabled: true,
             sample_rate: 1.0,
-            codebook: crate::pq::config::PQConfig {
+            codebook: PQConfig {
                 n_sub: 1,
                 n_centroids: 2,
                 min_training_vectors: 2,
@@ -1151,10 +1164,10 @@ mod tests {
     #[test]
     fn staging_with_disabled_shadow_pq_skips_collector() {
         let vectors = tiny_vectors();
-        let shadow_config = crate::pq::config::ShadowPQConfig {
+        let shadow_config = ShadowPQConfig {
             enabled: false,
             sample_rate: 1.0,
-            codebook: crate::pq::config::PQConfig {
+            codebook: PQConfig {
                 n_sub: 1,
                 n_centroids: 2,
                 min_training_vectors: 2,

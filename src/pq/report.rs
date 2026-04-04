@@ -116,17 +116,17 @@ impl PQTightnessReport {
             path: dir.to_path_buf(),
             source: e,
         })?;
+        let final_path = dir.join(PQ_REPORT_FILE_NAME);
+        let temp_path = dir.join(format!("{PQ_REPORT_FILE_NAME}.tmp"));
         let json =
             serde_json::to_string_pretty(self).map_err(|e| PQReportPersistError::Serialize {
                 reason: e.to_string(),
             })?;
-        let tmp_path = dir.join(format!("{}.tmp", PQ_REPORT_FILE_NAME));
-        std::fs::write(&tmp_path, json).map_err(|e| PQReportPersistError::Io {
-            path: tmp_path.clone(),
+        std::fs::write(&temp_path, json).map_err(|e| PQReportPersistError::Io {
+            path: temp_path.clone(),
             source: e,
         })?;
-        let final_path = dir.join(PQ_REPORT_FILE_NAME);
-        std::fs::rename(&tmp_path, &final_path).map_err(|e| PQReportPersistError::Io {
+        std::fs::rename(&temp_path, &final_path).map_err(|e| PQReportPersistError::Io {
             path: final_path,
             source: e,
         })
@@ -147,7 +147,7 @@ impl PQTightnessReport {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(PQReportPersistError::Io { path, source: e });
-            }
+            },
         };
         let report =
             serde_json::from_str(&json).map_err(|e| PQReportPersistError::Deserialize {
@@ -191,14 +191,24 @@ pub enum PQReportPersistError {
 /// Nearest-rank percentile from a sorted slice.
 ///
 /// `p_thousandths` is the percentile × 1000 (e.g., 500 = median, 950 = p95).
+/// Uses nearest-rank formula: rank = ceil(p/1000 * n), index = rank - 1.
 /// Pure integer arithmetic — no float-to-int casts.
 fn percentile(sorted: &[f32], p_thousandths: usize) -> f32 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let max_idx = sorted.len() - 1;
-    let idx = (max_idx * p_thousandths.min(1000)) / 1000;
-    sorted.get(idx.min(max_idx)).copied().unwrap_or(0.0)
+    if p_thousandths == 0 {
+        return sorted.first().copied().unwrap_or(0.0);
+    }
+
+    let n = sorted.len();
+    let p = p_thousandths.min(1000);
+
+    // Nearest-rank: rank = ceil(p/1000 * n) = (p * n + 999) / 1000.
+    let rank = (p * n).div_ceil(1000);
+    let idx = rank.saturating_sub(1);
+
+    sorted.get(idx.min(n - 1)).copied().unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------

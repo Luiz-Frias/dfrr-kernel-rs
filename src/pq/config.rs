@@ -76,7 +76,7 @@ impl PQConfig {
         if remainder != 0 {
             return Err(PQError::DimensionMismatch {
                 dimension,
-                n_sub: dimension / sub_dim,
+                sub_dim,
                 remainder,
             });
         }
@@ -119,10 +119,9 @@ impl PQConfig {
         }
         let expected_dim = self.n_sub * self.sub_dim;
         if expected_dim != dimension {
-            return Err(PQError::DimensionMismatch {
-                dimension,
-                n_sub: self.n_sub,
-                remainder: dimension % self.n_sub,
+            return Err(PQError::ConfigDimensionMismatch {
+                expected: expected_dim,
+                found: dimension,
             });
         }
         Ok(())
@@ -192,7 +191,11 @@ mod tests {
         let err = PQConfig::for_dimension(385).unwrap_err();
         assert!(matches!(
             err,
-            PQError::DimensionMismatch { remainder: 1, .. }
+            PQError::DimensionMismatch {
+                sub_dim: 8,
+                remainder: 1,
+                ..
+            }
         ));
     }
 
@@ -200,7 +203,13 @@ mod tests {
     fn validate_catches_mismatch() {
         let config = PQConfig::for_dimension(384).unwrap();
         let err = config.validate(768).unwrap_err();
-        assert!(matches!(err, PQError::DimensionMismatch { .. }));
+        assert!(matches!(
+            err,
+            PQError::ConfigDimensionMismatch {
+                expected: 384,
+                found: 768
+            }
+        ));
     }
 
     #[test]

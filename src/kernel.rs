@@ -985,13 +985,28 @@ impl DfrrKernel {
             Err(crate::errors::SnapshotError::Cancelled { stage }) => {
                 Err(cancelled_ready_state_error(stage))
             },
-            Err(error) => Err(ErrorEnvelope::expected(
-                ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
-                format!(
-                    "failed to restore persisted DFRR state from {}: {error}",
-                    snapshot_dir.display()
-                ),
-            )),
+            Err(crate::errors::SnapshotError::InvalidManifestLayout { reason }) => {
+                Err(ErrorEnvelope::expected(
+                    ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
+                    format!(
+                        "failed to restore persisted DFRR state from {}: {reason}",
+                        snapshot_dir.display()
+                    ),
+                ))
+            },
+            Err(crate::errors::SnapshotError::VersionMismatch { expected, found }) => {
+                Err(ErrorEnvelope::expected(
+                    ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
+                    format!(
+                        "failed to restore persisted DFRR state from {}: version mismatch (expected {expected}, found {found})",
+                        snapshot_dir.display()
+                    ),
+                ))
+            },
+            Err(_error) => {
+                // IO/checksum/corruption errors are non-fatal: fall back to rebuild.
+                Ok(None)
+            },
         }
     }
 
