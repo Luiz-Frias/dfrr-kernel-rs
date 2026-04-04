@@ -73,6 +73,9 @@ impl ObservationBuffer {
     }
 
     fn push(&mut self, obs: ShadowObservation) {
+        if self.capacity == 0 {
+            return;
+        }
         if self.data.len() < self.capacity {
             self.data.push(obs);
         } else if let Some(slot) = self.data.get_mut(self.write_pos) {
@@ -218,7 +221,7 @@ impl ShadowPQCollector {
         query_cluster: Option<ClusterId>,
         candidate_cluster: Option<ClusterId>,
     ) {
-        if pairs.is_empty() {
+        if !self.is_enabled() || pairs.is_empty() {
             return;
         }
         if let Ok(mut buf) = self.observations.lock() {
@@ -449,6 +452,20 @@ mod tests {
         let node = NodeId::try_from_usize(5).unwrap();
         assert!(!collector.should_sample(12345, node));
         assert_eq!(collector.recommended_batch_capacity(vectors.len()), 0);
+    }
+
+    #[test]
+    fn disabled_collector_ignores_recorded_batches() {
+        let vectors = fixture_vectors();
+        let mut config = tiny_shadow_config();
+        config.enabled = false;
+        let collector = ShadowPQCollector::build(&vectors, config).unwrap();
+
+        collector.record_raw_batch(&[(1.0, 1.2), (0.5, 0.75)]);
+        collector.record_raw_batch_with_clusters(&[(0.25, 0.3)], None, None);
+
+        let report = collector.report();
+        assert_eq!(report.sample_count, 0);
     }
 
     #[test]
