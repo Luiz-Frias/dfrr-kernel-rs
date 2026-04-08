@@ -234,6 +234,37 @@ pub enum QueryRankStrategyKind {
     },
 }
 
+/// Versioned runtime path for DFRR vector residency.
+///
+/// This mirrors the small closed enums already used for other runtime strategy
+/// toggles in the crate. `segmented_source_v1` is the long-term canonical
+/// path; `legacy_vector_index_v0` is the deprecated compatibility path that
+/// preserves the current contiguous `Float32Vectors` flow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DfrrVectorRuntimePathKind {
+    /// Canonical segmented vector runtime path.
+    #[default]
+    SegmentedSourceV1,
+    /// Deprecated contiguous vector runtime path retained for compatibility.
+    LegacyVectorIndexV0,
+}
+
+/// Concrete runtime path currently resolved by the kernel.
+///
+/// The first redesign slice introduces the compatibility boundary and the
+/// named legacy adapter, but storage remains contiguous until the segmented
+/// implementation lands in follow-on commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DfrrResolvedVectorRuntimePathKind {
+    /// Canonical segmented vector runtime path.
+    SegmentedSourceV1,
+    /// Current contiguous `Float32Vectors` runtime via the legacy adapter.
+    #[default]
+    LegacyVectorIndexV0,
+}
+
 /// Algorithm used for centroid selection and refinement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -370,6 +401,9 @@ pub struct DfrrKernelConfig {
     pub graph_config: DfrrConfig,
     /// Clustering configuration for rank-based frontier pruning.
     pub clustering: ClusteringConfig,
+    /// Versioned vector runtime path used for ready-state materialization.
+    #[serde(default)]
+    pub vector_runtime_path: DfrrVectorRuntimePathKind,
 }
 
 impl DfrrKernelConfig {
@@ -498,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_state_fingerprint_ignores_loop_only_search_knobs() {
+    fn ready_state_fingerprint_ignores_runtime_only_knobs() {
         let base = DfrrKernelConfig::default();
         let changed_loop = DfrrKernelConfig {
             loop_config: DfrrLoopConfig {
@@ -507,10 +541,18 @@ mod tests {
             },
             ..base
         };
+        let changed_runtime_path = DfrrKernelConfig {
+            vector_runtime_path: DfrrVectorRuntimePathKind::LegacyVectorIndexV0,
+            ..base
+        };
 
         assert_eq!(
             base.ready_state_config_fingerprint(),
             changed_loop.ready_state_config_fingerprint()
+        );
+        assert_eq!(
+            base.ready_state_config_fingerprint(),
+            changed_runtime_path.ready_state_config_fingerprint()
         );
     }
 }
