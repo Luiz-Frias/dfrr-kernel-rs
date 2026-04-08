@@ -7,18 +7,25 @@
 //! build.
 
 use crate::build::build_graph_cancellable;
-use crate::config::{ClusteringConfig, DfrrReadyStateConfigFingerprint, QueryRankStrategyKind};
+use crate::config::{
+    ClusteringConfig, DfrrReadyStateConfigFingerprint, DfrrResolvedVectorRuntimePathKind,
+    DfrrVectorRuntimePathKind, QueryRankStrategyKind,
+};
 use crate::dfrr::clustering::build_clustered_rank_index_with_algorithm_cancellable;
 use crate::dfrr::rank::{ClusterId, QueryRankStrategy, RankIndex};
 use crate::dfrr::search::{DfrrLoopConfig, DfrrSearchMetrics, dfrr_search_with_strategy};
 use crate::graph::FlatGraph;
 use crate::snapshot::DfrrStateIdentity;
-use crate::types::NodeId;
-use crate::vectors::{BinaryVectors, Float32Vectors, StoredVectorSlice, VectorStore};
+use crate::types::{NodeId, SegmentId};
+use crate::vectors::{
+    BinaryVectors, Float32Vectors, LegacyContiguousVectorStore, SegmentedFloatVectors,
+    StoredVectorSlice, VectorStore,
+};
 use semantic_code_shared::{CancellationToken, ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::{
-    KernelSearchStats, VectorIndex, VectorIndexStateKey, VectorKernel, VectorKernelKind,
-    VectorKernelWarmContext, VectorMatch, VectorSearchBackend, VectorSearchOutput,
+    ExactVectorRowSource, ExactVectorRowView, KernelSearchStats, PublishedGenerationKernelSource,
+    VectorIndex, VectorIndexStateKey, VectorKernel, VectorKernelKind, VectorKernelWarmContext,
+    VectorKernelWarmSource, VectorMatch, VectorSearchBackend, VectorSearchOutput,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -35,13 +42,127 @@ const DEFERRED_PERSIST_MAX_IN_FLIGHT: usize = 2;
 #[derive(Debug)]
 pub(crate) struct DfrrReadyState {
     pub(crate) graph: FlatGraph,
-    pub(crate) vectors: Float32Vectors,
+    pub(crate) vectors: DfrrVectorRuntimeStore,
+    pub(crate) configured_vector_runtime_path: DfrrVectorRuntimePathKind,
+    pub(crate) resolved_vector_runtime_path: DfrrResolvedVectorRuntimePathKind,
     pub(crate) binary_vectors: BinaryVectors,
     pub(crate) rank_index: RankIndex,
     /// Resolved query-aware routing strategy built from config at init time.
     pub(crate) query_strategy: QueryRankStrategy,
     /// Maps DFRR `NodeId(i)` → original string ID from `VectorIndex`.
     pub(crate) node_to_id: Vec<Box<str>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DfrrVectorRuntimeStore {
+    Legacy(Float32Vectors),
+    Segmented(SegmentedFloatVectors),
+}
+
+impl DfrrVectorRuntimeStore {
+    #[must_use]
+    pub(crate) const fn resolved_path(&self) -> DfrrResolvedVectorRuntimePathKind {
+        match self {
+            Self::Legacy(_) => DfrrResolvedVectorRuntimePathKind::LegacyVectorIndexV0,
+            Self::Segmented(_) => DfrrResolvedVectorRuntimePathKind::SegmentedSourceV1,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn dimension(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.dimension(),
+            Self::Segmented(vectors) => vectors.dimension(),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.len(),
+            Self::Segmented(vectors) => vectors.len(),
+        }
+    }
+
+    pub(crate) fn materialize_legacy_contiguous(&self) -> Result<Float32Vectors, ErrorEnvelope> {
+        match self {
+            Self::Legacy(vectors) => Ok(vectors.clone()),
+            Self::Segmented(vectors) => vectors.to_legacy_contiguous().map_err(|error| {
+                ErrorEnvelope::unexpected(
+                    ErrorCode::new("vector", "dfrr_segmented_materialize_legacy"),
+                    format!(
+                        "failed to materialize segmented vectors as contiguous floats: {error}"
+                    ),
+                    ErrorClass::NonRetriable,
+                )
+            }),
+        }
+    }
+}
+
+enum DfrrVectorRuntimeStoreRef<'a> {
+    Legacy(LegacyContiguousVectorStore<'a>),
+    Segmented(&'a SegmentedFloatVectors),
+}
+
+impl VectorStore for DfrrVectorRuntimeStoreRef<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.len(),
+            Self::Segmented(vectors) => vectors.len(),
+        }
+    }
+
+    fn dimension(&self) -> usize {
+        match self {
+            Self::Legacy(vectors) => vectors.dimension(),
+            Self::Segmented(vectors) => vectors.dimension(),
+        }
+    }
+
+    fn vector_slice(&self, node: NodeId) -> Result<StoredVectorSlice<'_>, crate::VectorStoreError> {
+        match self {
+            Self::Legacy(vectors) => vectors.vector_slice(node),
+            Self::Segmented(vectors) => vectors.vector_slice(node),
+        }
+    }
+
+    fn dequantize_into(
+        &self,
+        node: NodeId,
+        output: &mut [f32],
+    ) -> Result<(), crate::VectorStoreError> {
+        match self {
+            Self::Legacy(vectors) => vectors.dequantize_into(node, output),
+            Self::Segmented(vectors) => vectors.dequantize_into(node, output),
+        }
+    }
+
+    fn prefetch_node(&self, node: NodeId) {
+        match self {
+            Self::Legacy(vectors) => vectors.prefetch_node(node),
+            Self::Segmented(vectors) => vectors.prefetch_node(node),
+        }
+    }
+}
+
+impl DfrrReadyState {
+    pub(crate) fn legacy_contiguous_vectors(&self) -> Result<Float32Vectors, ErrorEnvelope> {
+        self.vectors.materialize_legacy_contiguous()
+    }
+
+    #[must_use]
+    const fn search_vector_store(&self) -> DfrrVectorRuntimeStoreRef<'_> {
+        match &self.vectors {
+            DfrrVectorRuntimeStore::Legacy(vectors) => {
+                DfrrVectorRuntimeStoreRef::Legacy(LegacyContiguousVectorStore::new(vectors))
+            },
+            DfrrVectorRuntimeStore::Segmented(vectors) => {
+                DfrrVectorRuntimeStoreRef::Segmented(vectors)
+            },
+        }
+    }
 }
 
 /// Real DFRR kernel that implements `VectorKernel`.
@@ -119,6 +240,7 @@ struct WarmBinding {
     ready_key: KernelStateKey,
     snapshot_dir: Option<PathBuf>,
     allow_persist: bool,
+    requested_vector_runtime_path: DfrrVectorRuntimePathKind,
 }
 
 impl WarmBinding {
@@ -126,6 +248,7 @@ impl WarmBinding {
         index: &VectorIndex,
         context: &VectorKernelWarmContext,
         config_fingerprint: DfrrReadyStateConfigFingerprint,
+        requested_vector_runtime_path: DfrrVectorRuntimePathKind,
     ) -> Self {
         let collection_identity = Arc::<str>::from(context.collection_identity.clone());
         Self {
@@ -133,6 +256,7 @@ impl WarmBinding {
             ready_key: KernelStateKey::from_index(index, collection_identity, config_fingerprint),
             snapshot_dir: context.snapshot_dir.clone(),
             allow_persist: context.allow_persist,
+            requested_vector_runtime_path,
         }
     }
 }
@@ -631,6 +755,37 @@ impl<'a> DfrrReadyStateCoordinator<'a> {
         }
         Ok(state)
     }
+
+    fn build_ready_state_from_source(
+        &self,
+        binding: &WarmBinding,
+        source: &PublishedGenerationKernelSource,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
+        let state = Arc::new(build_dfrr_state_from_rows(
+            source.exact_rows(),
+            self.kernel.config,
+            cancellation,
+        )?);
+        if binding.allow_persist
+            && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
+        {
+            let identity = persisted_identity(binding)?;
+            let task = DeferredPersistTask {
+                snapshot_dir: snapshot_dir.to_path_buf(),
+                state: Arc::clone(&state),
+                identity,
+            };
+            if let Err(error) = self.kernel.deferred_persist.schedule(task, cancellation) {
+                tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
+                    %error,
+                    "failed to schedule deferred DFRR persistence (non-fatal)"
+                );
+            }
+        }
+        Ok(state)
+    }
 }
 
 impl DfrrKernel {
@@ -848,9 +1003,10 @@ impl DfrrKernel {
         variant: DfrrSearchVariant,
     ) -> semantic_code_shared::Result<(crate::dfrr::search::DfrrSearchResult, Duration)> {
         let search_start = std::time::Instant::now();
+        let vector_store = state.search_vector_store();
         let result = dfrr_search_with_strategy(
             &state.graph,
-            &state.vectors,
+            &vector_store,
             Some(&state.binary_vectors),
             query,
             limit,
@@ -889,9 +1045,92 @@ impl VectorKernel for DfrrKernel {
         context: &VectorKernelWarmContext,
         cancellation: Option<&CancellationToken>,
     ) -> semantic_code_shared::Result<()> {
-        let binding = WarmBinding::from_context(index, context, self.config_fingerprint);
+        let binding = WarmBinding::from_context(
+            index,
+            context,
+            self.config_fingerprint,
+            self.config.vector_runtime_path,
+        );
         self.ensure_warm_ready_for(index, &binding, cancellation)
             .map(|_| ())
+    }
+
+    fn warm_from_source(
+        &self,
+        index: &VectorIndex,
+        source: VectorKernelWarmSource<'_>,
+        context: &VectorKernelWarmContext,
+        cancellation: Option<&CancellationToken>,
+    ) -> semantic_code_shared::Result<()> {
+        match source {
+            VectorKernelWarmSource::LegacyVectorIndex(_) => self.warm(index, context, cancellation),
+            VectorKernelWarmSource::PublishedGeneration(source) => {
+                let binding = WarmBinding::from_context(
+                    index,
+                    context,
+                    self.config_fingerprint,
+                    self.config.vector_runtime_path,
+                );
+                let coordinator = DfrrReadyStateCoordinator::new(self);
+                let entry = coordinator.entry_for_key(&binding.ready_key)?;
+                loop {
+                    if binding.snapshot_dir.is_some() {
+                        let work = Self::claim_terminal_phase(&entry, EntryPhase::Restoring)?;
+                        coordinator.register_binding(binding.clone())?;
+                        match work {
+                            EntryWork::Ready(_state) => return Ok(()),
+                            EntryWork::Wait => {
+                                Self::wait_for_ready_state(&entry, cancellation)?;
+                                continue;
+                            },
+                            EntryWork::Leader => {},
+                        }
+
+                        match Self::try_restore_ready_state(&binding, cancellation) {
+                            Ok(Some(state)) => {
+                                coordinator.publish_ready_state(&entry, &binding, &state)?;
+                                return Ok(());
+                            },
+                            Ok(None) => match Self::promote_restore_to_building(&entry)? {
+                                EntryWork::Ready(_state) => return Ok(()),
+                                EntryWork::Wait => {
+                                    Self::wait_for_ready_state(&entry, cancellation)?;
+                                    continue;
+                                },
+                                EntryWork::Leader => {},
+                            },
+                            Err(error) => {
+                                Self::publish_error_state(&entry, &error)?;
+                                return Err(error);
+                            },
+                        }
+                    } else {
+                        let work = Self::claim_terminal_phase(&entry, EntryPhase::Building)?;
+                        coordinator.register_binding(binding.clone())?;
+                        match work {
+                            EntryWork::Ready(_state) => return Ok(()),
+                            EntryWork::Wait => {
+                                Self::wait_for_ready_state(&entry, cancellation)?;
+                                continue;
+                            },
+                            EntryWork::Leader => {},
+                        }
+                    }
+
+                    match coordinator.build_ready_state_from_source(&binding, source, cancellation)
+                    {
+                        Ok(state) => {
+                            coordinator.publish_ready_state(&entry, &binding, &state)?;
+                            return Ok(());
+                        },
+                        Err(error) => {
+                            Self::publish_error_state(&entry, &error)?;
+                            return Err(error);
+                        },
+                    }
+                }
+            },
+        }
     }
 
     fn search_with_config_override(
@@ -1023,6 +1262,7 @@ fn persisted_identity(binding: &WarmBinding) -> Result<DfrrStateIdentity, ErrorE
             .with_metadata("count", binding.ready_key.active_count.to_string())
         })?,
         dimension: binding.ready_key.dimension,
+        requested_vector_runtime_path: binding.requested_vector_runtime_path,
     })
 }
 
@@ -1198,9 +1438,40 @@ fn build_dfrr_state(
         .iter()
         .map(|record| record.vector.as_slice())
         .collect();
-    let mut node_to_id: Vec<Box<str>> = active.iter().map(|record| record.id.clone()).collect();
+    let node_to_id: Vec<Box<str>> = active.iter().map(|record| record.id.clone()).collect();
 
-    let mut vectors = Float32Vectors::from_f32(vector_slices.as_slice()).map_err(|error| {
+    build_dfrr_state_from_vector_slices(vector_slices.as_slice(), node_to_id, config, cancellation)
+}
+
+fn build_dfrr_state_from_rows(
+    rows: &semantic_code_vector::ExactVectorRows,
+    config: DfrrKernelConfig,
+    cancellation: Option<&CancellationToken>,
+) -> Result<DfrrReadyState, ErrorEnvelope> {
+    if rows.row_count() == 0 {
+        return empty_dfrr_state(config);
+    }
+
+    let borrowed_rows = rows.rows().collect::<Vec<_>>();
+    let vector_slices = borrowed_rows
+        .iter()
+        .map(ExactVectorRowView::vector)
+        .collect::<Vec<_>>();
+    let node_to_id = borrowed_rows
+        .iter()
+        .map(|row| Box::<str>::from(row.id()))
+        .collect::<Vec<_>>();
+
+    build_dfrr_state_from_vector_slices(vector_slices.as_slice(), node_to_id, config, cancellation)
+}
+
+fn build_dfrr_state_from_vector_slices(
+    vector_slices: &[&[f32]],
+    mut node_to_id: Vec<Box<str>>,
+    config: DfrrKernelConfig,
+    cancellation: Option<&CancellationToken>,
+) -> Result<DfrrReadyState, ErrorEnvelope> {
+    let mut vectors = Float32Vectors::from_f32(vector_slices).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_vector_build"),
             format!("failed to build Float32Vectors: {error}"),
@@ -1247,17 +1518,24 @@ fn build_dfrr_state(
     .map_err(map_dfrr_clustering_error)?;
 
     let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
+    let vectors =
+        build_runtime_vectors(config.vector_runtime_path, vectors, &clustered.rank_index)?;
+    let resolved_vector_runtime_path = vectors.resolved_path();
 
     tracing::info!(
         nodes = node_to_id.len(),
         graph_levels = graph.level_count(),
         clusters = clustered.effective_cluster_count,
+        configured_vector_runtime_path = ?config.vector_runtime_path,
+        resolved_vector_runtime_path = ?resolved_vector_runtime_path,
         "DFRR kernel state initialized with clustering"
     );
 
     Ok(DfrrReadyState {
         graph,
         vectors,
+        configured_vector_runtime_path: config.vector_runtime_path,
+        resolved_vector_runtime_path,
         binary_vectors,
         rank_index: clustered.rank_index,
         query_strategy,
@@ -1292,21 +1570,65 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
     let query_strategy = QueryRankStrategy::StaticCluster {
         cluster_id: default_cluster,
     };
-    let vectors = Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
+    let legacy_vectors = Float32Vectors::from_f32::<Vec<f32>>(&[]).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_vector_build"),
             format!("failed to build empty Float32Vectors: {error}"),
         )
     })?;
-    let binary_vectors = build_binary_vectors(&vectors)?;
+    let binary_vectors = build_binary_vectors(&legacy_vectors)?;
+    let vectors = build_runtime_vectors(config.vector_runtime_path, legacy_vectors, &rank_index)?;
+    let resolved_vector_runtime_path = vectors.resolved_path();
     Ok(DfrrReadyState {
         graph,
         vectors,
+        configured_vector_runtime_path: config.vector_runtime_path,
+        resolved_vector_runtime_path,
         binary_vectors,
         rank_index,
         query_strategy,
         node_to_id: Vec::new(),
     })
+}
+
+pub(crate) fn build_runtime_vectors(
+    configured_path: DfrrVectorRuntimePathKind,
+    vectors: Float32Vectors,
+    rank_index: &RankIndex,
+) -> Result<DfrrVectorRuntimeStore, ErrorEnvelope> {
+    match configured_path {
+        DfrrVectorRuntimePathKind::LegacyVectorIndexV0 => {
+            Ok(DfrrVectorRuntimeStore::Legacy(vectors))
+        },
+        DfrrVectorRuntimePathKind::SegmentedSourceV1 => {
+            let segment_groups = rank_index
+                .cluster_node_groups()
+                .into_iter()
+                .map(|(cluster_id, nodes)| {
+                    Ok((
+                        SegmentId::new(cluster_id.as_u32()).map_err(|error| {
+                            ErrorEnvelope::invariant(
+                                ErrorCode::new("vector", "dfrr_segment_id_invalid"),
+                                format!("invalid segment id derived from cluster {cluster_id:?}: {error}"),
+                            )
+                        })?,
+                        nodes,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ErrorEnvelope>>()?;
+
+            let segmented =
+                SegmentedFloatVectors::from_legacy_grouped(&vectors, segment_groups.as_slice())
+                    .map_err(|error| {
+                        ErrorEnvelope::unexpected(
+                            ErrorCode::new("vector", "dfrr_segmented_vector_build"),
+                            format!("failed to build segmented runtime vectors: {error}"),
+                            ErrorClass::NonRetriable,
+                        )
+                    })?;
+            Ok(DfrrVectorRuntimeStore::Segmented(segmented))
+        },
+    }
 }
 
 /// Map configuration-level [`QueryRankStrategyKind`] to the runtime
@@ -1549,6 +1871,7 @@ mod tests {
             config_fingerprint: DfrrKernelConfig::default().ready_state_config_fingerprint(),
             node_count: 0,
             dimension: 0,
+            requested_vector_runtime_path: DfrrVectorRuntimePathKind::SegmentedSourceV1,
         };
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -1766,6 +2089,7 @@ mod tests {
             &index,
             &VectorKernelWarmContext::new("failed-search", None, false),
             kernel.config_fingerprint,
+            kernel.config.vector_runtime_path,
         );
         let entry = kernel.entry_for_key(&binding.ready_key)?;
         {

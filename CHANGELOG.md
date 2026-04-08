@@ -5,6 +5,37 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Versioned DFRR vector runtime path contract: `segmented_source_v1` is now the
+  canonical runtime path and `legacy_vector_index_v0` remains as the deprecated
+  compatibility path.
+- `SegmentedFloatVectors`, `SegmentedFloat32Manifest`, `Float32SegmentLayout`,
+  `NodeVectorAddress`, and typed `SegmentId` for manifest-backed in-memory float
+  residency.
+- Bounded segment batch scoring pipeline in `src/dfrr/batch.rs` using
+  `crossbeam-channel` backpressure and `rayon` consumer parallelism.
+- Source-backed ready-state warm path for published generations via
+  `DfrrKernel::warm_from_source()`.
+- Runtime/migration note under `docs/dfrr-segmented-runtime.md`.
+
+### Changed
+- DFRR ready-state metadata now records both configured and resolved vector
+  runtime paths.
+- `DfrrReadyState` now stores float vectors behind a runtime-store boundary that
+  can resolve to either legacy contiguous or segmented in-memory residency.
+- Restore of the segmented runtime rebuilds segment-addressed float storage from
+  persisted contiguous bytes plus rank-index cluster grouping.
+
+### Migration Notes
+- Treat `segmented_source_v1` as the default path for new integrations.
+- Existing contiguous persisted payloads remain readable during the transition;
+  the segmented path changes the in-memory runtime layout, not the compatibility
+  contract of the persisted float payload.
+- Search is still restore-only and still fails fast when the required DFRR ready
+  state has not been prewarmed.
+
 ## [0.9.0] - 2026-03-30
 
 ### Breaking Changes

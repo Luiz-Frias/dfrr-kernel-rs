@@ -21,7 +21,7 @@ Launch an Explore agent to:
 - Trace the call chain from public API surface down to the implementation
 - Identify cross-repo API contract surfaces (check Cargo.toml for git deps, [patch] overrides)
 - Map upstream consumers (who calls this code?) and downstream dependencies (what does this code call?)
-- Check sibling repos (/Users/luizfrias/CursorAI/semantic-code-agents-rs, /Users/luizfrias/CursorAI/bench-lab-rs) for callers of the affected public API
+- Check sibling repos (`../semantic-code-agents-rs`, `../bench-lab-rs`) for callers of the affected public API when those checkouts are present
 
 ### 4. Output
 Present a structured summary:

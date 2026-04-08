@@ -7,6 +7,8 @@
 //! - `pivots`: Pivot selection and frontier seeding
 //! - `search`: Core DFRR search loop
 
+/// Bounded producer/consumer helpers for segment-batch scoring.
+pub mod batch;
 /// Clustering for real distance-based rank initialization.
 pub mod clustering;
 /// Shared cosine-distance helpers.
