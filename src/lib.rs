@@ -45,7 +45,14 @@ pub mod types;
 pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
-pub use config::{ClusterCount, ClusteringConfig, DfrrConfig, EfSearch, QueryRankStrategyKind};
+pub use config::{
+    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch,
+    QueryRankStrategyKind,
+};
+pub use dfrr::batch::{
+    SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
+    bounded_batch_channel, score_segment_batches,
+};
 pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
     build_clustered_rank_index_with_resolution, build_stride_centroids,
@@ -81,10 +88,12 @@ pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
     VECTORS_FILE_NAME, write_f32_snapshot, write_quantized_snapshot,
 };
-pub use types::{NodeId, NodeIdError};
+pub use types::{NodeId, NodeIdError, SegmentId, SegmentIdError};
 pub use vectors::{
-    BinaryVectors, Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore,
-    VectorStoreFormat, VectorStoreMetadata, quantize_query_to_binary,
+    BinaryVectors, Float32SegmentLayout, Float32Vectors, LegacyContiguousVectorStore,
+    NodeVectorAddress, QuantizedVectors, SegmentedFloat32Manifest, SegmentedFloatVectors,
+    StoredVectorSlice, VectorStore, VectorStoreFormat, VectorStoreMetadata,
+    quantize_query_to_binary,
 };
 
 /// Returns the `dfrr_hnsw` crate version.
