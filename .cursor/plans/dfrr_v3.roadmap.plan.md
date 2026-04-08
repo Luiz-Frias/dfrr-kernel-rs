@@ -862,49 +862,49 @@ todos:
     status: pending
   - id: P05-M3-01
     content: P05.M3.01 Define `IndexState` enum with `Staging` and `Ready` variants
-    status: pending
+    status: completed
   - id: P05-M3-02
     content: P05.M3.02 Implement `FlatCosineIndex` for Lane 1 brute-force queries
-    status: pending
+    status: completed
   - id: P05-M3-03
     content: P05.M3.03 Implement `IndexState::query(q, k)` dispatching to active variant
-    status: pending
+    status: completed
   - id: P05-M3-04
     content: P05.M3.04 Implement background HNSW build via `tokio::spawn_blocking` (Lane 2)
-    status: pending
+    status: completed
   - id: P05-M3-05
     content: P05.M3.05 Implement `try_promote(threshold)` — check completeness ≥ threshold AND recall@k validation
-    status: pending
+    status: completed
   - id: P05-M3-06
     content: "P05.M3.06 Add recall@k validation: sample recent queries, compare HNSW results to flat index ground truth"
-    status: pending
+    status: completed
   - id: P05-M3-07
     content: "P05.M3.07 Add `completeness` tracking: `indexed_count / total_count`"
-    status: pending
+    status: completed
   - id: P05-M3-08
     content: P05.M3.08 Add `IndexStateError` variants (promote_failed, build_error, query_during_transition)
-    status: pending
+    status: completed
   - id: P05-M3-09
     content: "P05.M3.09 Unit test: staging queries use flat index"
-    status: pending
+    status: completed
   - id: P05-M3-10
     content: "P05.M3.10 Unit test: ready queries use HNSW"
-    status: pending
+    status: completed
   - id: P05-M3-11
     content: "P05.M3.11 Unit test: promote fails when completeness below threshold"
-    status: pending
+    status: completed
   - id: P05-M3-12
     content: "P05.M3.12 Unit test: promote fails when recall@k below threshold"
-    status: pending
+    status: completed
   - id: P05-M3-13
     content: "P05.M3.13 Integration test: full lifecycle staging → promote → ready"
-    status: pending
+    status: completed
   - id: P05-M3-14
     content: "P05.M3.14 Integration test: concurrent queries during background build"
-    status: pending
+    status: completed
   - id: P05-M3-15
     content: "P05.M3.15 Exit gate: `just pc-full` all green"
-    status: pending
+    status: completed
   - id: P05-M4-01
     content: P05.M4.01 Implement pivot selection from entrypoints
     status: pending
