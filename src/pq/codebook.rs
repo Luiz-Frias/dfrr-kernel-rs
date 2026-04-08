@@ -345,26 +345,7 @@ fn kmeans(
 
     for _iter in 0..max_iters {
         // Assign each vector to the nearest centroid.
-        let mut changed = false;
-        for (i, vec_row) in data_rows.iter().enumerate() {
-            let mut best_c = 0;
-            let mut best_d = f32::MAX;
-            for (c, centroid_row) in centroids.chunks_exact(dim).enumerate() {
-                let d = squared_l2(vec_row, centroid_row);
-                if d < best_d {
-                    best_d = d;
-                    best_c = c;
-                }
-            }
-
-            if let Some(prev) = assignments.get_mut(i)
-                && *prev != best_c
-            {
-                *prev = best_c;
-                changed = true;
-            }
-        }
-
+        let changed = assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments);
         if !changed {
             converged = true;
             break;
@@ -400,6 +381,10 @@ fn kmeans(
         }
     }
 
+    if !converged && !assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments) {
+        converged = true;
+    }
+
     if !converged {
         return Err(format!(
             "k-means did not converge after {max_iters} iterations"
@@ -407,6 +392,36 @@ fn kmeans(
     }
 
     Ok(centroids)
+}
+
+fn assign_to_nearest_centroids(
+    data_rows: &[&[f32]],
+    centroids: &[f32],
+    dim: usize,
+    assignments: &mut [usize],
+) -> bool {
+    let mut changed = false;
+
+    for (i, vec_row) in data_rows.iter().enumerate() {
+        let mut best_c = 0;
+        let mut best_d = f32::MAX;
+        for (c, centroid_row) in centroids.chunks_exact(dim).enumerate() {
+            let d = squared_l2(vec_row, centroid_row);
+            if d < best_d {
+                best_d = d;
+                best_c = c;
+            }
+        }
+
+        if let Some(prev) = assignments.get_mut(i)
+            && *prev != best_c
+        {
+            *prev = best_c;
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 /// Squared L2 distance between two slices.
@@ -644,5 +659,13 @@ mod tests {
         let centroids = kmeans(&data, 1, 3, 5, 0).unwrap();
 
         assert_eq!(centroids, vec![0.0, 10.0, 10.0]);
+    }
+
+    #[test]
+    fn kmeans_accepts_convergence_on_final_allowed_pass() {
+        let data = [0.0_f32, 1.0, 9.0, 10.0];
+        let centroids = kmeans(&data, 1, 2, 1, 0).unwrap();
+
+        assert_eq!(centroids, vec![0.5, 9.5]);
     }
 }

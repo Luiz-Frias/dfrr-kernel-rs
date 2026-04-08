@@ -1257,15 +1257,19 @@ fn validate_crc(path: &Path, expected: u32, bytes: &[u8]) -> Result<(), Snapshot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root() -> PathBuf {
+        static NEXT_TEMP_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
         let mut path = std::env::temp_dir();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        path.push(format!("dfrr_hnsw_snapshot_test_{now}"));
+        let unique_id = NEXT_TEMP_ROOT_ID.fetch_add(1, Ordering::Relaxed);
+        path.push(format!("dfrr_hnsw_snapshot_test_{now}_{unique_id}"));
         path
     }
 

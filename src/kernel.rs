@@ -985,26 +985,12 @@ impl DfrrKernel {
             Err(crate::errors::SnapshotError::Cancelled { stage }) => {
                 Err(cancelled_ready_state_error(stage))
             },
-            Err(crate::errors::SnapshotError::InvalidManifestLayout { reason }) => {
-                Err(ErrorEnvelope::expected(
-                    ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
-                    format!(
-                        "failed to restore persisted DFRR state from {}: {reason}",
-                        snapshot_dir.display()
-                    ),
-                ))
-            },
-            Err(crate::errors::SnapshotError::VersionMismatch { expected, found }) => {
-                Err(ErrorEnvelope::expected(
-                    ErrorCode::new("vector", "dfrr_ready_state_restore_failed"),
-                    format!(
-                        "failed to restore persisted DFRR state from {}: version mismatch (expected {expected}, found {found})",
-                        snapshot_dir.display()
-                    ),
-                ))
-            },
-            Err(_error) => {
-                // IO/checksum/corruption errors are non-fatal: fall back to rebuild.
+            Err(error) => {
+                tracing::warn!(
+                    snapshot_dir = %snapshot_dir.display(),
+                    error = %error,
+                    "persisted DFRR ready state restore failed; rebuilding from source"
+                );
                 Ok(None)
             },
         }
@@ -2025,6 +2011,30 @@ mod tests {
             kernel.entries.read().map(|guard| guard.len()).unwrap_or(0),
             1
         );
+
+        let output = kernel.search(&index_b, &[0.0, 1.0], 1, VectorSearchBackend::F32Hnsw)?;
+        assert_eq!(output.matches[0].id.as_ref(), "doc_c");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_persisted_ready_state_rebuilds_from_source() -> semantic_code_shared::Result<()> {
+        let kernel = DfrrKernel::with_defaults();
+        let snapshot_dir = temp_snapshot_dir("stale-ready-state-rebuild");
+        std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
+        let context =
+            VectorKernelWarmContext::new("shared-collection", Some(snapshot_dir.clone()), true);
+
+        let index_a = make_index(&[("doc_a", vec![1.0, 0.0]), ("doc_b", vec![0.0, 1.0])])?;
+        kernel.warm(&index_a, &context, None)?;
+        kernel.wait_for_deferred_persist_idle()?;
+
+        let index_b = make_index(&[
+            ("doc_c", vec![0.0, 1.0]),
+            ("doc_d", vec![1.0, 0.0]),
+            ("doc_e", vec![0.5, 0.5]),
+        ])?;
+        kernel.warm(&index_b, &context, None)?;
 
         let output = kernel.search(&index_b, &[0.0, 1.0], 1, VectorSearchBackend::F32Hnsw)?;
         assert_eq!(output.matches[0].id.as_ref(), "doc_c");
