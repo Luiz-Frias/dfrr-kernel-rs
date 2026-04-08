@@ -101,20 +101,114 @@ impl PQTightnessReport {
     pub const fn min_samples_for_decision() -> usize {
         MIN_SAMPLES_FOR_DECISION
     }
+
+    /// Persist this report as JSON to the given directory.
+    ///
+    /// Writes `pq_tightness_report.json` into `dir` atomically by writing to a
+    /// temporary file first and then renaming it. Creates the directory if it
+    /// does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO-wrapped error if directory creation, file write, or rename fails.
+    pub fn persist_to_dir(&self, dir: &std::path::Path) -> Result<(), PQReportPersistError> {
+        std::fs::create_dir_all(dir).map_err(|e| PQReportPersistError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+        let final_path = dir.join(PQ_REPORT_FILE_NAME);
+        let temp_path = dir.join(format!("{PQ_REPORT_FILE_NAME}.tmp"));
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| PQReportPersistError::Serialize {
+                reason: e.to_string(),
+            })?;
+        std::fs::write(&temp_path, json).map_err(|e| PQReportPersistError::Io {
+            path: temp_path.clone(),
+            source: e,
+        })?;
+        std::fs::rename(&temp_path, &final_path).map_err(|e| PQReportPersistError::Io {
+            path: final_path,
+            source: e,
+        })
+    }
+
+    /// Load a previously persisted report from the given directory.
+    ///
+    /// Returns `Ok(None)` if the report file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the file fails for any reason other than
+    /// the file not being present, or if the file contains invalid JSON.
+    pub fn load_from_dir(dir: &std::path::Path) -> Result<Option<Self>, PQReportPersistError> {
+        let path = dir.join(PQ_REPORT_FILE_NAME);
+        let json = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(PQReportPersistError::Io { path, source: e });
+            },
+        };
+        let report =
+            serde_json::from_str(&json).map_err(|e| PQReportPersistError::Deserialize {
+                path,
+                reason: e.to_string(),
+            })?;
+        Ok(Some(report))
+    }
+}
+
+/// File name for persisted PQ tightness reports.
+pub const PQ_REPORT_FILE_NAME: &str = "pq_tightness_report.json";
+
+/// Errors for PQ report persistence.
+#[derive(Debug, thiserror::Error)]
+pub enum PQReportPersistError {
+    /// IO error reading or writing the report file.
+    #[error("PQ report IO error at {}: {source}", path.display())]
+    Io {
+        /// File or directory path.
+        path: std::path::PathBuf,
+        /// Underlying IO error.
+        source: std::io::Error,
+    },
+    /// Serialization error.
+    #[error("PQ report serialization failed: {reason}")]
+    Serialize {
+        /// Error description.
+        reason: String,
+    },
+    /// Deserialization error.
+    #[error("PQ report deserialization failed at {}: {reason}", path.display())]
+    Deserialize {
+        /// File path.
+        path: std::path::PathBuf,
+        /// Error description.
+        reason: String,
+    },
 }
 
 /// Nearest-rank percentile from a sorted slice.
-/// Nearest-rank percentile from a sorted slice.
 ///
 /// `p_thousandths` is the percentile × 1000 (e.g., 500 = median, 950 = p95).
+/// Uses nearest-rank formula: rank = ceil(p/1000 * n), index = rank - 1.
 /// Pure integer arithmetic — no float-to-int casts.
 fn percentile(sorted: &[f32], p_thousandths: usize) -> f32 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let max_idx = sorted.len() - 1;
-    let idx = (max_idx * p_thousandths.min(1000)) / 1000;
-    sorted.get(idx.min(max_idx)).copied().unwrap_or(0.0)
+    if p_thousandths == 0 {
+        return sorted.first().copied().unwrap_or(0.0);
+    }
+
+    let n = sorted.len();
+    let p = p_thousandths.min(1000);
+
+    // Nearest-rank: rank = ceil(p/1000 * n) = (p * n + 999) / 1000.
+    let rank = (p * n).div_ceil(1000);
+    let idx = rank.saturating_sub(1);
+
+    sorted.get(idx.min(n - 1)).copied().unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -289,5 +383,45 @@ mod tests {
         let json = serde_json::to_string_pretty(&report).unwrap();
         let deserialized: PQTightnessReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, deserialized);
+    }
+
+    #[test]
+    fn persist_and_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = PQTightnessReport {
+            sample_count: 100,
+            overall: RatioStats {
+                count: 100,
+                median: 1.3,
+                p95: 1.7,
+                p99: 2.0,
+            },
+            intra_cluster: RatioStats {
+                count: 60,
+                median: 1.2,
+                p95: 1.5,
+                p99: 1.8,
+            },
+            cross_cluster: RatioStats {
+                count: 40,
+                median: 1.5,
+                p95: 2.0,
+                p99: 2.3,
+            },
+            embedding_model: Some("test-persist".to_owned()),
+        };
+
+        report.persist_to_dir(dir.path()).unwrap();
+        let loaded = PQTightnessReport::load_from_dir(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report, loaded);
+    }
+
+    #[test]
+    fn load_from_empty_dir_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = PQTightnessReport::load_from_dir(dir.path()).unwrap();
+        assert!(loaded.is_none());
     }
 }

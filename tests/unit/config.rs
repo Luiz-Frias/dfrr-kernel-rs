@@ -4,7 +4,7 @@ use semantic_code_dfrr_hnsw::{DfrrConfig, DfrrConfigError};
 fn defaults_are_valid_and_stable() {
     let config = DfrrConfig::default();
     assert!(config.validate().is_ok());
-    assert_eq!(config.max_neighbors, 16);
+    assert_eq!(config.max_neighbors, 32);
     assert_eq!(config.ef_construction, 200);
     assert_eq!(config.ef_search, 50);
     assert_eq!(config.max_levels, 16);

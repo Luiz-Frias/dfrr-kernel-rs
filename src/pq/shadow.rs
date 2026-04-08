@@ -81,12 +81,6 @@ impl ObservationBuffer {
         self.write_pos = (self.write_pos + 1) % self.capacity;
         self.total_recorded += 1;
     }
-
-    fn extend_from_slice(&mut self, batch: &[ShadowObservation]) {
-        for &obs in batch {
-            self.push(obs);
-        }
-    }
 }
 
 impl ShadowPQCollector {
@@ -96,6 +90,24 @@ impl ShadowPQCollector {
     ///
     /// Returns [`PQError`] if codebook training or vector encoding fails.
     pub fn build(vectors: &impl VectorStore, config: ShadowPQConfig) -> Result<Self, PQError> {
+        // Validate config before doing any heavy work.
+        if !config.enabled {
+            // Return a stub collector with empty codes when disabled.
+            return Ok(Self {
+                codebook: Arc::new(PQCodebook::train(vectors, config.codebook, config.seed)?),
+                codes: Vec::new(),
+                n_sub: config.codebook.n_sub,
+                observations: Mutex::new(ObservationBuffer::new(0)),
+                config,
+            });
+        }
+
+        if !config.sample_rate.is_finite() || config.sample_rate < 0.0 || config.sample_rate > 1.0 {
+            return Err(PQError::InvalidConfig {
+                reason: "sample_rate must be finite and within [0.0, 1.0]",
+            });
+        }
+
         let codebook = PQCodebook::train(vectors, config.codebook, config.seed)?;
         let n_sub = codebook.n_sub();
         let n_vectors = vectors.len();
@@ -138,6 +150,41 @@ impl ShadowPQCollector {
         self.codebook.build_distance_table(query)
     }
 
+    /// Recommend an upfront reservation for a query batch.
+    ///
+    /// The batch remains growable to preserve correctness when a particular
+    /// query samples more candidates than expected, but most queries should
+    /// stay close to the deterministic sample rate.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "candidate counts must be multiplied by a fractional sample rate"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ceiling the positive estimate bounds the reservation to usize"
+    )]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "sample rate is clamped to positive values before conversion"
+    )]
+    #[must_use]
+    pub fn recommended_batch_capacity(&self, candidate_count: usize) -> usize {
+        if !self.is_enabled() || candidate_count == 0 {
+            return 0;
+        }
+
+        let sample_rate = self.config.sample_rate;
+        if sample_rate >= 1.0 {
+            return candidate_count;
+        }
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return 0;
+        }
+
+        let estimated = (candidate_count as f64 * f64::from(sample_rate)).ceil() as usize;
+        estimated.clamp(1, candidate_count)
+    }
+
     /// Compute the PQ approximate distance for a single candidate.
     ///
     /// Uses the pre-built ADC table and the pre-encoded codes. Pure
@@ -156,15 +203,33 @@ impl ShadowPQCollector {
     /// `query_cluster` and `candidate_cluster` are `None` when cluster
     /// information is not available (Lane 1 flat search does not resolve clusters).
     pub fn record_raw_batch(&self, pairs: &[(f32, f32)]) {
+        self.record_raw_batch_with_clusters(pairs, None, None);
+    }
+
+    /// Record a batch of raw `(true_distance, pq_distance)` pairs with cluster context.
+    ///
+    /// When cluster identifiers are provided, the observations are classified as
+    /// intra-cluster or cross-cluster for separate percentile reporting.
+    ///
+    /// Takes the `Mutex` lock **once** for the entire batch.
+    pub fn record_raw_batch_with_clusters(
+        &self,
+        pairs: &[(f32, f32)],
+        query_cluster: Option<ClusterId>,
+        candidate_cluster: Option<ClusterId>,
+    ) {
         if pairs.is_empty() {
             return;
         }
-        let observations: Vec<ShadowObservation> = pairs
-            .iter()
-            .map(|&(true_dist, pq_dist)| make_observation(true_dist, pq_dist, None, None))
-            .collect();
         if let Ok(mut buf) = self.observations.lock() {
-            buf.extend_from_slice(&observations);
+            for &(true_dist, pq_dist) in pairs {
+                buf.push(make_observation(
+                    true_dist,
+                    pq_dist,
+                    query_cluster,
+                    candidate_cluster,
+                ));
+            }
         }
     }
 
@@ -174,6 +239,9 @@ impl ShadowPQCollector {
     /// to avoid mutable RNG state on the hot path.
     #[must_use]
     pub fn should_sample(&self, query_hash: u64, node: NodeId) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
         if (self.config.sample_rate - 1.0).abs() < f32::EPSILON {
             return true;
         }
@@ -191,12 +259,12 @@ impl ShadowPQCollector {
     /// Build the tightness report from accumulated observations.
     #[must_use]
     pub fn report(&self) -> PQTightnessReport {
-        let snapshot = self
-            .observations
-            .lock()
-            .map_or_else(|_| Vec::new(), |buf| buf.data.clone());
+        let (snapshot, total_recorded) = self.observations.lock().map_or_else(
+            |_| (Vec::new(), 0),
+            |buf| (buf.data.clone(), buf.total_recorded),
+        );
 
-        let sample_count = snapshot.len();
+        let sample_count = total_recorded;
         let mut all_ratios: Vec<f32> = snapshot.iter().map(|o| o.ratio).collect();
         let mut intra_ratios: Vec<f32> = snapshot
             .iter()
@@ -369,6 +437,29 @@ mod tests {
 
         let node = NodeId::try_from_usize(5).unwrap();
         assert!(!collector.should_sample(12345, node));
+    }
+
+    #[test]
+    fn disabled_collector_never_samples_or_reserves() {
+        let vectors = fixture_vectors();
+        let mut config = tiny_shadow_config();
+        config.enabled = false;
+        let collector = ShadowPQCollector::build(&vectors, config).unwrap();
+
+        let node = NodeId::try_from_usize(5).unwrap();
+        assert!(!collector.should_sample(12345, node));
+        assert_eq!(collector.recommended_batch_capacity(vectors.len()), 0);
+    }
+
+    #[test]
+    fn recommended_batch_capacity_tracks_sample_rate() {
+        let vectors = fixture_vectors();
+        let mut config = tiny_shadow_config();
+        config.sample_rate = 0.25;
+        let collector = ShadowPQCollector::build(&vectors, config).unwrap();
+
+        assert_eq!(collector.recommended_batch_capacity(16), 4);
+        assert_eq!(collector.recommended_batch_capacity(3), 1);
     }
 
     #[test]

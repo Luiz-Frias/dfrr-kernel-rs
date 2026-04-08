@@ -35,6 +35,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use tracing::warn;
 
 /// Promotion configuration for `try_promote`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,13 +128,28 @@ impl FlatCosineIndex {
             });
         }
 
+        let shadow_collector = shadow_collector.filter(|collector| collector.is_enabled());
+
         // Shadow PQ: build ADC table once per query (if active).
-        let shadow_table = shadow_collector.and_then(|c| c.build_query_table(q).ok());
+        let shadow_table = shadow_collector.and_then(|c| match c.build_query_table(q) {
+            Ok(table) => Some(table),
+            Err(e) => {
+                warn!(
+                    query_hash = query_hash(q),
+                    error = %e,
+                    "shadow PQ build_query_table failed, skipping shadow recording for this query"
+                );
+                None
+            },
+        });
         let q_hash = query_hash(q);
 
         let mut scratch = vec![0.0_f32; dim];
         let mut results = Vec::with_capacity(self.len());
-        let mut shadow_pairs: Vec<(f32, f32)> = Vec::new();
+        let shadow_capacity = shadow_collector.map_or(0, |collector| {
+            collector.recommended_batch_capacity(self.len())
+        });
+        let mut shadow_pairs: Vec<(f32, f32)> = Vec::with_capacity(shadow_capacity);
 
         for idx in 0..self.len() {
             let node = NodeId::try_from_usize(idx)
@@ -174,7 +190,9 @@ impl FlatCosineIndex {
         }
 
         // Shadow PQ: batch-append under single lock (post-loop).
-        if let Some(collector) = shadow_collector {
+        if let Some(collector) = shadow_collector
+            && !shadow_pairs.is_empty()
+        {
             collector.record_raw_batch(&shadow_pairs);
         }
 
@@ -208,7 +226,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Exact squared L2 distance derived from norms and dot product.
 fn squared_l2_from_norms(query_norm_sq: f32, vector_norm_sq: f32, dot_product: f32) -> f32 {
     // Clamp tiny negatives from floating-point roundoff on identical vectors.
-    (query_norm_sq + vector_norm_sq - 2.0 * dot_product).max(0.0)
+    (2.0_f32.mul_add(-dot_product, query_norm_sq + vector_norm_sq)).max(0.0)
 }
 
 /// Index state across staging, background build, and ready query lanes.
@@ -301,6 +319,13 @@ impl IndexState {
         shadow_config: crate::pq::config::ShadowPQConfig,
     ) -> Result<Self, IndexStateError> {
         let completeness = if vectors.is_empty() { 0.0 } else { 1.0 };
+        if !shadow_config.enabled {
+            return Ok(Self::Staging {
+                flat_index: FlatCosineIndex::new(vectors),
+                completeness,
+                shadow_pq: None,
+            });
+        }
         let collector = ShadowPQCollector::build(&vectors, shadow_config).map_err(|e| {
             IndexStateError::ShadowPQInit {
                 reason: e.to_string(),
@@ -1070,5 +1095,91 @@ mod tests {
             semantic_code_shared::ErrorCode::new("dfrr", "index_state_query_during_transition")
         );
         assert_eq!(envelope.class, semantic_code_shared::ErrorClass::Retriable);
+    }
+
+    // P08.M2 — full shadow PQ lifecycle: staging → building → ready with report
+    #[tokio::test]
+    async fn shadow_pq_lifecycle_produces_report_on_promote() {
+        let vectors = tiny_vectors();
+        let shadow_config = ShadowPQConfig {
+            enabled: true,
+            sample_rate: 1.0,
+            codebook: PQConfig {
+                n_sub: 1,
+                n_centroids: 2,
+                min_training_vectors: 2,
+                sub_dim: 2,
+            },
+            seed: 42,
+        };
+
+        let state = IndexState::staging_with_shadow_pq(vectors, shadow_config).unwrap();
+        assert!(state.is_staging());
+
+        // Query to accumulate shadow observations.
+        let results = state.query(&[0.95, 0.05], 2).unwrap();
+        assert!(!results.is_empty());
+
+        // Promote through building → ready.
+        let config = tiny_dfrr_config();
+        let promote = PromoteConfig {
+            completeness_threshold: 0.0,
+            recall_threshold: 0.0,
+            recall_k: 1,
+            sample_count: 1,
+        };
+
+        let mut state = state.try_promote(config, promote).await.unwrap();
+        assert!(state.is_building());
+
+        let ready_state = loop {
+            match state.try_promote(config, promote).await {
+                Ok(s) if s.is_ready() => break s,
+                Err((next, IndexStateError::QueryDuringTransition)) => {
+                    state = next;
+                    sleep(Duration::from_millis(1)).await;
+                },
+                Ok(s) => break s,
+                Err((_, err)) => panic!("promotion failed: {err}"),
+            }
+        };
+
+        // Verify shadow PQ report was extracted on promotion.
+        match &ready_state {
+            IndexState::Ready {
+                shadow_pq_report, ..
+            } => {
+                let report = shadow_pq_report
+                    .as_ref()
+                    .expect("shadow PQ report should be present after promotion");
+                assert!(
+                    report.sample_count > 0,
+                    "report should have observations from staging queries"
+                );
+            },
+            _ => panic!("expected Ready state"),
+        }
+    }
+
+    #[test]
+    fn staging_with_disabled_shadow_pq_skips_collector() {
+        let vectors = tiny_vectors();
+        let shadow_config = ShadowPQConfig {
+            enabled: false,
+            sample_rate: 1.0,
+            codebook: PQConfig {
+                n_sub: 1,
+                n_centroids: 2,
+                min_training_vectors: 2,
+                sub_dim: 2,
+            },
+            seed: 42,
+        };
+
+        let state = IndexState::staging_with_shadow_pq(vectors, shadow_config).unwrap();
+        match state {
+            IndexState::Staging { shadow_pq, .. } => assert!(shadow_pq.is_none()),
+            _ => panic!("expected Staging state"),
+        }
     }
 }

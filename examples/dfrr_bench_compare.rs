@@ -898,9 +898,9 @@ fn run_sweep_config(
 ) -> BenchResult<ConfigSummary> {
     let vector_index = build_vector_main_index(vectors_store, dimension_u32, sweep)?;
 
-    let mut graph = FlatGraph::new(16, 16).map_err(|error| format!("graph init: {error}"))?;
+    let mut graph = FlatGraph::new(16, 32).map_err(|error| format!("graph init: {error}"))?;
     let dfrr_config = DfrrConfig {
-        max_neighbors: 16,
+        max_neighbors: 32,
         ef_construction: 200,
         ef_search: sweep.ef_search,
         max_levels: 16,
@@ -1124,7 +1124,7 @@ fn build_vector_main_index(
     let mut index = VectorIndex::new(
         dimension_u32,
         HnswParams {
-            max_nb_connection: 16,
+            max_nb_connection: 32,
             max_layer: 16,
             ef_construction: 200,
             ef_search,
