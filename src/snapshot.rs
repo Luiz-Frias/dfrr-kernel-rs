@@ -891,14 +891,18 @@ pub(crate) fn load_dfrr_state(
     check_restore_cancelled(cancellation, "restore-graph")?;
     let graph = reconstruct_graph_from_snapshot(&snapshot)?;
 
-    // Reconstruct Float32Vectors from snapshot payload.
-    check_restore_cancelled(cancellation, "restore-vectors")?;
+    // Extract dimension before consuming the vector mmap.
     let dimension = usize::try_from(snapshot.manifest.dimension).map_err(|_| {
         SnapshotError::InvalidManifestLayout {
             reason: "dimension overflows usize".to_string(),
         }
     })?;
-    let vectors = reconstruct_f32_vectors(&snapshot, dimension)?;
+
+    // Reconstruct Float32Vectors from snapshot payload via mmap (zero-copy).
+    // We consume the vector MmapBytes from the snapshot to avoid copying
+    // ~1 GB of f32 data into the heap.
+    check_restore_cancelled(cancellation, "restore-vectors")?;
+    let vectors = reconstruct_f32_vectors(snapshot.vectors, dimension)?;
 
     // Load and validate binary vectors.
     let binary_vectors = load_binary_vectors(&paths, &meta, cancellation)?;
@@ -1155,35 +1159,26 @@ fn reconstruct_graph_from_snapshot(snapshot: &SnapshotFiles) -> Result<FlatGraph
     Ok(graph)
 }
 
-/// Reconstruct `Float32Vectors` from a snapshot's vector payload.
+/// Reconstruct `Float32Vectors` from a snapshot's vector payload using mmap.
+///
+/// Instead of copying the entire mmap payload into a heap-allocated `Vec<f32>`,
+/// this passes the `MmapBytes` ownership directly to `Float32Vectors::from_mmap`,
+/// which reinterprets the mapped bytes as an f32 slice. This saves ~1 GB of heap
+/// allocation for a 700K-vector × 384-dimension index.
 fn reconstruct_f32_vectors(
-    snapshot: &SnapshotFiles,
+    vector_mmap: MmapBytes,
     dimension: usize,
 ) -> Result<Float32Vectors, SnapshotError> {
-    let payload = snapshot.vector_payload();
-    if !payload.len().is_multiple_of(4) {
+    if !vector_mmap.len().is_multiple_of(4) {
         return Err(SnapshotError::InvalidFileFormat {
             path: PathBuf::from(VECTORS_FILE_NAME),
             reason: "f32 vector payload must be a multiple of 4 bytes".to_string(),
         });
     }
 
-    let floats: Vec<f32> = payload
-        .chunks_exact(4)
-        .map(|chunk| {
-            let arr: [u8; 4] = chunk
-                .try_into()
-                .map_err(|_| SnapshotError::InvalidFileFormat {
-                    path: PathBuf::from(VECTORS_FILE_NAME),
-                    reason: "invalid f32 chunk".to_string(),
-                })?;
-            Ok(f32::from_le_bytes(arr))
-        })
-        .collect::<Result<Vec<_>, SnapshotError>>()?;
-
-    Float32Vectors::from_flat(dimension, floats).map_err(|error| {
+    Float32Vectors::from_mmap(vector_mmap, dimension).map_err(|error| {
         SnapshotError::InvalidManifestLayout {
-            reason: format!("failed to reconstruct Float32Vectors: {error}"),
+            reason: format!("failed to reconstruct Float32Vectors from mmap: {error}"),
         }
     })
 }

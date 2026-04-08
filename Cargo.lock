@@ -1205,7 +1205,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "semantic-code-adapters"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md5",
  "rusqlite",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "schemars",
  "semantic-code-domain",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md5",
  "semantic-code-shared",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-ports"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "semantic-code-domain",
  "semantic-code-shared",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-shared"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "sha2",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "semantic-code-ports",
  "semantic-code-shared",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-validate-derive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-vector"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "hnsw_rs",
