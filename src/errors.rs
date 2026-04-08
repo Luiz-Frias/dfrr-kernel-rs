@@ -824,6 +824,12 @@ pub enum IndexStateError {
     /// or promotion has already completed.
     #[error("index promotion is currently in-flight or already completed")]
     QueryDuringTransition,
+    /// Shadow PQ initialization failed (codebook training or encoding).
+    #[error("shadow PQ initialization failed: {reason}")]
+    ShadowPQInit {
+        /// Failure description.
+        reason: String,
+    },
 }
 
 impl GraphError {
@@ -1547,6 +1553,37 @@ impl From<IndexStateError> for ErrorEnvelope {
                 ErrorClass::Retriable,
             )
             .with_metadata("action", "retry_after_transition_completes"),
+            IndexStateError::ShadowPQInit { reason } => Self::unexpected(
+                ErrorCode::new("dfrr", "shadow_pq_init_failed"),
+                format!("shadow PQ initialization failed: {reason}"),
+                ErrorClass::NonRetriable,
+            ),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PQ errors → ErrorEnvelope
+// ---------------------------------------------------------------------------
+
+impl From<crate::pq::error::PQError> for ErrorEnvelope {
+    fn from(error: crate::pq::error::PQError) -> Self {
+        use crate::pq::error::PQError;
+
+        let code = match &error {
+            PQError::DimensionMismatch { .. } => ErrorCode::new("pq", "dimension_mismatch"),
+            PQError::InsufficientTrainingData { .. } => {
+                ErrorCode::new("pq", "insufficient_training_data")
+            },
+            PQError::InvalidConfig { .. } => ErrorCode::new("pq", "invalid_config"),
+            PQError::TrainingFailed { .. } => ErrorCode::new("pq", "training_failed"),
+            PQError::CodebookDimensionMismatch { .. } => {
+                ErrorCode::new("pq", "codebook_dimension_mismatch")
+            },
+            PQError::CodeLengthMismatch { .. } => ErrorCode::new("pq", "code_length_mismatch"),
+            PQError::VectorStoreAccess { .. } => ErrorCode::new("pq", "vector_store_access"),
+        };
+
+        Self::unexpected(code, error.to_string(), ErrorClass::NonRetriable)
     }
 }
