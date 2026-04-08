@@ -41,8 +41,8 @@ struct ShadowObservation {
 /// statistics.
 #[derive(Debug)]
 pub struct ShadowPQCollector {
-    /// Trained codebook for ADC computation.
-    codebook: Arc<PQCodebook>,
+    /// Trained codebook for ADC computation when enabled.
+    codebook: Option<Arc<PQCodebook>>,
     /// Pre-encoded PQ codes: `[n_vectors * n_sub]` flat.
     codes: Vec<u8>,
     /// Number of sub-vectors per code.
@@ -73,6 +73,9 @@ impl ObservationBuffer {
     }
 
     fn push(&mut self, obs: ShadowObservation) {
+        if self.capacity == 0 {
+            return;
+        }
         if self.data.len() < self.capacity {
             self.data.push(obs);
         } else if let Some(slot) = self.data.get_mut(self.write_pos) {
@@ -90,13 +93,12 @@ impl ShadowPQCollector {
     ///
     /// Returns [`PQError`] if codebook training or vector encoding fails.
     pub fn build(vectors: &impl VectorStore, config: ShadowPQConfig) -> Result<Self, PQError> {
-        // Validate config before doing any heavy work.
         if !config.enabled {
-            // Return a stub collector with empty codes when disabled.
+            // Skip training entirely when shadow PQ is disabled.
             return Ok(Self {
-                codebook: Arc::new(PQCodebook::train(vectors, config.codebook, config.seed)?),
+                codebook: None,
                 codes: Vec::new(),
-                n_sub: config.codebook.n_sub,
+                n_sub: 0,
                 observations: Mutex::new(ObservationBuffer::new(0)),
                 config,
             });
@@ -130,7 +132,7 @@ impl ShadowPQCollector {
         }
 
         Ok(Self {
-            codebook: Arc::new(codebook),
+            codebook: Some(Arc::new(codebook)),
             codes,
             n_sub,
             observations: Mutex::new(ObservationBuffer::new(DEFAULT_MAX_OBSERVATIONS)),
@@ -147,7 +149,12 @@ impl ShadowPQCollector {
     ///
     /// Returns [`PQError`] if the query dimension doesn't match the codebook.
     pub fn build_query_table(&self, query: &[f32]) -> Result<Vec<f32>, PQError> {
-        self.codebook.build_distance_table(query)
+        self.codebook
+            .as_ref()
+            .ok_or(PQError::InvalidConfig {
+                reason: "shadow PQ collector is disabled",
+            })?
+            .build_distance_table(query)
     }
 
     /// Recommend an upfront reservation for a query batch.
@@ -190,9 +197,10 @@ impl ShadowPQCollector {
     /// Uses the pre-built ADC table and the pre-encoded codes. Pure
     /// table lookups — no allocation, no encoding.
     pub fn shadow_distance(&self, table: &[f32], node: NodeId) -> Option<f32> {
+        let codebook = self.codebook.as_ref()?;
         let start = node.as_u32() as usize * self.n_sub;
         let code = self.codes.get(start..start + self.n_sub)?;
-        self.codebook.asymmetric_distance(table, code).ok()
+        codebook.asymmetric_distance(table, code).ok()
     }
 
     /// Record a batch of raw `(true_distance, pq_distance)` pairs from a single query.
@@ -218,7 +226,7 @@ impl ShadowPQCollector {
         query_cluster: Option<ClusterId>,
         candidate_cluster: Option<ClusterId>,
     ) {
-        if pairs.is_empty() {
+        if !self.is_enabled() || pairs.is_empty() {
             return;
         }
         if let Ok(mut buf) = self.observations.lock() {
@@ -444,11 +452,14 @@ mod tests {
         let vectors = fixture_vectors();
         let mut config = tiny_shadow_config();
         config.enabled = false;
+        config.codebook.min_training_vectors = usize::MAX;
         let collector = ShadowPQCollector::build(&vectors, config).unwrap();
 
         let node = NodeId::try_from_usize(5).unwrap();
         assert!(!collector.should_sample(12345, node));
         assert_eq!(collector.recommended_batch_capacity(vectors.len()), 0);
+        collector.record_raw_batch(&[(1.0, 1.2)]);
+        assert_eq!(collector.report().sample_count, 0);
     }
 
     #[test]
@@ -477,6 +488,19 @@ mod tests {
         let ratios: Vec<f32> = buf.data.iter().map(|o| o.ratio).collect();
         assert!(ratios.contains(&3.0));
         assert!(ratios.contains(&4.0));
+    }
+
+    #[test]
+    fn zero_capacity_ring_buffer_is_noop() {
+        let mut buf = ObservationBuffer::new(0);
+        buf.push(ShadowObservation {
+            ratio: 1.0,
+            intra_cluster: false,
+        });
+
+        assert!(buf.data.is_empty());
+        assert_eq!(buf.write_pos, 0);
+        assert_eq!(buf.total_recorded, 0);
     }
 
     #[test]
