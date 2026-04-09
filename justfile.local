@@ -281,7 +281,7 @@ commit-msg:
         exit 1
     fi
     echo "🤖 Generating commit message..."
-    MSG=$(echo "$DIFF" | env -u CLAUDECODE ANTHROPIC_API_KEY="$CC_COMMIT_API_KEY" claude --print --bare --system-prompt "$SYSTEM_PROMPT" "$PROMPT")
+    MSG=$(echo "$DIFF" | env -u CLAUDECODE ANTHROPIC_API_KEY="$CC_COMMIT_API_KEY" claude --print --bare --system-prompt "$SYSTEM_PROMPT" "$PROMPT" --model "haiku")
 
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
