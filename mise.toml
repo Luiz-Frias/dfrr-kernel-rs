@@ -12,11 +12,11 @@ CLIPPY_FLAGS_TEST = "-D warnings -D clippy::allow_attributes_without_reason -W c
 RUSTC_WRAPPER = "sccache"
 _.file = ".env"
 
-[hooks.enter]
-run = "sccache --start-server 2>/dev/null || true"
+[hooks]
+enter = "sccache --start-server 2>/dev/null || true"
 
 [tools]
-rust = "nightly-2026-03-01"
+rust = "nightly-2026-04-01"
 just = "latest"
 "github:j178/prek" = "latest"
 sccache = "latest"

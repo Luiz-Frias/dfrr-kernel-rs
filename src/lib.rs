@@ -12,7 +12,7 @@
 //! boundaries first. Search/build/snapshot algorithms are added in later
 //! milestones.
 
-#![feature(const_trait_impl, once_cell_try, type_alias_impl_trait)]
+#![feature(const_trait_impl, type_alias_impl_trait)]
 
 /// Safe wrappers over Apple Accelerate BLAS primitives for distance computation.
 mod accelerate;
