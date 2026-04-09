@@ -32,7 +32,7 @@ repos:
   # SECURITY & SECRETS
   # ===========================================================================
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.0
+    rev: v8.30.1
     hooks:
       - id: gitleaks
         name: gitleaks (secrets scan)
@@ -48,7 +48,7 @@ repos:
         files: secrets/.*\.(yaml|yml|json|env)$|\.env\.(prod|production|staging)$
 
   - repo: https://github.com/returntocorp/semgrep
-    rev: v1.150.0
+    rev: v1.157.0
     hooks:
       - id: semgrep
         name: semgrep (policy)
@@ -270,7 +270,7 @@ repos:
         exclude: ^(charts/|templates/|\.github/workflows/|.cursor/|.devcontainer/)
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: 0.36.1
+    rev: 0.37.1
     hooks:
       - id: check-github-workflows
       - id: check-github-actions
@@ -281,7 +281,7 @@ repos:
       - id: check-bitbucket-pipelines
 
   - repo: https://github.com/rhysd/actionlint
-    rev: v1.7.10
+    rev: v1.7.12
     hooks:
       - id: actionlint
         stages: [pre-commit]
@@ -290,7 +290,7 @@ repos:
   # COMMITS
   # ===========================================================================
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: v4.13.0
+    rev: v4.13.9
     hooks:
       - id: commitizen
         stages: [commit-msg]
