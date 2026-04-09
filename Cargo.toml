@@ -13,6 +13,7 @@ description = "DFRR/HNSW search kernel for semantic code search"
 default = ["accelerate"]
 accelerate = []
 loom-tests = []
+onnx = []
 
 [lints.rust]
 warnings = "deny"
@@ -83,6 +84,10 @@ semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit" }
 semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters" }
 semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain" }
 semantic-code-ports = { path = "../semantic-code-agents-rs/crates/ports" }
+
+[[example]]
+name = "dfrr_bench_compare"
+required-features = ["onnx"]
 
 # =============================================================================
 # PROFILES

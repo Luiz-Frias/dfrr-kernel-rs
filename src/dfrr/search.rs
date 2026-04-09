@@ -2141,7 +2141,7 @@ fn validate_query(query: &[f32]) -> Result<f32, SearchError> {
                 reason: "query vector contains non-finite value",
             });
         }
-        norm_sq += v * v;
+        norm_sq = v.mul_add(v, norm_sq);
     }
 
     if !norm_sq.is_finite() || norm_sq <= 0.0 {

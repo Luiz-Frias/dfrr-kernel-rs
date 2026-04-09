@@ -1067,7 +1067,7 @@ fn validate_query_vector(query: &[f32]) -> Result<f64, SearchError> {
             });
         }
         let value = f64::from(*value);
-        norm_squared += value * value;
+        norm_squared = value.mul_add(value, norm_squared);
     }
 
     if !norm_squared.is_finite() || norm_squared <= 0.0 {
