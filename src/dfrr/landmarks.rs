@@ -33,6 +33,18 @@ use serde::{Deserialize, Serialize};
 /// File name for persisted landmark distances in the snapshot directory.
 pub const LANDMARKS_FILE_NAME: &str = "landmarks.bin";
 
+/// Convert a cosine-distance threshold to angular space for landmark comparison.
+///
+/// Call once per pull batch (when `admission_threshold` changes), then pass the
+/// cached result to [`LandmarkIndex::is_provably_worse`] per candidate.
+///
+/// `cosine_threshold = 1 - cos(θ)` → `angular_threshold = arccos(1 - cosine_threshold)`
+#[inline]
+#[must_use]
+pub fn cosine_to_angular_threshold(cosine_threshold: f32) -> f32 {
+    (1.0 - cosine_threshold).clamp(-1.0, 1.0).acos()
+}
+
 /// Angular distance from precomputed norms and dot product.
 ///
 /// Uses `arccos(cosine_similarity)` which IS a proper metric satisfying the
@@ -259,11 +271,11 @@ impl LandmarkIndex {
         max_lb
     }
 
-    /// Check whether a candidate is provably worse than the current threshold.
+    /// Check whether a candidate is provably worse than a cached angular threshold.
     ///
-    /// Converts the cosine-distance threshold to angular space (one `acos` call),
-    /// then compares against the angular LB. This keeps the landmark module
-    /// entirely in angular space while the search pipeline stays in cosine space.
+    /// The `angular_threshold` should be pre-computed from the cosine-distance
+    /// admission threshold via [`cosine_to_angular_threshold`] — cached once per
+    /// pull batch, not recomputed per candidate.
     ///
     /// Returns `true` if the candidate is provably worse (can be skipped).
     #[inline]
@@ -272,12 +284,9 @@ impl LandmarkIndex {
         &self,
         node: NodeId,
         query_dists: &QueryLandmarkDistances,
-        cosine_threshold: f32,
+        angular_threshold: f32,
     ) -> bool {
-        let lb = self.lower_bound(node, query_dists);
-        // Convert cosine threshold → angular threshold (same acos as angular_dist_from_norms).
-        let angular_threshold = (1.0 - cosine_threshold).clamp(-1.0, 1.0).acos();
-        lb > angular_threshold
+        self.lower_bound(node, query_dists) > angular_threshold
     }
 
     /// Number of landmarks.

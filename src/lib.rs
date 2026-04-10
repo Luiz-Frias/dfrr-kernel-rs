@@ -61,7 +61,10 @@ pub use dfrr::clustering::{
 };
 pub use dfrr::cone::{ConeConfig, ConeGate, ConeMask};
 pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
-pub use dfrr::landmarks::{LANDMARKS_FILE_NAME, LandmarkConfig, LandmarkIndex};
+pub use dfrr::landmarks::{
+    LANDMARKS_FILE_NAME, LandmarkConfig, LandmarkIndex, QueryLandmarkDistances,
+    cosine_to_angular_threshold,
+};
 pub use dfrr::pivots::{PivotConfig, choose_pivots, seed_frontier, select_descent_pivots};
 pub use dfrr::rank::{
     ClusterAssignment, ClusterId, QuantileTransportTable, QueryCentroid, QueryRankStrategy,
