@@ -961,6 +961,12 @@ impl RankIndex {
         }
     }
 
+    /// Borrow the per-cluster centroid map for cone-based angular pruning.
+    #[must_use]
+    pub const fn cluster_centroids(&self) -> &BTreeMap<ClusterId, Vec<f32>> {
+        &self.centroids
+    }
+
     /// Whether PQ-distance CDFs have been built for at least one cluster.
     #[must_use]
     pub fn has_pq_cdf(&self) -> bool {

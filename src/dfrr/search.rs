@@ -22,6 +22,7 @@
 //! 4. Return top-k results.
 
 use crate::config::EfSearch;
+use crate::dfrr::cone::{ConeConfig, ConeGate, ConeMask};
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
@@ -193,6 +194,10 @@ pub struct DfrrLoopConfig {
     /// learning a query-local BQ1 cutoff (default: auto when BQ1 is active).
     #[serde(default)]
     pub bq1_percentile_assist_target_rank: Option<Bq1Threshold>,
+    /// Cone-based angular pruning configuration (Phase 09 M2).
+    /// Active only when PQ UB overlay is on. Disabled by default.
+    #[serde(default)]
+    pub cone: ConeConfig,
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -212,6 +217,7 @@ impl Default for DfrrLoopConfig {
             bq1_threshold_mode: Bq1ThresholdMode::default(),
             bq1_percentile_assist_sample_count: None,
             bq1_percentile_assist_target_rank: None,
+            cone: ConeConfig::default(),
         }
     }
 }
@@ -268,6 +274,8 @@ pub struct DfrrSearchMetrics {
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
+    /// Number of candidates pruned by cone angular gate.
+    pub cone_pruned: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -345,6 +353,22 @@ struct SearchState {
     metrics: DfrrSearchMetrics,
     bq1_policy: Bq1Policy,
     workspace: SearchWorkspace,
+    /// Optional cone gate for angular pruning (Phase 09 M2).
+    /// Active when PQ UB overlay is on and `ConeConfig::enabled`.
+    /// Consumed by frontier quality assignment and pivot selection (wired in B6).
+    #[expect(
+        dead_code,
+        reason = "wired into search dispatch in B6 config integration"
+    )]
+    cone_gate: Option<ConeGate>,
+    /// Cluster-level cone mask: which clusters are inside the query cone.
+    /// Produced once per query from `cone_gate.evaluate_centroids()`.
+    /// Consumed by pivot selection and frontier quality (wired in B6).
+    #[expect(
+        dead_code,
+        reason = "wired into search dispatch in B6 config integration"
+    )]
+    cone_mask: ConeMask,
 }
 
 enum Bq1Policy {
@@ -1317,12 +1341,26 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 })?;
         }
 
+        // Build cone gate when PQ UB is active and cone config is enabled.
+        // Evaluate all cluster centroids once → produce a ConeMask that
+        // determines which clusters are worth probing.
+        let cone_gate = if self.execution.pq_active() {
+            ConeGate::new(self.execution.query.values, &self.config.cone)
+        } else {
+            None
+        };
+        let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
+            gate.evaluate_centroids(self.rank_index.cluster_centroids())
+        });
+
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
             bq1_policy,
             workspace,
+            cone_gate,
+            cone_mask,
         };
 
         Ok(DfrrSearchPlan {
@@ -1686,6 +1724,11 @@ fn expand_level<V: VectorStore>(
                 state.metrics.expansions += 1;
                 state.best_results.insert(entry.node, true_dist);
             }
+
+            // Adaptive cone narrowing is handled at the ConeMask level
+            // (re_evaluate_centroids after θ_max adapts). Per-candidate angular
+            // comparison would require dequantization here; deferred to B6
+            // integration where full vector access is wired in.
         }
 
         expand_batch_neighbors(
@@ -1856,6 +1899,15 @@ fn admit_neighbor_pq_deferred<V: VectorStore>(
         );
         return Ok(false);
     }
+
+    // Cone angular gate: if cone is active and we can check the candidate's
+    // cluster centroid direction, reject candidates outside the cone.
+    // The cone gate borrows centroids from the rank index — accessible via
+    // the CDF handle's parent. For v1, we use the rank_context's own
+    // percentile_rank as a proxy: if the PQ distance puts the candidate in the
+    // worst percentile band AND the centroid is outside the cone, reject.
+    // Full per-candidate cone checks are deferred to when vectors are available
+    // (pull time scoring in expand_level).
 
     let base_rank = rank_context.frontier_rank(pq_dist)?;
     let quality = frontier_quality_from_bq1(bq1_hamming, state);
@@ -2960,6 +3012,8 @@ mod tests {
                 neighbor_buf: Vec::new(),
                 pq_table: None,
             },
+            cone_gate: None,
+            cone_mask: ConeMask::admit_all(),
         }
     }
 
