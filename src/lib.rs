@@ -48,7 +48,7 @@ pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::{
-    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch,
+    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig,
     QueryRankStrategyKind,
 };
 pub use dfrr::batch::{

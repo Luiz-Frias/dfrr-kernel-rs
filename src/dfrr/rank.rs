@@ -202,6 +202,11 @@ pub struct RankIndex {
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
     centroids: BTreeMap<ClusterId, Vec<f32>>,
+    /// Reverse map: `NodeId → ClusterId`. Indexed by `node.as_u32() as usize`.
+    /// Built at index time from cluster assignments. Enables O(1) cluster lookup
+    /// per candidate during search (used by cone angular gate).
+    #[serde(skip)]
+    node_clusters: Vec<ClusterId>,
 }
 
 // Custom Deserialize: rebuild precomputed CDFs from the BTreeMap distances
@@ -247,11 +252,13 @@ impl<'de> Deserialize<'de> for RankIndex {
             );
         }
 
+        let node_clusters = build_node_cluster_map(&raw.clusters);
         Ok(Self {
             clusters: raw.clusters,
             global_cdf: raw.global_cdf,
             cluster_transport: raw.cluster_transport,
             centroids: raw.centroids,
+            node_clusters,
         })
     }
 }
@@ -740,6 +747,7 @@ impl RankIndex {
             dist.rebuild_cdf();
         }
 
+        let node_clusters = build_node_cluster_map(&clusters);
         let global_cdf = build_global_cdf(&clusters);
         let cluster_transport = build_cluster_transport(&clusters, &global_cdf, resolution);
         let rank_index = Self {
@@ -747,6 +755,7 @@ impl RankIndex {
             global_cdf,
             cluster_transport,
             centroids: BTreeMap::new(),
+            node_clusters,
         };
         let cluster_count = rank_index.cluster_count();
         tracing::Span::current().record("cluster_count", cluster_count);
@@ -1006,6 +1015,21 @@ impl RankIndex {
             .collect()
     }
 
+    /// Look up which cluster a node belongs to. O(1) index lookup.
+    ///
+    /// Returns `None` if the node id is out of range (e.g., empty index).
+    #[inline]
+    #[must_use]
+    pub fn cluster_for_node(&self, node: NodeId) -> Option<ClusterId> {
+        self.node_clusters.get(node.as_u32() as usize).copied()
+    }
+
+    /// Borrow the node→cluster reverse map for threading into search contexts.
+    #[must_use]
+    pub fn node_cluster_map(&self) -> &[ClusterId] {
+        &self.node_clusters
+    }
+
     /// Returns `true` if the index contains no clusters.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1163,6 +1187,29 @@ fn percentile_rank_from_cdf(cdf: &[CdfEntry], raw_distance: f32) -> f32 {
     let percentile = count_below as f32 / total_nodes as f32;
 
     percentile.clamp(0.0, 1.0)
+}
+
+/// Build reverse map from `NodeId → ClusterId`.
+///
+/// Iterates all cluster distributions and maps each node back to its cluster.
+/// The result is indexed by `node.as_u32() as usize` for O(1) lookup.
+fn build_node_cluster_map(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<ClusterId> {
+    let total_nodes: usize = clusters.values().map(|d| d.total_nodes).sum();
+    // Default to ClusterId(0) — any out-of-range access returns via bounds check.
+    let default_cluster = ClusterId(0);
+    let mut map = vec![default_cluster; total_nodes];
+
+    for (&cluster_id, dist) in clusters {
+        for nodes in dist.distances.values() {
+            for &node in nodes {
+                if let Some(slot) = map.get_mut(node.as_u32() as usize) {
+                    *slot = cluster_id;
+                }
+            }
+        }
+    }
+
+    map
 }
 
 fn build_global_cdf(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<CdfEntry> {

@@ -275,8 +275,10 @@ pub struct DfrrSearchMetrics {
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
-    /// Number of candidates pruned by cone angular gate.
+    /// Number of clusters pruned by cone angular gate (cluster-level, not per-candidate).
     pub cone_pruned: usize,
+    /// Fraction of clusters admitted by cone gate (0.0–1.0). 1.0 when cone disabled.
+    pub cone_selectivity: f32,
     /// Number of candidates pruned by landmark triangle inequality lower bound.
     pub landmark_pruned: usize,
 }
@@ -358,19 +360,15 @@ struct SearchState {
     workspace: SearchWorkspace,
     /// Optional cone gate for angular pruning (Phase 09 M2).
     /// Active when PQ UB overlay is on and `ConeConfig::enabled`.
-    /// Consumed by frontier quality assignment and pivot selection (wired in B6).
-    #[expect(
-        dead_code,
-        reason = "wired into search dispatch in B6 config integration"
-    )]
+    /// Evaluates cluster centroids once per query to produce `cone_mask`.
+    /// Read at finalize time for observability; used for adaptive narrowing (future).
     cone_gate: Option<ConeGate>,
     /// Cluster-level cone mask: which clusters are inside the query cone.
     /// Produced once per query from `cone_gate.evaluate_centroids()`.
-    /// Consumed by pivot selection and frontier quality (wired in B6).
-    #[expect(
-        dead_code,
-        reason = "wired into search dispatch in B6 config integration"
-    )]
+    ///
+    /// In the current single-cluster architecture, `cone_mask` provides:
+    /// - Observability: selectivity and pruned cluster count in search metrics
+    /// - Readiness: the mask is pre-computed for multi-probe routing (future)
     cone_mask: ConeMask,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
@@ -749,6 +747,8 @@ struct SearchExecutionContext<'a, V: VectorStore> {
     binary_vectors: Option<&'a BinaryVectors>,
     pq_bound: Option<&'a PQBound>,
     landmark_index: Option<&'a LandmarkIndex>,
+    /// Node→cluster reverse map for cone angular gate. O(1) lookup per candidate.
+    node_cluster_map: &'a [ClusterId],
     query: QueryContext<'a>,
 }
 
@@ -767,6 +767,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
         binary_vectors: Option<&'a BinaryVectors>,
         pq_bound: Option<&'a PQBound>,
         landmark_index: Option<&'a LandmarkIndex>,
+        node_cluster_map: &'a [ClusterId],
         query: QueryContext<'a>,
     ) -> Self {
         Self {
@@ -775,6 +776,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
             binary_vectors,
             pq_bound,
             landmark_index,
+            node_cluster_map,
             query,
         }
     }
@@ -1207,6 +1209,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         vectors: &'a V,
         binary_vectors: Option<&'a BinaryVectors>,
         pq_bound: Option<&'a PQBound>,
+        landmark_index: Option<&'a LandmarkIndex>,
         query: &'a [f32],
         top_k: usize,
         rank_index: &'a RankIndex,
@@ -1246,7 +1249,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
                 vectors,
                 binary_vectors,
                 pq_bound,
-                None, // landmark_index — wired in B6 config integration
+                landmark_index,
+                rank_index.node_cluster_map(),
                 query_context,
             ),
             top_k,
@@ -1373,10 +1377,28 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             .landmark_index
             .map(|li| li.query_distances(self.execution.query.values));
 
+        // Record cone selectivity metrics (cluster-level, computed once per query).
+        let cone_selectivity = cone_mask.selectivity();
+        let cone_pruned = cone_mask
+            .total_evaluated()
+            .saturating_sub(cone_mask.admitted_count());
+        trace!(
+            phase = "cone_evaluation",
+            cone_selectivity,
+            cone_pruned,
+            cone_admitted = cone_mask.admitted_count(),
+            cone_total = cone_mask.total_evaluated(),
+            "cone angular gate evaluated cluster centroids"
+        );
+
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
-            metrics: DfrrSearchMetrics::default(),
+            metrics: DfrrSearchMetrics {
+                cone_pruned,
+                cone_selectivity,
+                ..DfrrSearchMetrics::default()
+            },
             bq1_policy,
             workspace,
             cone_gate,
@@ -1448,6 +1470,16 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
 impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
     /// Finalize plan into outward-facing search results.
     pub fn finalize(mut self) -> DfrrSearchResult {
+        // Record final cone gate state for observability.
+        if let Some(ref gate) = self.state.cone_gate {
+            trace!(
+                phase = "finalize",
+                cone_theta_max = gate.theta_max(),
+                cone_cos_theta_max = gate.cos_theta_max(),
+                cone_pruned = self.state.metrics.cone_pruned,
+                "cone gate final state"
+            );
+        }
         finalize_results(&mut self.state.best_results, self.top_k, self.state.metrics)
     }
 }
@@ -1469,6 +1501,7 @@ pub fn dfrr_search(
     dfrr_search_with_strategy(
         graph,
         vectors,
+        None,
         None,
         None,
         query,
@@ -1500,6 +1533,9 @@ pub fn dfrr_search(
         dfrr.pq_ub_evaluated = tracing::field::Empty,
         dfrr.pq_ub_skipped = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
+        dfrr.cone_pruned = tracing::field::Empty,
+        dfrr.landmark_pruned = tracing::field::Empty,
+        dfrr.cone_selectivity = tracing::field::Empty,
     )
 )]
 pub fn dfrr_search_with_strategy(
@@ -1507,6 +1543,7 @@ pub fn dfrr_search_with_strategy(
     vectors: &impl VectorStore,
     binary_vectors: Option<&BinaryVectors>,
     pq_bound: Option<&PQBound>,
+    landmark_index: Option<&LandmarkIndex>,
     query: &[f32],
     top_k: usize,
     rank_index: &RankIndex,
@@ -1526,6 +1563,7 @@ pub fn dfrr_search_with_strategy(
         vectors,
         binary_vectors,
         pq_bound,
+        landmark_index,
         query,
         top_k,
         rank_index,
@@ -1553,6 +1591,12 @@ pub fn dfrr_search_with_strategy(
     span.record("dfrr.pq_ub_evaluated", result.metrics.pq_ub_evaluated);
     span.record("dfrr.pq_ub_skipped", result.metrics.pq_ub_skipped);
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
+    span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
+    span.record("dfrr.landmark_pruned", result.metrics.landmark_pruned);
+    span.record(
+        "dfrr.cone_selectivity",
+        f64::from(result.metrics.cone_selectivity),
+    );
 
     Ok(result)
 }
@@ -1589,6 +1633,19 @@ fn search_level<V: VectorStore>(
         if !boundaries.is_empty() {
             frontier.set_boundaries(boundaries);
         }
+    }
+
+    // Cone mask diagnostic: check if the resolved query cluster is admitted.
+    // In single-cluster search, this validates that cone routing is consistent
+    // with cluster resolution. In multi-probe (future), this gates which
+    // clusters are worth probing.
+    if !state.cone_mask.is_admitted(query_cluster) {
+        trace!(
+            phase = "cone_warning",
+            level,
+            query_cluster = query_cluster.as_u32(),
+            "query cluster is NOT admitted by cone — cone may be too narrow"
+        );
     }
 
     // Seed frontier from pivots.
@@ -1842,6 +1899,18 @@ fn expand_batch_neighbors<V: VectorStore>(
                 );
                 continue;
             }
+
+            // Cone angular gate: skip candidates from non-admitted clusters.
+            // This is the cheapest gate (O(1) index + hashset), checked ABOVE BQ1
+            // and distance computation to avoid wasting compute on regions
+            // the cone has already eliminated.
+            if let Some(&cluster) = execution.node_cluster_map.get(neighbor.as_u32() as usize)
+                && !state.cone_mask.is_admitted(cluster)
+            {
+                state.metrics.cone_pruned += 1;
+                continue;
+            }
+
             let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
@@ -2836,6 +2905,7 @@ mod tests {
             &vectors,
             None,
             None,
+            None,
             &query,
             2,
             &rank_index,
@@ -2869,6 +2939,7 @@ mod tests {
         let plan = SearchPlanBuilder::new(
             &graph,
             &vectors,
+            None,
             None,
             None,
             &query,
@@ -3018,6 +3089,7 @@ mod tests {
             &graph,
             &vectors,
             Some(&binary_vectors),
+            None,
             None,
             &[1.0_f32, 1.0],
             4,
