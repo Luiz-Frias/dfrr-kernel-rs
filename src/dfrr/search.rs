@@ -1367,8 +1367,12 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         } else {
             None
         };
+        // Minimum cluster floor: ceil(total / 2). Never prune more than half.
+        let cluster_count = self.rank_index.cluster_count();
+        let min_admitted = cluster_count.div_ceil(2).max(1);
         let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
             gate.evaluate_centroids(self.rank_index.cluster_centroids())
+                .with_minimum_admitted(min_admitted)
         });
 
         // Build per-query landmark distances (once per query, O(k) dot products).
@@ -1448,6 +1452,17 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
                 &mut self.state,
             )?;
             self.state.metrics.levels_traversed += 1;
+
+            // Adaptive cone narrowing: after each level, observe which clusters
+            // produced the best results and narrow the cone to cover them + margin.
+            // Same pattern as BQ1 chirality: sample first, learn, then filter.
+            adapt_cone_from_results(
+                &mut self.state,
+                self.rank_index,
+                self.execution.node_cluster_map,
+                self.execution.query,
+            );
+
             runtime.advance_after_level();
         }
 
@@ -1599,6 +1614,67 @@ pub fn dfrr_search_with_strategy(
     );
 
     Ok(result)
+}
+
+/// Adaptive cone narrowing after a search level completes.
+///
+/// Observes which clusters produced the current best results, computes the
+/// angular similarity between the query direction and each producing cluster's
+/// centroid, then narrows the cone to cover those clusters + margin.
+///
+/// Same pattern as BQ1 chirality: first level runs with wide cone (π/2),
+/// subsequent levels use a tighter cone learned from evidence.
+fn adapt_cone_from_results(
+    state: &mut SearchState,
+    rank_index: &RankIndex,
+    node_cluster_map: &[ClusterId],
+    query: QueryContext<'_>,
+) {
+    let Some(ref mut gate) = state.cone_gate else {
+        return;
+    };
+
+    // Collect the clusters that produced top-K candidates.
+    let centroids = rank_index.cluster_centroids();
+    let mut cos_angles: Vec<f32> = Vec::new();
+
+    for candidate in state.best_results.candidate_views() {
+        let Some(&cluster) = node_cluster_map.get(candidate.node().as_u32() as usize) else {
+            continue;
+        };
+        let Some(centroid) = centroids.get(&cluster) else {
+            continue;
+        };
+
+        // cos(angle) = dot(query_unit, centroid_unit)
+        // = dot(query, centroid) / (||query|| * ||centroid||)
+        let centroid_norm_sq: f32 = centroid.iter().map(|x| x * x).sum();
+        if centroid_norm_sq <= f32::EPSILON || query.norm_sq <= f32::EPSILON {
+            continue;
+        }
+        let dot: f32 = query
+            .values
+            .iter()
+            .zip(centroid.iter())
+            .map(|(&q, &c)| q * c)
+            .sum();
+        let cos_angle = dot / (query.norm_sq.sqrt() * centroid_norm_sq.sqrt());
+        cos_angles.push(cos_angle);
+    }
+
+    if cos_angles.is_empty() {
+        return;
+    }
+
+    // Narrow the cone based on observed producing clusters.
+    gate.adapt_from_angular_spread(&cos_angles);
+
+    // Re-evaluate centroids with the narrowed cone + minimum floor.
+    let cluster_count = rank_index.cluster_count();
+    let min_admitted = cluster_count.div_ceil(2).max(1);
+    state.cone_mask = gate
+        .re_evaluate_centroids(centroids)
+        .with_minimum_admitted(min_admitted);
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.

@@ -56,9 +56,9 @@ impl Default for ConeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            initial_theta_max: std::f32::consts::FRAC_PI_4, // π/4
+            initial_theta_max: std::f32::consts::FRAC_PI_2, // π/2 (90°, permissive start)
             adaptive: true,
-            min_theta: std::f32::consts::FRAC_PI_8, // π/8
+            min_theta: std::f32::consts::FRAC_PI_8, // π/8 (floor for narrowing)
         }
     }
 }
@@ -129,6 +129,20 @@ impl ConeMask {
         {
             self.admitted.len() as f32 / self.total_evaluated as f32
         }
+    }
+
+    /// Enforce a minimum admitted cluster floor.
+    ///
+    /// If the cone admitted fewer than `min_clusters`, fall back to admitting
+    /// all clusters. This prevents aggressive angular cuts from eliminating
+    /// too much of the search space when cluster count is small.
+    #[must_use]
+    pub fn with_minimum_admitted(self, min_clusters: usize) -> Self {
+        if self.total_evaluated == 0 || self.admitted.len() >= min_clusters {
+            return self;
+        }
+        // Cone too narrow for current cluster count — admit all.
+        Self::admit_all()
     }
 
     /// Create a permissive mask that admits all clusters (used when cone is disabled).
@@ -338,15 +352,15 @@ mod tests {
     }
 
     #[test]
-    fn cone_admits_aligned_cluster_rejects_perpendicular() {
+    fn cone_admits_aligned_cluster_rejects_anti_aligned() {
         let query = [1.0, 0.0, 0.0];
-        let config = enabled_config();
+        let config = enabled_config(); // θ_max = π/2 (default)
         let gate = ConeGate::new(&query, &config).expect("valid gate");
 
         let centroids = make_centroids(&[
-            (0, &[1.0, 0.0, 0.0]), // aligned — inside
-            (1, &[0.0, 1.0, 0.0]), // perpendicular — outside (θ = π/2 > π/4)
-            (2, &[0.9, 0.1, 0.0]), // mostly aligned — inside
+            (0, &[1.0, 0.0, 0.0]),  // aligned — inside (θ = 0)
+            (1, &[-1.0, 0.0, 0.0]), // anti-aligned — outside (θ = π > π/2)
+            (2, &[0.9, 0.1, 0.0]),  // mostly aligned — inside
         ]);
 
         let mask = gate.evaluate_centroids(&centroids);
@@ -360,10 +374,10 @@ mod tests {
     #[test]
     fn cone_admits_within_angle_threshold() {
         let query = [1.0, 0.0, 0.0];
-        let config = enabled_config(); // θ_max = π/4
+        let config = enabled_config(); // θ_max = π/2
         let gate = ConeGate::new(&query, &config).expect("valid gate");
 
-        // 30 degrees off-axis — inside π/4 cone.
+        // 30 degrees off-axis — inside π/2 cone.
         let cos30 = std::f32::consts::FRAC_PI_6.cos();
         let sin30 = std::f32::consts::FRAC_PI_6.sin();
         let centroids = make_centroids(&[(0, &[cos30, sin30, 0.0])]);
@@ -466,11 +480,13 @@ mod tests {
         let query = [1.0, 0.0, 0.0];
         let gate = ConeGate::new(&query, &enabled_config()).expect("valid gate");
 
+        // With θ_max = π/2: perpendicular is on the boundary (cos=0 >= cos(π/2)=0),
+        // so we use anti-aligned vectors to get outside the cone.
         let centroids = make_centroids(&[
-            (0, &[1.0, 0.0, 0.0]), // inside
-            (1, &[0.0, 1.0, 0.0]), // outside
-            (2, &[0.0, 0.0, 1.0]), // outside
-            (3, &[0.8, 0.2, 0.0]), // inside
+            (0, &[1.0, 0.0, 0.0]),   // inside (aligned)
+            (1, &[-1.0, 0.0, 0.0]),  // outside (anti-aligned, θ = π)
+            (2, &[-0.5, -0.5, 0.0]), // outside (θ > π/2)
+            (3, &[0.8, 0.2, 0.0]),   // inside (mostly aligned)
         ]);
 
         let mask = gate.evaluate_centroids(&centroids);
