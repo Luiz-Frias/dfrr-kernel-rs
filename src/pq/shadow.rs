@@ -294,6 +294,32 @@ impl ShadowPQCollector {
     pub const fn is_enabled(&self) -> bool {
         self.config.enabled
     }
+
+    /// Extract the codebook and pre-encoded codes for [`PQBound`](crate::dfrr::ub::PQBound)
+    /// construction.
+    ///
+    /// **Consumes** the collector (by value). The `codes: Vec<u8>` is moved
+    /// (zero-copy ownership transfer). The observation ring buffer is dropped,
+    /// freeing ~260KB.
+    ///
+    /// Returns `(codebook, codes, n_vectors)`.
+    ///
+    /// # Usage
+    ///
+    /// Call at promotion time after [`report`](Self::report) has been extracted:
+    ///
+    /// ```ignore
+    /// let report = collector.report();
+    /// let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+    /// let pq_bound = PQBound::new(codebook, codes, n_vectors)?;
+    /// ```
+    #[must_use]
+    pub fn extract_for_pq_bound(self) -> (Arc<PQCodebook>, Vec<u8>, usize) {
+        let n_vectors = self.codes.len().checked_div(self.n_sub).unwrap_or(0);
+        // `self.observations` (Mutex<ObservationBuffer>) is dropped here,
+        // freeing the ring buffer allocation.
+        (self.codebook, self.codes, n_vectors)
+    }
 }
 
 /// Create a shadow observation from true and PQ distances.
