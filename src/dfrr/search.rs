@@ -1367,9 +1367,9 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         } else {
             None
         };
-        // Minimum cluster floor: ceil(total / 2). Never prune more than half.
+        // Minimum cluster floor: ceil(total * 3/4). Never prune more than 25%.
         let cluster_count = self.rank_index.cluster_count();
-        let min_admitted = cluster_count.div_ceil(2).max(1);
+        let min_admitted = (cluster_count * 3).div_ceil(4).max(1);
         let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
             gate.evaluate_centroids(self.rank_index.cluster_centroids())
                 .with_minimum_admitted(min_admitted)
@@ -1669,9 +1669,9 @@ fn adapt_cone_from_results(
     // Narrow the cone based on observed producing clusters.
     gate.adapt_from_angular_spread(&cos_angles);
 
-    // Re-evaluate centroids with the narrowed cone + minimum floor.
+    // Re-evaluate centroids with the narrowed cone + minimum floor (75%).
     let cluster_count = rank_index.cluster_count();
-    let min_admitted = cluster_count.div_ceil(2).max(1);
+    let min_admitted = (cluster_count * 3).div_ceil(4).max(1);
     state.cone_mask = gate
         .re_evaluate_centroids(centroids)
         .with_minimum_admitted(min_admitted);
