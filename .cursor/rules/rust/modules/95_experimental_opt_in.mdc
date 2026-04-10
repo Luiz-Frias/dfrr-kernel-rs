@@ -5,6 +5,7 @@ alwaysApply: false
 # Experimental / Research Patterns (Opt-In Only)
 
 **Use only when a pack or file explicitly opts in.** These are exploratory, unstable, or research-grade ideas.
+Default stance for non-opted-in work is stable Rust + conservative patterns.
 
 **Project note**: We actively use nightly toolchains in this repo. Experimental patterns are **opt-in** but **encouraged** when aligned with ROI and an explicit hypothesis.
 See `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc` for gating and post-op logging.
@@ -94,8 +95,17 @@ See `.cursor/rules/rust/modules/05_toolchain_and_nightly_governance.mdc` for gat
 - Time-predictable / WCET-analyzable Rust research
 - AI/TinyML deployment patterns beyond established practice
 
+## SIMD Experimental Notes (2026 Direction)
+- Portable SIMD (`std::simd`) is treated as nightly-only and opt-in in this repo policy.
+- In library crates, gate SIMD with Cargo features/cfgs and keep scalar fallback parity as the default behavior.
+- Prefer explicit multiversion runtime dispatch today (target-feature gated kernels + runtime selection); treat effect-based polymorphism direction as research until stabilized.
+- AVX-512 masking/predication can reduce branch pressure but may not improve throughput on all hosts (frequency/downclock trade-offs); benchmark against AVX2/scalar before defaulting.
+- Use detect-once-dispatch-forever for runtime kernel selection; avoid repeated feature checks in hot paths.
+- Avoid blanket `#[inline(always)]` with `#[target_feature]` kernels unless benchmark evidence justifies it.
+
 ## Quick checklist
 - Experimental patterns are explicitly opted in by a pack or file
 - Risks and instability are documented before adoption
 - Tests or proofs exist for any unsafe or performance-critical usage
 - Post-op analysis note recorded (see governance module)
+- SIMD experiments remain nightly + gated, with scalar fallback and measurement-backed lane/target decisions

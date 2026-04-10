@@ -20,6 +20,7 @@ alwaysApply: false
 - **Type-driven design**:
   - Make invalid states unrepresentable.
   - Prefer enums for sum types / mutually exclusive states.
+- **Prefer compile-time workflow guarantees for multi-stage pipelines** (for example `index -> search -> rerank`) when they reduce runtime-invalid transitions.
 - **Sealed traits** when you need to prevent downstream implementations and keep APIs stable.
 - **Type-state programming** for compile-time verified state machines.
 - **Trait composition over inheritance-like patterns**: build behavior from multiple bounds.
@@ -37,6 +38,7 @@ alwaysApply: false
 - **GATs** for lending-style APIs and advanced iterator patterns.
 - **Const generics** for compile-time sized containers and specialization by constants.
 - **Auto/marker traits** (`Send`, `Sync`, custom markers) to encode properties.
+- **Profile-first advanced typing policy**: adopt GAT/lending internals only after profiling shows a material bottleneck, and keep public APIs readability-first.
 
 ## Experimental (opt-in only)
 - See `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` (Types & traits)

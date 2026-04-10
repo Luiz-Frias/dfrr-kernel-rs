@@ -16,6 +16,9 @@ alwaysApply: false
   - Emit clear compile errors.
   - Cover error cases in tests.
 - **Avoid compile-time bloat**: don’t generate huge expansions without strong justification.
+- **`cfg` and feature gates must keep SIMD policy explicit**:
+  - `portable_simd` paths are nightly-only and must be behind Cargo features in library crates.
+  - Keep scalar fallbacks compiled and testable when SIMD features are disabled.
 
 ## SHOULD
 - Use `macro_rules!` for small, repetitive patterns.
@@ -24,12 +27,16 @@ alwaysApply: false
 - Use `trybuild` to snapshot/validate proc-macro error messages and expansion behavior.
 - Use `#[cfg]` / feature flags to keep optional functionality isolated.
 - Use `#[cfg]` on **individual `asm!` blocks** when you need fine-grained, per-target assembly.
+- Keep runtime dispatch separate from macro expansion logic: detect once, cache selection, then call through stable function boundaries.
+- Avoid emitting `#[inline(always)]` on `#[target_feature]` functions by default; require measured proof for any exception.
 
 ## Anti-patterns to avoid
 - Replacing normal functions with macros “for style”
 - Deep macro recursion / token-tree munching when simpler APIs work
 - Intentionally breaking hygiene
 - Generating massive code that hurts compile times and binary size
+- Macro-generated per-call CPU feature detection in hot paths
+- Blanket `#[inline(always)]` on multiversion or `#[target_feature]` kernels
 
 ## MAY (Advanced)
 - Token-tree munching for structured input parsing (only when necessary)
@@ -51,3 +58,4 @@ alwaysApply: false
 - Proc macros live in a dedicated crate and have `trybuild` tests
 - `$crate` and hygiene rules are applied correctly
 - `cfg` and feature flags isolate optional code paths
+- SIMD codegen keeps nightly paths feature-gated and scalar fallbacks available

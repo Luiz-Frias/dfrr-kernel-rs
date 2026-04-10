@@ -1,6 +1,6 @@
 //! Typed DFRR errors.
 
-use crate::types::{NodeId, NodeIdError};
+use crate::types::{NodeId, NodeIdError, SegmentIdError};
 use semantic_code_shared::{ErrorClass, ErrorCode, ErrorEnvelope};
 use semantic_code_vector::QuantizationError;
 use std::io;
@@ -495,6 +495,9 @@ pub enum VectorStoreError {
     /// Node id conversion or range conversion failed.
     #[error("invalid node id: {0}")]
     NodeId(#[from] NodeIdError),
+    /// Segment id conversion or range conversion failed.
+    #[error("invalid segment id: {0}")]
+    SegmentId(#[from] SegmentIdError),
     /// Node index is outside the vector store range.
     #[error("invalid node index {node}; vector_count {vector_count}")]
     InvalidNodeIndex {
@@ -539,6 +542,42 @@ pub enum VectorStoreError {
         /// Vector dimension involved.
         dimension: usize,
     },
+    /// Segment count conversion overflow.
+    #[error("segment count conversion overflow for {value}")]
+    SegmentCountConversionOverflow {
+        /// Raw count value.
+        value: usize,
+    },
+    /// Segment-address table length does not match the logical node count.
+    #[error("segment address count mismatch: expected {expected}, found {found}")]
+    SegmentAddressCountMismatch {
+        /// Expected address count.
+        expected: usize,
+        /// Observed address count.
+        found: usize,
+    },
+    /// A node points outside the declared segment row range.
+    #[error(
+        "segment address out of bounds for node={node}, segment_id={segment_id}, row_offset={row_offset}, segment_rows={segment_rows}"
+    )]
+    SegmentAddressOutOfBounds {
+        /// Logical node id.
+        node: u32,
+        /// Segment id referenced by the node.
+        segment_id: u32,
+        /// Row offset inside the segment.
+        row_offset: u32,
+        /// Total row count declared for the segment.
+        segment_rows: u32,
+    },
+    /// Segment metadata violates the declared storage geometry.
+    #[error("invalid segment layout for segment_id={segment_id}: {reason}")]
+    InvalidSegmentLayout {
+        /// Segment id.
+        segment_id: u32,
+        /// Human-readable reason.
+        reason: &'static str,
+    },
     /// Quantization backend error.
     #[error("vector quantization failed: {0}")]
     Quantization(#[from] QuantizationError),
@@ -546,6 +585,22 @@ pub enum VectorStoreError {
     #[error("vector store backend does not support operation: {operation}")]
     UnsupportedBackend {
         /// Operation that is not supported.
+        operation: &'static str,
+    },
+    /// Mmap payload does not satisfy alignment or length requirements for f32 reinterpretation.
+    #[error("mmap alignment error: {kind} (got={got}, required={required})")]
+    MmapAlignment {
+        /// Short description of the alignment violation kind.
+        kind: &'static str,
+        /// Observed numeric value (byte length, address, or 0 when not applicable).
+        got: usize,
+        /// Required alignment or size constraint (0 when not applicable).
+        required: usize,
+    },
+    /// Attempted mutation on a read-only memory-mapped vector store.
+    #[error("vector store backend is read-only (mmap): {operation}")]
+    ReadOnlyBackend {
+        /// Operation that requires mutation.
         operation: &'static str,
     },
 }
@@ -769,6 +824,12 @@ pub enum IndexStateError {
     /// or promotion has already completed.
     #[error("index promotion is currently in-flight or already completed")]
     QueryDuringTransition,
+    /// Shadow PQ initialization failed (codebook training or encoding).
+    #[error("shadow PQ initialization failed: {reason}")]
+    ShadowPQInit {
+        /// Failure description.
+        reason: String,
+    },
 }
 
 impl GraphError {
@@ -1367,13 +1428,17 @@ impl From<VectorStoreError> for ErrorEnvelope {
             VectorStoreError::NodeId(inner) => {
                 envelope = envelope.with_metadata("node_id_error", inner.to_string());
             },
+            VectorStoreError::SegmentId(inner) => {
+                envelope = envelope.with_metadata("segment_id_error", inner.to_string());
+            },
             VectorStoreError::InvalidNodeIndex { node, vector_count } => {
                 envelope = envelope
                     .with_metadata("node", node.to_string())
                     .with_metadata("vector_count", vector_count.to_string());
             },
             VectorStoreError::VectorCountConversionOverflow { value }
-            | VectorStoreError::DimensionConversionOverflow { value } => {
+            | VectorStoreError::DimensionConversionOverflow { value }
+            | VectorStoreError::SegmentCountConversionOverflow { value } => {
                 envelope = envelope.with_metadata("value", value.to_string());
             },
             VectorStoreError::CapacityOverflow { vectors, dimension } => {
@@ -1381,7 +1446,8 @@ impl From<VectorStoreError> for ErrorEnvelope {
                     .with_metadata("vectors", vectors.to_string())
                     .with_metadata("dimension", dimension.to_string());
             },
-            VectorStoreError::VectorLengthMismatch { expected, found } => {
+            VectorStoreError::VectorLengthMismatch { expected, found }
+            | VectorStoreError::SegmentAddressCountMismatch { expected, found } => {
                 envelope = envelope
                     .with_metadata("expected", expected.to_string())
                     .with_metadata("found", found.to_string());
@@ -1391,11 +1457,39 @@ impl From<VectorStoreError> for ErrorEnvelope {
                     .with_metadata("node", node.to_string())
                     .with_metadata("dimension", dimension.to_string());
             },
+            VectorStoreError::SegmentAddressOutOfBounds {
+                node,
+                segment_id,
+                row_offset,
+                segment_rows,
+            } => {
+                envelope = envelope
+                    .with_metadata("node", node.to_string())
+                    .with_metadata("segment_id", segment_id.to_string())
+                    .with_metadata("row_offset", row_offset.to_string())
+                    .with_metadata("segment_rows", segment_rows.to_string());
+            },
+            VectorStoreError::InvalidSegmentLayout { segment_id, reason } => {
+                envelope = envelope
+                    .with_metadata("segment_id", segment_id.to_string())
+                    .with_metadata("reason", (*reason).to_string());
+            },
             VectorStoreError::Quantization(inner) => {
                 envelope = envelope.with_metadata("quantization_error", inner.to_string());
             },
-            VectorStoreError::UnsupportedBackend { operation, .. } => {
+            VectorStoreError::UnsupportedBackend { operation, .. }
+            | VectorStoreError::ReadOnlyBackend { operation } => {
                 envelope = envelope.with_metadata("operation", operation.to_string());
+            },
+            VectorStoreError::MmapAlignment {
+                kind,
+                got,
+                required,
+            } => {
+                envelope = envelope
+                    .with_metadata("kind", (*kind).to_string())
+                    .with_metadata("got", got.to_string())
+                    .with_metadata("required", required.to_string());
             },
         }
         envelope
@@ -1459,6 +1553,47 @@ impl From<IndexStateError> for ErrorEnvelope {
                 ErrorClass::Retriable,
             )
             .with_metadata("action", "retry_after_transition_completes"),
+            IndexStateError::ShadowPQInit { reason } => Self::unexpected(
+                ErrorCode::new("dfrr", "shadow_pq_init_failed"),
+                format!("shadow PQ initialization failed: {reason}"),
+                ErrorClass::NonRetriable,
+            ),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PQ errors → ErrorEnvelope
+// ---------------------------------------------------------------------------
+
+impl From<crate::pq::error::PQError> for ErrorEnvelope {
+    fn from(error: crate::pq::error::PQError) -> Self {
+        use crate::pq::error::PQError;
+
+        let code = match &error {
+            PQError::DimensionMismatch { .. } => ErrorCode::new("pq", "dimension_mismatch"),
+            PQError::ConfigDimensionMismatch { .. } => {
+                ErrorCode::new("pq", "config_dimension_mismatch")
+            },
+            PQError::InsufficientTrainingData { .. } => {
+                ErrorCode::new("pq", "insufficient_training_data")
+            },
+            PQError::InvalidConfig { .. } => ErrorCode::new("pq", "invalid_config"),
+            PQError::TrainingFailed { .. } => ErrorCode::new("pq", "training_failed"),
+            PQError::InvalidCodebookLayout { .. } => {
+                ErrorCode::new("pq", "invalid_codebook_layout")
+            },
+            PQError::CodebookDimensionMismatch { .. } => {
+                ErrorCode::new("pq", "codebook_dimension_mismatch")
+            },
+            PQError::CodeLengthMismatch { .. } => ErrorCode::new("pq", "code_length_mismatch"),
+            PQError::DistanceTableLengthMismatch { .. } => {
+                ErrorCode::new("pq", "distance_table_length_mismatch")
+            },
+            PQError::InvalidCodeValue { .. } => ErrorCode::new("pq", "invalid_code_value"),
+            PQError::VectorStoreAccess { .. } => ErrorCode::new("pq", "vector_store_access"),
+        };
+
+        Self::unexpected(code, error.to_string(), ErrorClass::NonRetriable)
     }
 }

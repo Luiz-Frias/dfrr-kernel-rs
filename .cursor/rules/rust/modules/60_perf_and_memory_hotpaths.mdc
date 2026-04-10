@@ -46,7 +46,7 @@ alwaysApply: false
 - Unbounded caches/queues without backpressure/eviction
 
 ## MAY (Advanced, gated by measurement + tests)
-- **SIMD** (`portable_simd` or carefully chosen intrinsics)
+- **SIMD** (`portable_simd` nightly or carefully chosen intrinsics), with feature gating and scalar fallback parity
 - **Unsafe for performance**:
   - Only to remove proven overhead (bounds checks, layout guarantees), with a documented safety proof.
   - Wrap in a safe API.
@@ -235,3 +235,31 @@ Production hot paths: PGO, optionally BOLT for critical binaries
 - Contention and unbounded growth are avoided with caps/limits
 - `unsafe`/SIMD/pooling only after measurements + tests
 - Zero-copy / buffer reuse / small-string patterns considered where appropriate
+
+## SIMD Appendix (Portable + Dispatch)
+
+### MUST
+- Treat `std::simd` (`portable_simd`) as nightly-only: gate with `cfg` + Cargo features, especially in library crates.
+- Keep scalar fallback behavior-equivalent and enabled by default in libraries; SIMD remains opt-in.
+- Handle tails with mask-based loads/stores or a scalar remainder loop; never read past bounds.
+- Benchmark lane widths per target (`x4`/`x8`/`x16`) instead of assuming wider vectors always win.
+- Treat gather/scatter as high-latency paths; prefer contiguous layouts and sequential loads/stores when possible.
+- For scatter writes, define overlap behavior explicitly:
+  - Preferred: prove/store non-overlapping indices.
+  - If overlap can occur, route through a deterministic conflict-resolution path before/around SIMD writes.
+- Use detect-once-dispatch-forever for ISA selection (cache kernel pointer/function once; no per-call probing).
+- Avoid `#[inline(always)]` on `#[target_feature]` kernels by default; only allow with measured wins and parity tests.
+
+### SHOULD
+- Keep SIMD kernels small and branch-light; prefer masks over per-lane branching in hot loops.
+- Document dispatch order near the call site (example: AVX2 -> SSE4.2 -> scalar).
+- Benchmark dispatch overhead separately from kernel body throughput.
+
+### Quick checklist (SIMD)
+- `portable_simd` usage is nightly + feature-gated; scalar fallback is default for library builds
+- `portable_simd` path has scalar parity tests
+- Tail lengths `0..LANES-1` are covered
+- Lane choice is benchmark-backed on target CPUs
+- Gather/scatter usage is justified by measured wins and overlap semantics are explicit
+- Runtime dispatch is detect-once-dispatch-forever with deterministic scalar fallback
+- No blanket `#[inline(always)]` on `#[target_feature]` kernels without evidence

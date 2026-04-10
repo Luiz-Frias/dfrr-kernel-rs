@@ -905,6 +905,21 @@ impl RankIndex {
             .ok_or(RankIndexError::UnknownCluster { cluster_id })
     }
 
+    /// Deterministic cluster-to-node groups in ascending `ClusterId` order.
+    #[must_use]
+    pub fn cluster_node_groups(&self) -> Vec<(ClusterId, Vec<NodeId>)> {
+        self.clusters
+            .iter()
+            .map(|(&cluster_id, distribution)| {
+                let mut nodes = Vec::with_capacity(distribution.total_nodes);
+                for tied_nodes in distribution.distances.values() {
+                    nodes.extend(tied_nodes.iter().copied());
+                }
+                (cluster_id, nodes)
+            })
+            .collect()
+    }
+
     /// Returns `true` if the index contains no clusters.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1400,6 +1415,19 @@ mod tests {
         assert_eq!(index.nodes_in_cluster(make_cluster(0)).unwrap(), 4);
         assert_eq!(index.nodes_in_cluster(make_cluster(1)).unwrap(), 3);
         assert!(index.nodes_in_cluster(make_cluster(99)).is_err());
+        assert_eq!(
+            index.cluster_node_groups(),
+            vec![
+                (
+                    make_cluster(0),
+                    vec![make_node(0), make_node(1), make_node(2), make_node(3)]
+                ),
+                (
+                    make_cluster(1),
+                    vec![make_node(4), make_node(5), make_node(6)]
+                ),
+            ]
+        );
     }
 
     // P05.M1.08 — serialization roundtrip

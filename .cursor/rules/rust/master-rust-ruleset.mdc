@@ -21,6 +21,7 @@ This file is the entrypoint index.
 - `.cursor/rules/rust/packs/pack_rust_llm_inference_embeddings_onnx.mdc`
 - `.cursor/rules/rust/packs/pack_rust_cli_tui_shell.mdc`
 - `.cursor/rules/rust/packs/pack_rust_desktop_tauri_shell.mdc`
+- `.cursor/rules/rust/packs/pack_rust_simd_patterns.mdc` *(NEW: nightly SIMD profile)*
 
 ## Modules (policy capsules)
 - `.cursor/rules/rust/modules/00_rust_core_guardrails.mdc`
@@ -44,6 +45,9 @@ This file is the entrypoint index.
 - `.cursor/rules/rust/modules/80_ffi_and_interop.mdc`
 - `.cursor/rules/rust/modules/90_embedded_no_std.mdc`
 - `.cursor/rules/rust/modules/95_experimental_opt_in.mdc` *(NEW: consolidated experimental annex)*
+- `.cursor/rules/rust/modules/0100_simd_portable_core_and_memory.mdc` *(NEW: portable SIMD + memory patterns)*
+- `.cursor/rules/rust/modules/0105_simd_dispatch_intrinsics_and_target_features.mdc` *(NEW: dispatch + target feature policy)*
+- `.cursor/rules/rust/modules/0110_simd_validation_benchmarking_and_stability.mdc` *(NEW: SIMD validation + stability policy)*
 
 ## Experimental / research patterns
 Experimental content lives in a separate opt-in module:

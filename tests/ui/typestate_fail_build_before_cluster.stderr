@@ -4,5 +4,4 @@ error[E0599]: no method named `build` found for struct `semantic_code_dfrr_hnsw:
 7 |     let _ = builder.build();
   |                     ^^^^^ method not found in `semantic_code_dfrr_hnsw::dfrr::search::SearchPlanBuilder<'a, V, semantic_code_dfrr_hnsw::dfrr::search::QueryClusterUnset, semantic_code_dfrr_hnsw::dfrr::search::BeamWidthSet>`
   |
-  = note: the method was found for
-          - `semantic_code_dfrr_hnsw::dfrr::search::SearchPlanBuilder<'a, V, semantic_code_dfrr_hnsw::dfrr::search::QueryClusterSet, semantic_code_dfrr_hnsw::dfrr::search::BeamWidthSet>`
+  = note: the method was found for `semantic_code_dfrr_hnsw::dfrr::search::SearchPlanBuilder<'a, V, semantic_code_dfrr_hnsw::dfrr::search::QueryClusterSet, semantic_code_dfrr_hnsw::dfrr::search::BeamWidthSet>`

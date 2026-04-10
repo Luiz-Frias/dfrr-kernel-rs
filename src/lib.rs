@@ -12,7 +12,7 @@
 //! boundaries first. Search/build/snapshot algorithms are added in later
 //! milestones.
 
-#![feature(const_trait_impl, once_cell_try, type_alias_impl_trait)]
+#![feature(const_trait_impl, type_alias_impl_trait)]
 
 /// Safe wrappers over Apple Accelerate BLAS primitives for distance computation.
 mod accelerate;
@@ -33,6 +33,8 @@ pub mod index_state;
 pub mod kernel;
 /// Safe read-only mmap wrapper for snapshot loading.
 pub mod mmap;
+/// Product Quantization shadow instrumentation (Phase 08).
+pub mod pq;
 /// Reverse Cuthill-McKee graph reordering for cache-friendly traversal.
 pub mod reorder;
 /// Baseline search API for phase 04.
@@ -45,7 +47,14 @@ pub mod types;
 pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
-pub use config::{ClusterCount, ClusteringConfig, DfrrConfig, EfSearch, QueryRankStrategyKind};
+pub use config::{
+    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch,
+    QueryRankStrategyKind,
+};
+pub use dfrr::batch::{
+    SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
+    bounded_batch_channel, score_segment_batches,
+};
 pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
     build_clustered_rank_index_with_resolution, build_stride_centroids,
@@ -69,6 +78,11 @@ pub use graph::{FlatGraph, LevelGraph};
 pub use index_state::{FlatCosineIndex, IndexState, PromoteConfig};
 pub use kernel::{DfrrKernel, DfrrKernelConfig};
 pub use mmap::{MmapBytes, MmapGraph};
+pub use pq::codebook::PQCodebook;
+pub use pq::config::{PQConfig, ShadowPQConfig};
+pub use pq::error::PQError;
+pub use pq::report::{PQ_REPORT_FILE_NAME, PQDecision, PQReportPersistError, PQTightnessReport};
+pub use pq::shadow::ShadowPQCollector;
 pub use reorder::reorder_graph;
 pub use search::{
     DfrrSearchConfig, SearchMode, SearchPolicy, SearchPolicyPreset, SearchResult,
@@ -81,10 +95,12 @@ pub use snapshot::{
     DFRR_SNAPSHOT_VERSION, GRAPH_FILE_NAME, MANIFEST_FILE_NAME, SnapshotFiles, SnapshotManifest,
     VECTORS_FILE_NAME, write_f32_snapshot, write_quantized_snapshot,
 };
-pub use types::{NodeId, NodeIdError};
+pub use types::{NodeId, NodeIdError, SegmentId, SegmentIdError};
 pub use vectors::{
-    BinaryVectors, Float32Vectors, QuantizedVectors, StoredVectorSlice, VectorStore,
-    VectorStoreFormat, VectorStoreMetadata, quantize_query_to_binary,
+    BinaryVectors, Float32SegmentLayout, Float32Vectors, LegacyContiguousVectorStore,
+    NodeVectorAddress, QuantizedVectors, SegmentedFloat32Manifest, SegmentedFloatVectors,
+    StoredVectorSlice, VectorStore, VectorStoreFormat, VectorStoreMetadata,
+    quantize_query_to_binary,
 };
 
 /// Returns the `dfrr_hnsw` crate version.

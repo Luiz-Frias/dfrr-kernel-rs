@@ -9,6 +9,12 @@ default_install_hook_types:
   - pre-commit
   - pre-push
   - commit-msg
+  - post-commit
+  - post-checkout
+  - post-merge
+  - post-rewrite
+  - pre-rebase
+  - pre-merge-commit
 default_stages:
   - pre-commit
 fail_fast: true
@@ -26,7 +32,7 @@ repos:
   # SECURITY & SECRETS
   # ===========================================================================
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.0
+    rev: v8.30.1
     hooks:
       - id: gitleaks
         name: gitleaks (secrets scan)
@@ -42,7 +48,7 @@ repos:
         files: secrets/.*\.(yaml|yml|json|env)$|\.env\.(prod|production|staging)$
 
   - repo: https://github.com/returntocorp/semgrep
-    rev: v1.150.0
+    rev: v1.157.0
     hooks:
       - id: semgrep
         name: semgrep (policy)
@@ -264,7 +270,7 @@ repos:
         exclude: ^(charts/|templates/|\.github/workflows/|.cursor/|.devcontainer/)
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: 0.36.1
+    rev: 0.37.1
     hooks:
       - id: check-github-workflows
       - id: check-github-actions
@@ -275,7 +281,7 @@ repos:
       - id: check-bitbucket-pipelines
 
   - repo: https://github.com/rhysd/actionlint
-    rev: v1.7.10
+    rev: v1.7.12
     hooks:
       - id: actionlint
         stages: [pre-commit]
@@ -284,7 +290,7 @@ repos:
   # COMMITS
   # ===========================================================================
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: v4.13.0
+    rev: v4.13.9
     hooks:
       - id: commitizen
         stages: [commit-msg]
@@ -294,3 +300,141 @@ repos:
     hooks:
       - id: gitlint
         stages: [commit-msg]
+
+  # =============================================================================
+  # GRAPHITE + LINEAR COORDINATION HOOKS
+  # =============================================================================
+  # Automation layer for Linear ↔ Graphite ↔ GitHub coordination.
+  # Branch naming convention: luizf35/for-<N>-<slug> (Linear auto-generated)
+  #
+  # Hook stages beyond pre-commit/pre-push:
+  #   post-commit      → auto-create PR + update Linear status on FOR-* branches
+  #   post-checkout    → display Linear issue context on branch switch
+  #   post-merge       → sync Graphite stacks after merge to trunk
+  #   post-rewrite     → restack Graphite branches after rebase/amend
+  #   pre-rebase       → warn if rebasing a branch with open PRs
+  #   pre-merge-commit → guard against direct merges to trunk
+  #
+  # Required env var for Linear status updates:
+  #   PC_LINEAR_API_KEY — Personal API key from linear.app/settings/api
+  # =============================================================================
+  - repo: local
+    hooks:
+      # ── Post-commit: auto-create PR for Linear branches ─────────────
+      # On first commit to a FOR-* branch, creates a published PR via Graphite.
+      # Idempotent: skips if PR already exists. Silent on non-Linear branches.
+      - id: auto-create-pr
+        name: auto-create-pr
+        language: system
+        entry: bash -c '
+          branch=$(git branch --show-current 2>/dev/null || true);
+          if [ -z "$branch" ]; then exit 0; fi;
+          if [[ "$branch" =~ ^luizf35/for-[0-9]+ ]]; then
+            if command -v gt >/dev/null 2>&1; then
+              has_pr=$(gt log 2>/dev/null | grep -c "PR [#]" || true);
+              if [ "$has_pr" -eq 0 ]; then
+                gt submit --publish --no-edit --no-interactive --quiet 2>/dev/null || true;
+              fi;
+            fi;
+          fi'
+        stages: [post-commit]
+        always_run: true
+        verbose: false
+
+      # ── Post-commit: update Linear issue to "In Review" ─────────────
+      # After PR exists on a FOR-* branch, moves the Linear issue to
+      # "In Review" status. Uses Linear GraphQL API via curl.
+      # Requires PC_LINEAR_API_KEY env var. Silent if missing or on error.
+      - id: linear-status-in-review
+        name: linear-status-in-review
+        language: system
+        entry: scripts/linear-status-update.sh --state "In Review"
+        stages: [post-commit]
+        always_run: true
+        verbose: false
+
+      # ── Post-checkout: display Linear issue context ─────────────────
+      # When switching to a FOR-* branch, prints the Linear issue URL.
+      # Helps maintain context awareness during branch hopping.
+      - id: linear-context
+        name: linear-context
+        language: system
+        entry: bash -c '
+          prev_ref="$1"; new_ref="$2"; branch_flag="$3";
+          if [ "$branch_flag" != "1" ]; then exit 0; fi;
+          branch=$(git branch --show-current 2>/dev/null || true);
+          if [ -z "$branch" ]; then exit 0; fi;
+          if [[ "$branch" =~ for-([0-9]+) ]]; then
+            issue_num="${BASH_REMATCH[1]}";
+            echo "";
+            printf "  Linear -> linear.app/form-fxn/issue/FOR-%s\n" "$issue_num";
+            echo "";
+          fi' --
+        stages: [post-checkout]
+        always_run: true
+        verbose: true
+
+      # ── Post-merge: sync Graphite stacks ────────────────────────────
+      # After a merge completes (e.g., pulling trunk), syncs all Graphite
+      # stacks and prunes merged branches. Keeps local state clean.
+      - id: post-merge-sync
+        name: post-merge-sync
+        language: system
+        entry: bash -c '
+          if command -v gt >/dev/null 2>&1; then
+            gt repo sync --no-interactive --quiet 2>/dev/null || true;
+          fi'
+        stages: [post-merge]
+        always_run: true
+        verbose: false
+
+      # ── Post-rewrite: restack after rebase/amend ────────────────────
+      # After a rebase or amend, restacks all Graphite branches in the
+      # current stack so child branches stay up to date.
+      - id: post-rewrite-restack
+        name: post-rewrite-restack
+        language: system
+        entry: bash -c '
+          rewrite_type="$1";
+          if command -v gt >/dev/null 2>&1; then
+            gt stack restack --no-interactive --quiet 2>/dev/null || true;
+          fi' --
+        stages: [post-rewrite]
+        always_run: true
+        verbose: false
+
+      # ── Pre-rebase: warn about open PRs ─────────────────────────────
+      # Before rebasing, checks if the current branch has an open PR.
+      # Warns but does NOT block — interactive rebases on stacked PRs
+      # are a normal Graphite workflow.
+      - id: pre-rebase-pr-warn
+        name: pre-rebase-pr-warn
+        language: system
+        entry: >-
+          bash -c 'branch=$(git branch --show-current 2>/dev/null || true);
+          if [ -z "$branch" ]; then exit 0; fi;
+          if command -v gh >/dev/null 2>&1; then
+          has_pr=$(gh pr list --head "$branch" --json number --jq length 2>/dev/null || echo "0");
+          if [ "$has_pr" -gt 0 ]; then
+          echo ""; echo "  [pre-rebase] Branch $branch has open PR(s). Force-push after rebase.";
+          echo "  Run gt stack submit after rebase to update."; echo "";
+          fi; fi'
+        stages: [pre-rebase]
+        always_run: true
+        verbose: true
+
+      # ── Pre-merge-commit: guard trunk from direct merges ────────────
+      # Blocks direct merge commits to main/master. All merges should go
+      # through Graphite submit → GitHub PR → merge. Prevents accidental
+      # `git merge feature` on trunk.
+      - id: guard-trunk-merge
+        name: guard-trunk-merge
+        language: system
+        entry: >-
+          bash -c 'branch=$(git branch --show-current 2>/dev/null || true);
+          if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
+          echo ""; echo "  [guard] Direct merge to $branch blocked. Use gt submit + GitHub PR.";
+          echo ""; exit 1; fi'
+        stages: [pre-merge-commit]
+        always_run: true
+        verbose: true
