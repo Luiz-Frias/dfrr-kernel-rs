@@ -78,7 +78,7 @@ pub struct LandmarkConfig {
 impl Default for LandmarkConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             n_landmarks: 20,
         }
     }

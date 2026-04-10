@@ -55,7 +55,7 @@ pub struct ConeConfig {
 impl Default for ConeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             initial_theta_max: std::f32::consts::FRAC_PI_4, // π/4
             adaptive: true,
             min_theta: std::f32::consts::FRAC_PI_8, // π/8
@@ -437,7 +437,11 @@ mod tests {
     #[test]
     fn disabled_config_returns_none() {
         let query = [1.0, 0.0, 0.0];
-        assert!(ConeGate::new(&query, &ConeConfig::default()).is_none());
+        let disabled = ConeConfig {
+            enabled: false,
+            ..ConeConfig::default()
+        };
+        assert!(ConeGate::new(&query, &disabled).is_none());
     }
 
     #[test]
