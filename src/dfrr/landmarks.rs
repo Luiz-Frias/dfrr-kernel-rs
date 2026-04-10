@@ -259,6 +259,27 @@ impl LandmarkIndex {
         max_lb
     }
 
+    /// Check whether a candidate is provably worse than the current threshold.
+    ///
+    /// Converts the cosine-distance threshold to angular space (one `acos` call),
+    /// then compares against the angular LB. This keeps the landmark module
+    /// entirely in angular space while the search pipeline stays in cosine space.
+    ///
+    /// Returns `true` if the candidate is provably worse (can be skipped).
+    #[inline]
+    #[must_use]
+    pub fn is_provably_worse(
+        &self,
+        node: NodeId,
+        query_dists: &QueryLandmarkDistances,
+        cosine_threshold: f32,
+    ) -> bool {
+        let lb = self.lower_bound(node, query_dists);
+        // Convert cosine threshold → angular threshold (same acos as angular_dist_from_norms).
+        let angular_threshold = (1.0 - cosine_threshold).clamp(-1.0, 1.0).acos();
+        lb > angular_threshold
+    }
+
     /// Number of landmarks.
     #[must_use]
     pub const fn n_landmarks(&self) -> usize {
