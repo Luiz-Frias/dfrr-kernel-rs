@@ -639,6 +639,18 @@ const RANK_INDEX_FILE_NAME: &str = "rank_index.json";
 /// JSON file for the node-to-ID mapping.
 const NODE_MAPPING_FILE_NAME: &str = "node_to_id.json";
 
+/// Binary file for PQ codes (raw u8 centroid indices).
+const PQ_CODES_FILE_NAME: &str = "pq_codes.bin";
+
+/// JSON file for the PQ codebook (trained centroids).
+const PQ_CODEBOOK_FILE_NAME: &str = "pq_codebook.json";
+
+/// Binary file for landmark distances (LE f32).
+const LANDMARK_DISTANCES_FILE_NAME: &str = "landmarks.bin";
+
+/// Binary file for landmark reference vectors (LE f32).
+const LANDMARK_VECTORS_FILE_NAME: &str = "landmark_vectors.bin";
+
 /// Version for the DFRR state snapshot format.
 const DFRR_STATE_VERSION: u32 = 2;
 
@@ -690,6 +702,27 @@ pub(crate) struct DfrrStateMetadata {
     pub rank_index_crc32: u32,
     /// CRC32 of `node_to_id.json`.
     pub node_to_id_crc32: u32,
+    /// CRC32 of `pq_codes.bin` (`None` when PQ bound was not active).
+    #[serde(default)]
+    pub pq_codes_crc32: Option<u32>,
+    /// CRC32 of `pq_codebook.json` (`None` when PQ bound was not active).
+    #[serde(default)]
+    pub pq_codebook_crc32: Option<u32>,
+    /// Number of PQ sub-vectors (needed for `PQBound` reconstruction).
+    #[serde(default)]
+    pub pq_n_sub: Option<u32>,
+    /// Number of vectors in PQ bound (for validation).
+    #[serde(default)]
+    pub pq_n_vectors: Option<u32>,
+    /// CRC32 of `landmarks.bin` (`None` when landmarks were not built).
+    #[serde(default)]
+    pub landmark_distances_crc32: Option<u32>,
+    /// CRC32 of `landmark_vectors.bin`.
+    #[serde(default)]
+    pub landmark_vectors_crc32: Option<u32>,
+    /// Number of landmarks.
+    #[serde(default)]
+    pub landmark_n_landmarks: Option<u32>,
 }
 
 const fn default_legacy_vector_runtime_path() -> DfrrVectorRuntimePathKind {
@@ -723,6 +756,10 @@ struct DfrrStatePaths {
     binary_vectors: PathBuf,
     rank_index: PathBuf,
     node_mapping: PathBuf,
+    pq_codes: PathBuf,
+    pq_codebook: PathBuf,
+    landmark_distances: PathBuf,
+    landmark_vectors: PathBuf,
 }
 
 impl DfrrStatePaths {
@@ -736,6 +773,10 @@ impl DfrrStatePaths {
             binary_vectors: root.join(BINARY_VECTORS_FILE_NAME),
             rank_index: root.join(RANK_INDEX_FILE_NAME),
             node_mapping: root.join(NODE_MAPPING_FILE_NAME),
+            pq_codes: root.join(PQ_CODES_FILE_NAME),
+            pq_codebook: root.join(PQ_CODEBOOK_FILE_NAME),
+            landmark_distances: root.join(LANDMARK_DISTANCES_FILE_NAME),
+            landmark_vectors: root.join(LANDMARK_VECTORS_FILE_NAME),
         }
     }
 }
@@ -808,6 +849,12 @@ pub(crate) fn write_dfrr_state(
     let nm_crc32 = crc32(&nm_payload);
     write_file(&paths.node_mapping, &nm_payload)?;
 
+    // Write PQ codes + codebook if PQ bound is active.
+    let pq_crcs = write_pq_bound_companion(&paths, state.pq_bound.as_ref())?;
+
+    // Write landmark distances + vectors if landmark index is active.
+    let lm_crcs = write_landmark_companion(&paths, state.landmark_index.as_ref())?;
+
     // Write DFRR state metadata.
     let bv_dimension = u32::try_from(state.binary_vectors.dimension()).map_err(|_| {
         SnapshotError::InvalidManifestLayout {
@@ -845,6 +892,13 @@ pub(crate) fn write_dfrr_state(
         binary_vectors_crc32: bv_crc32,
         rank_index_crc32: ri_crc32,
         node_to_id_crc32: nm_crc32,
+        pq_codes_crc32: pq_crcs.codes,
+        pq_codebook_crc32: pq_crcs.codebook,
+        pq_n_sub: pq_crcs.n_sub,
+        pq_n_vectors: pq_crcs.n_vectors,
+        landmark_distances_crc32: lm_crcs.distances,
+        landmark_vectors_crc32: lm_crcs.vectors,
+        landmark_n_landmarks: lm_crcs.n_landmarks,
     };
 
     let meta_bytes =
@@ -863,6 +917,96 @@ pub(crate) fn write_dfrr_state(
     );
 
     Ok(())
+}
+
+/// CRC32 + metadata from persisting PQ codes + codebook.
+struct PqCompanionCrcs {
+    codes: Option<u32>,
+    codebook: Option<u32>,
+    n_sub: Option<u32>,
+    n_vectors: Option<u32>,
+}
+
+/// CRC32 + metadata from persisting landmarks.
+struct LandmarkCompanionCrcs {
+    distances: Option<u32>,
+    vectors: Option<u32>,
+    n_landmarks: Option<u32>,
+}
+
+/// Write PQ codes + codebook companion files.
+fn write_pq_bound_companion(
+    paths: &DfrrStatePaths,
+    pq_bound: Option<&crate::dfrr::ub::PQBound>,
+) -> Result<PqCompanionCrcs, SnapshotError> {
+    let Some(pq) = pq_bound else {
+        return Ok(PqCompanionCrcs {
+            codes: None,
+            codebook: None,
+            n_sub: None,
+            n_vectors: None,
+        });
+    };
+
+    let codes_payload = pq.codes();
+    let codes_crc = crc32(codes_payload);
+    write_file(&paths.pq_codes, codes_payload)?;
+
+    let codebook_payload =
+        serde_json::to_vec(pq.codebook()).map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.pq_codebook.clone(),
+            source,
+        })?;
+    let codebook_crc = crc32(&codebook_payload);
+    write_file(&paths.pq_codebook, &codebook_payload)?;
+
+    let n_sub = u32::try_from(pq.n_sub()).map_err(|_| SnapshotError::InvalidManifestLayout {
+        reason: "PQ n_sub overflows u32".to_string(),
+    })?;
+    let n_vectors =
+        u32::try_from(pq.n_vectors()).map_err(|_| SnapshotError::InvalidManifestLayout {
+            reason: "PQ n_vectors overflows u32".to_string(),
+        })?;
+
+    Ok(PqCompanionCrcs {
+        codes: Some(codes_crc),
+        codebook: Some(codebook_crc),
+        n_sub: Some(n_sub),
+        n_vectors: Some(n_vectors),
+    })
+}
+
+/// Write landmark companion files.
+fn write_landmark_companion(
+    paths: &DfrrStatePaths,
+    landmark_index: Option<&crate::dfrr::landmarks::LandmarkIndex>,
+) -> Result<LandmarkCompanionCrcs, SnapshotError> {
+    let Some(li) = landmark_index else {
+        return Ok(LandmarkCompanionCrcs {
+            distances: None,
+            vectors: None,
+            n_landmarks: None,
+        });
+    };
+
+    let dist_payload = li.distances_to_bytes();
+    let dist_crc = crc32(&dist_payload);
+    write_file(&paths.landmark_distances, &dist_payload)?;
+
+    let vec_payload = li.landmark_vectors_to_bytes();
+    let vec_crc = crc32(&vec_payload);
+    write_file(&paths.landmark_vectors, &vec_payload)?;
+
+    let n_lm =
+        u32::try_from(li.n_landmarks()).map_err(|_| SnapshotError::InvalidManifestLayout {
+            reason: "landmark count overflows u32".to_string(),
+        })?;
+
+    Ok(LandmarkCompanionCrcs {
+        distances: Some(dist_crc),
+        vectors: Some(vec_crc),
+        n_landmarks: Some(n_lm),
+    })
 }
 
 /// Load a persisted DFRR kernel state from companion files within a V2 snapshot.
@@ -959,9 +1103,25 @@ pub(crate) fn load_dfrr_state(
     // Load and validate node-to-ID mapping.
     let node_to_id = load_node_mapping(&paths, &meta, cancellation)?;
 
+    // Load PQ bound if persisted.
+    let pq_bound = load_pq_bound(&paths, &meta, cancellation)?;
+
+    // Build PQ CDFs into the rank index if PQ bound was restored.
+    let mut rank_index = rank_index;
+    if let Some(ref pq) = pq_bound {
+        rank_index.build_pq_cdf(pq);
+    }
+
+    // Load landmark index if persisted.
+    let landmark_index = load_landmark_index(&paths, &meta, dimension, cancellation)?;
+
     tracing::info!(
         node_count = node_to_id.len(),
         dimension,
+        pq_bound_active = pq_bound.is_some(),
+        landmark_count = landmark_index
+            .as_ref()
+            .map_or(0, crate::dfrr::landmarks::LandmarkIndex::n_landmarks),
         config_fingerprint = %expected.config_fingerprint,
         dfrr_dir = %dfrr_dir.display(),
         "restored DFRR kernel state from persisted snapshot"
@@ -986,8 +1146,8 @@ pub(crate) fn load_dfrr_state(
         rank_index,
         query_strategy: meta.query_strategy,
         node_to_id,
-        pq_bound: None,       // Wired in B6.6 (snapshot persistence)
-        landmark_index: None, // Wired in B6.6 (snapshot persistence)
+        pq_bound,
+        landmark_index,
     }))
 }
 
@@ -1066,6 +1226,138 @@ fn load_node_mapping(
         path: paths.node_mapping.clone(),
         source,
     })
+}
+
+/// Load PQ bound from persisted codes + codebook. Returns `None` if not persisted.
+fn load_pq_bound(
+    paths: &DfrrStatePaths,
+    meta: &DfrrStateMetadata,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<crate::dfrr::ub::PQBound>, SnapshotError> {
+    let (Some(codes_crc), Some(codebook_crc), Some(n_sub), Some(n_vectors)) = (
+        meta.pq_codes_crc32,
+        meta.pq_codebook_crc32,
+        meta.pq_n_sub,
+        meta.pq_n_vectors,
+    ) else {
+        return Ok(None);
+    };
+
+    if !paths.pq_codes.exists() || !paths.pq_codebook.exists() {
+        return Ok(None);
+    }
+
+    check_restore_cancelled(cancellation, "restore-pq-codes")?;
+    let codes_bytes = fs::read(&paths.pq_codes).map_err(|source| SnapshotError::OpenFile {
+        path: paths.pq_codes.clone(),
+        source,
+    })?;
+    validate_crc(&paths.pq_codes, codes_crc, &codes_bytes)?;
+
+    check_restore_cancelled(cancellation, "restore-pq-codebook")?;
+    let codebook_bytes =
+        fs::read(&paths.pq_codebook).map_err(|source| SnapshotError::OpenFile {
+            path: paths.pq_codebook.clone(),
+            source,
+        })?;
+    validate_crc(&paths.pq_codebook, codebook_crc, &codebook_bytes)?;
+
+    let codebook: crate::pq::codebook::PQCodebook = serde_json::from_slice(&codebook_bytes)
+        .map_err(|source| SnapshotError::InvalidManifest {
+            path: paths.pq_codebook.clone(),
+            source,
+        })?;
+
+    let pq_bound = crate::dfrr::ub::PQBound::new(
+        std::sync::Arc::new(codebook),
+        codes_bytes,
+        n_vectors as usize,
+    )
+    .map_err(|error| SnapshotError::InvalidManifestLayout {
+        reason: format!(
+            "failed to reconstruct PQ bound from snapshot (n_sub={n_sub}, n_vectors={n_vectors}): \
+             {error}"
+        ),
+    })?;
+
+    tracing::debug!(n_sub, n_vectors, "restored PQ bound from snapshot");
+    Ok(Some(pq_bound))
+}
+
+/// Load landmark index from persisted distances + vectors. Returns `None` if not persisted.
+fn load_landmark_index(
+    paths: &DfrrStatePaths,
+    meta: &DfrrStateMetadata,
+    dimension: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<crate::dfrr::landmarks::LandmarkIndex>, SnapshotError> {
+    let (Some(dist_crc), Some(vec_crc), Some(n_landmarks)) = (
+        meta.landmark_distances_crc32,
+        meta.landmark_vectors_crc32,
+        meta.landmark_n_landmarks,
+    ) else {
+        return Ok(None);
+    };
+
+    if !paths.landmark_distances.exists() || !paths.landmark_vectors.exists() {
+        return Ok(None);
+    }
+
+    check_restore_cancelled(cancellation, "restore-landmark-distances")?;
+    let dist_bytes =
+        fs::read(&paths.landmark_distances).map_err(|source| SnapshotError::OpenFile {
+            path: paths.landmark_distances.clone(),
+            source,
+        })?;
+    validate_crc(&paths.landmark_distances, dist_crc, &dist_bytes)?;
+
+    check_restore_cancelled(cancellation, "restore-landmark-vectors")?;
+    let vec_bytes =
+        fs::read(&paths.landmark_vectors).map_err(|source| SnapshotError::OpenFile {
+            path: paths.landmark_vectors.clone(),
+            source,
+        })?;
+    validate_crc(&paths.landmark_vectors, vec_crc, &vec_bytes)?;
+
+    // Reconstruct landmark vectors from LE f32 bytes.
+    let n_landmarks = n_landmarks as usize;
+    let expected_vec_len = n_landmarks * dimension;
+    if vec_bytes.len() != expected_vec_len * size_of::<f32>() {
+        return Err(SnapshotError::InvalidManifestLayout {
+            reason: format!(
+                "landmark vectors byte length mismatch: expected {} ({n_landmarks} landmarks × \
+                 {dimension} dim × 4 bytes), found {}",
+                expected_vec_len * size_of::<f32>(),
+                vec_bytes.len()
+            ),
+        });
+    }
+
+    let mut landmark_vectors = vec![0.0_f32; expected_vec_len];
+    for (i, chunk) in vec_bytes.chunks_exact(4).enumerate() {
+        if let (Ok(arr), Some(slot)) = (<[u8; 4]>::try_from(chunk), landmark_vectors.get_mut(i)) {
+            *slot = f32::from_le_bytes(arr);
+        }
+    }
+
+    let n_vectors = meta.node_count as usize;
+    let landmark_index = crate::dfrr::landmarks::LandmarkIndex::from_bytes(
+        &dist_bytes,
+        landmark_vectors,
+        n_landmarks,
+        n_vectors,
+        dimension,
+    )
+    .map_err(|error| SnapshotError::InvalidManifestLayout {
+        reason: format!("failed to reconstruct landmark index from snapshot: {error}"),
+    })?;
+
+    tracing::debug!(
+        n_landmarks,
+        n_vectors,
+        "restored landmark index from snapshot"
+    );
+    Ok(Some(landmark_index))
 }
 
 fn check_restore_cancelled(
