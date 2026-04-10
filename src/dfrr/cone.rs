@@ -293,6 +293,15 @@ impl ConeGate {
         self.theta_max
     }
 
+    /// Reset the cone half-angle to the given value (used for per-level reset).
+    ///
+    /// Restores the cone to a wider angle so each level starts fresh
+    /// without inheriting upper-level narrowing.
+    pub fn reset_theta_max(&mut self, theta_max: f32) {
+        self.theta_max = theta_max;
+        self.cos_theta_max = theta_max.cos();
+    }
+
     /// Adapt the cone angle based on observed top-K angular spread.
     ///
     /// `cos_angles` are the angular similarities of the current top-K results'

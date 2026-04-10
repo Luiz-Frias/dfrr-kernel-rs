@@ -370,6 +370,12 @@ struct SearchState {
     /// - Observability: selectivity and pruned cluster count in search metrics
     /// - Readiness: the mask is pre-computed for multi-probe routing (future)
     cone_mask: ConeMask,
+    /// Original cone mask from `SearchPlanBuilder::build()`, before any adaptive
+    /// narrowing. Stored for per-level reset so upper-level narrowing doesn't
+    /// permanently restrict base-level search.
+    initial_cone_mask: ConeMask,
+    /// Initial `θ_max` from config, for resetting the cone gate per-level.
+    initial_theta_max: f32,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -1395,6 +1401,10 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             "cone angular gate evaluated cluster centroids"
         );
 
+        let initial_theta_max = cone_gate
+            .as_ref()
+            .map_or(std::f32::consts::FRAC_PI_2, ConeGate::theta_max);
+
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
@@ -1406,6 +1416,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             bq1_policy,
             workspace,
             cone_gate,
+            initial_cone_mask: cone_mask,
+            initial_theta_max,
             cone_mask,
             query_landmark_distances,
             cached_angular_threshold: None,
@@ -1434,6 +1446,14 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             // Reset visited set per level — prevents upper-level traversal
             // from permanently blocking base-level candidate evaluation.
             self.state.visited.clear();
+
+            // Reset cone to initial state per level — prevents upper-level
+            // adaptive narrowing from permanently restricting lower levels.
+            // Each level independently learns and narrows its cone.
+            self.state.cone_mask = self.state.initial_cone_mask;
+            if let Some(ref mut gate) = self.state.cone_gate {
+                gate.reset_theta_max(self.state.initial_theta_max);
+            }
 
             // Only accumulate candidates at the base level (level 0).
             // Upper-level candidates are coarse-proximity and evict true
@@ -3210,6 +3230,8 @@ mod tests {
                 pq_table: None,
             },
             cone_gate: None,
+            initial_cone_mask: ConeMask::admit_all(),
+            initial_theta_max: std::f32::consts::FRAC_PI_2,
             cone_mask: ConeMask::admit_all(),
             query_landmark_distances: None,
             cached_angular_threshold: None,
