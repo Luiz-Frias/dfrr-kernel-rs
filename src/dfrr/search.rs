@@ -1735,6 +1735,8 @@ fn expand_level<V: VectorStore>(
         // expanding neighbors — this keeps admission_threshold() current
         // for the neighbor push decisions that follow.
         if execution.pq_active() {
+            let threshold_before = state.best_results.admission_threshold();
+
             for entry in &batch {
                 let true_dist = cosine_distance(
                     execution.query,
@@ -1747,12 +1749,24 @@ fn expand_level<V: VectorStore>(
                 state.best_results.insert(entry.node, true_dist);
             }
 
+            // Hot-region boosting: if this batch improved best_results
+            // (admission threshold tightened), record a win for the source
+            // bucket so EIG-guided pull prioritizes productive regions.
+            let threshold_after = state.best_results.admission_threshold();
+            if threshold_after < threshold_before {
+                // The batch came from pull_small — all entries share the same
+                // source bucket when EIG-guided (single-bucket pull). For
+                // rank-merge pulls across buckets, record wins for all
+                // contributing buckets via the entry's rank → bucket mapping.
+                for entry in &batch {
+                    let bucket_idx = frontier.rank_to_bucket_idx(entry.rank);
+                    frontier.record_win(bucket_idx);
+                }
+            }
+
             // Cache angular threshold for landmark LB comparison. Updated once
             // per pull batch — avoids per-candidate acos() in is_provably_worse().
-            state.cached_angular_threshold = state
-                .best_results
-                .admission_threshold()
-                .map(cosine_to_angular_threshold);
+            state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
         }
 
         expand_batch_neighbors(

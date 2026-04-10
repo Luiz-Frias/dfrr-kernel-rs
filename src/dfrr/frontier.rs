@@ -35,7 +35,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 /// Configuration for the bucketed frontier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FrontierConfig {
     /// Number of rank-percentile buckets.
     pub bucket_count: usize,
@@ -52,6 +52,20 @@ pub struct FrontierConfig {
     /// Pull selection policy (default: `RankMerge` — current behavior).
     #[serde(default)]
     pub pull_policy: PullPolicy,
+    /// Hot-region boost factor for EIG-guided pull (default: 1.5).
+    ///
+    /// Buckets with high `recent_wins / total_pulls` ratio (= they're producing
+    /// candidates that improve top-k) receive a multiplicative priority boost.
+    /// A bucket with 50% win rate and boost=1.5 gets 1.75x pull priority.
+    ///
+    /// Set to 1.0 to disable hot-region boosting. Only effective when
+    /// `pull_policy` is `EigGuided`.
+    #[serde(default = "default_hot_region_boost")]
+    pub hot_region_boost: f32,
+}
+
+const fn default_hot_region_boost() -> f32 {
+    1.5
 }
 
 /// Policy for selecting which bucket to pull from in `pull_small`.
@@ -98,7 +112,7 @@ impl BucketStats {
         }
         let d = f64::from(ub_distance);
         self.sum_ub += d;
-        self.sum_sq_ub += d * d;
+        self.sum_sq_ub = d.mul_add(d, self.sum_sq_ub);
         self.push_count += 1;
         if ub_distance < self.min_ub || self.push_count == 1 {
             self.min_ub = ub_distance;
@@ -174,6 +188,7 @@ impl Default for FrontierConfig {
             adaptive_bucket_widths: true,
             refine_after_first_pull: true,
             pull_policy: PullPolicy::default(),
+            hot_region_boost: default_hot_region_boost(),
         }
     }
 }
@@ -702,7 +717,17 @@ impl BucketedFrontier {
             if bucket.is_empty() {
                 continue;
             }
-            let score = bucket.stats.eig_score(bucket.live_len);
+            let base_score = bucket.stats.eig_score(bucket.live_len);
+            // Hot-region boost: buckets with high win rate get priority.
+            // win_rate ∈ [0, 1], boost = 1 + win_rate × hot_region_boost.
+            // Cold buckets (win_rate=0) get boost=1.0 (neutral).
+            let win_rate = if bucket.stats.total_pulls > 0 {
+                f64::from(bucket.stats.recent_wins) / f64::from(bucket.stats.total_pulls)
+            } else {
+                0.0
+            };
+            let hot_boost = 1.0 + win_rate * f64::from(self.config.hot_region_boost);
+            let score = base_score * hot_boost;
             if score > best_score {
                 best_score = score;
                 best_idx = Some(idx);
@@ -1057,6 +1082,12 @@ impl BucketedFrontier {
     /// that buckets created by `median_split` are reachable by subsequent pushes.
     fn rank_to_bucket(&self, rank: f32) -> usize {
         self.rank_to_bucket_with_boundaries(rank)
+    }
+
+    /// Map a rank value to its bucket index (public accessor for hot-region win tracking).
+    #[must_use]
+    pub fn rank_to_bucket_idx(&self, rank: f32) -> usize {
+        self.rank_to_bucket(rank)
     }
 }
 
