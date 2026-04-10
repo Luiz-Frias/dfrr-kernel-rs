@@ -7,7 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-04-10
+
 ### Added
+- Product Quantization (PQ) module (`src/pq/`): codebook training via seeded
+  k-means, dimension-aware configuration, typed error variants, shadow PQ
+  collector for parasitic measurement, and tightness report with decision gate.
+- `PQConfig`, `PQCodebook`, `ShadowPQCollector`, `PQTightnessReport`,
+  `PQDecision`, `PQError`, `PQReportPersistError`, `ShadowPQConfig`,
+  `RatioStats` types.
+- Shadow PQ parasitic measurement via `ShadowPQCollector::build()` with
+  per-query ADC distance tables (`build_query_table()`, `shadow_distance()`).
+- `PQTightnessReport::persist_to_dir()` / `load_from_dir()` for atomic JSON
+  report persistence.
+- `PQTightnessReport::decision()` Phase 09 decision gate with threshold-based
+  outcomes: `Integrate`, `Partial`, `Skip`, `Insufficient`.
+- `IndexState` variants now carry optional `ShadowPQCollector` for three-lane
+  parasitic measurement alongside HNSW build and flat cosine paths.
 - Versioned DFRR vector runtime path contract: `segmented_source_v1` is now the
   canonical runtime path and `legacy_vector_index_v0` remains as the deprecated
   compatibility path.
@@ -20,13 +36,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DfrrKernel::warm_from_source()`.
 - Runtime/migration note under `docs/dfrr-segmented-runtime.md`.
 
+### Fixed
+- Snapshot restore failures now propagate as errors instead of silently falling
+  back to rebuild.
+- Invalid codebook layout detection and reporting in quantization path.
+- Invalid ADC code rejection prevents silent corruption during PQ encoding.
+- Shadow metrics alignment between collector and tightness report.
+- K-means codebook training convergence and shadow review findings.
+- Cluster group error propagation in DFRR ready-state construction.
+- Segmented restore invariant hardening for edge cases with empty segments.
+- Little-endian f32 snapshot decoding in mmap-backed vector path.
+- Legacy ready-state config hash preservation across restore cycles.
+
 ### Changed
+- Default `max_neighbors` aligned to 32 (was 16) for improved recall at moderate
+  graph density.
 - DFRR ready-state metadata now records both configured and resolved vector
   runtime paths.
 - `DfrrReadyState` now stores float vectors behind a runtime-store boundary that
   can resolve to either legacy contiguous or segmented in-memory residency.
 - Restore of the segmented runtime rebuilds segment-addressed float storage from
   persisted contiguous bytes plus rank-index cluster grouping.
+
+### Performance
+- `mul_add` fused multiply-accumulate ops in hot-path distance computations,
+  enabling hardware FMA where available.
+- Right-sized shadow PQ observation buffers to reduce allocation pressure during
+  parasitic measurement collection.
 
 ### Migration Notes
 - Treat `segmented_source_v1` as the default path for new integrations.
@@ -35,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contract of the persisted float payload.
 - Search is still restore-only and still fails fast when the required DFRR ready
   state has not been prewarmed.
+- PQ module is additive — no existing APIs changed. Shadow PQ collection is
+  opt-in via `ShadowPQConfig { enabled: true, .. }`.
+
+[0.10.0]: https://github.com/Luiz-Frias/dfrr-kernel-rs/compare/v0.9.0...v0.10.0
 
 ## [0.9.0] - 2026-03-30
 
