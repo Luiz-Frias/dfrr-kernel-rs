@@ -683,6 +683,10 @@ pub enum FrontierRankSurface {
 struct SearchRankContext<'a> {
     cdf_handle: ClusterCdfHandle<'a>,
     frontier_surface: FrontierRankSurface,
+    /// Whether the distance input to `frontier_rank` is from PQ approximation.
+    /// When true and `ClusterPercentile` surface is active, dispatches to the
+    /// PQ-distance CDF instead of the true-distance CDF.
+    pq_active: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -771,10 +775,15 @@ impl SearchWorkspace {
 }
 
 impl<'a> SearchRankContext<'a> {
-    const fn new(cdf_handle: ClusterCdfHandle<'a>, frontier_surface: FrontierRankSurface) -> Self {
+    const fn new(
+        cdf_handle: ClusterCdfHandle<'a>,
+        frontier_surface: FrontierRankSurface,
+        pq_active: bool,
+    ) -> Self {
         Self {
             cdf_handle,
             frontier_surface,
+            pq_active,
         }
     }
 
@@ -802,12 +811,18 @@ impl<'a> SearchRankContext<'a> {
 
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
         match self.frontier_surface {
-            FrontierRankSurface::ClusterPercentile => self
-                .cdf_handle
-                .percentile_rank(distance)
-                .ok_or(SearchError::InvalidQueryVector {
+            FrontierRankSurface::ClusterPercentile => {
+                // When PQ overlay is active, use PQ-distance CDF for percentile
+                // ranking. Falls back to true-distance CDF if PQ CDF unavailable.
+                let rank = if self.pq_active {
+                    self.cdf_handle.percentile_rank_pq(distance)
+                } else {
+                    self.cdf_handle.percentile_rank(distance)
+                };
+                rank.ok_or(SearchError::InvalidQueryVector {
                     reason: "non-finite distance in rank computation",
-                }),
+                })
+            },
             FrontierRankSurface::RawDistance => raw_distance_rank(distance),
         }
     }
@@ -1502,7 +1517,11 @@ fn search_level<V: VectorStore>(
     let cdf_handle = rank_index
         .cluster_cdf(query_cluster)
         .map_err(rank_index_to_search_error)?;
-    let rank_context = SearchRankContext::new(cdf_handle, config.frontier_rank_surface);
+    let rank_context = SearchRankContext::new(
+        cdf_handle,
+        config.frontier_rank_surface,
+        execution.pq_active(),
+    );
 
     // Apply adaptive bucket boundaries if enabled.
     if config.frontier.adaptive_bucket_widths {
@@ -3045,6 +3064,7 @@ mod tests {
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let mut state = make_bq1_assist_state();
 
@@ -3090,6 +3110,7 @@ mod tests {
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let mut state = make_bq1_assist_state();
 
@@ -3174,10 +3195,12 @@ mod tests {
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
 
         // Observations at distances that produce raw rank ≈ 0.5 in each cluster.
@@ -3398,10 +3421,12 @@ mod tests {
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
 
         // Observations at the 50th percentile: distance 0.175 (c0) and 0.75 (c1).
