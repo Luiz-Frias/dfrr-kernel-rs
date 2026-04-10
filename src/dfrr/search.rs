@@ -3770,4 +3770,225 @@ mod tests {
             "no BQ1 sampling when disabled"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // B6 Integration tests: PQ UB + cone + landmarks wired end-to-end
+    // -----------------------------------------------------------------------
+
+    /// Build a larger fixture suitable for PQ codebook training (16 vectors, dim=8).
+    fn pq_capable_fixture() -> (
+        FlatGraph,
+        Float32Vectors,
+        RankIndex,
+        ClusterId,
+        PQBound,
+        LandmarkIndex,
+    ) {
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::landmarks::LandmarkConfig;
+        use crate::pq::config::{PQConfig, ShadowPQConfig};
+        use crate::pq::shadow::ShadowPQCollector;
+        use std::sync::Arc;
+
+        // 16 vectors in dim=8, spread across the unit hypercube.
+        let data: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test values small enough for exact f32"
+                )]
+                let base = i as f32 / 16.0;
+                (0..8).map(|d| base + d as f32 * 0.1).collect()
+            })
+            .collect();
+        let vectors =
+            Float32Vectors::from_f32(&data).unwrap_or_else(|e| panic!("test vectors: {e}"));
+
+        let config = DfrrConfig {
+            max_neighbors: 8,
+            ef_construction: 32,
+            ef_search: 16,
+            max_levels: 4,
+        };
+
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)
+            .unwrap_or_else(|e| panic!("graph: {e}"));
+        build_graph(&mut graph, &vectors, config).unwrap_or_else(|e| panic!("build: {e}"));
+
+        let clustered =
+            build_clustered_rank_index(&vectors, 2).unwrap_or_else(|e| panic!("clustering: {e}"));
+        let c0 = clustered.default_cluster;
+
+        // Build ShadowPQCollector → extract PQBound.
+        let shadow_config = ShadowPQConfig {
+            enabled: true,
+            sample_rate: 1.0,
+            codebook: PQConfig {
+                n_sub: 2,
+                n_centroids: 2,
+                min_training_vectors: 4,
+                sub_dim: 4,
+            },
+            seed: 42,
+        };
+        let collector = ShadowPQCollector::build(&vectors, shadow_config)
+            .unwrap_or_else(|e| panic!("shadow PQ: {e}"));
+        let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+        let pq_bound = PQBound::new(Arc::new(codebook.as_ref().clone()), codes, n_vectors)
+            .unwrap_or_else(|e| panic!("PQ bound: {e}"));
+
+        // Build PQ CDF.
+        let mut rank_index = clustered.rank_index;
+        rank_index.build_pq_cdf(&pq_bound);
+
+        // Build landmarks.
+        let landmark_config = LandmarkConfig {
+            enabled: true,
+            n_landmarks: 4,
+        };
+        let landmark_index = LandmarkIndex::build(&vectors, landmark_config)
+            .unwrap_or_else(|e| panic!("landmarks: {e}"));
+
+        (graph, vectors, rank_index, c0, pq_bound, landmark_index)
+    }
+
+    #[test]
+    fn pq_overlay_with_landmarks_returns_results() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        assert!(
+            !result.results.is_empty(),
+            "PQ UB + landmarks search should return results"
+        );
+        assert!(
+            result.metrics.pq_ub_evaluated > 0,
+            "PQ UB should have been evaluated"
+        );
+        assert!(
+            result.metrics.deferred_scores > 0,
+            "deferred scoring should have occurred"
+        );
+    }
+
+    #[test]
+    fn fallback_to_eager_when_pq_absent() {
+        let (graph, vectors, rank_index, c0, _pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        // Search WITHOUT PQ bound — should use eager cosine path.
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            None,
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        assert!(
+            !result.results.is_empty(),
+            "eager search should return results"
+        );
+        assert_eq!(
+            result.metrics.pq_ub_evaluated, 0,
+            "no PQ evaluations when PQ is absent"
+        );
+        assert_eq!(
+            result.metrics.deferred_scores, 0,
+            "no deferred scoring when PQ is absent"
+        );
+    }
+
+    #[test]
+    fn cone_selectivity_tracked_when_active() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        // Cone is enabled by default (ConeConfig::default().enabled = true).
+        // PQ active → cone gate is constructed.
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        // Cone selectivity should be in [0.0, 1.0] — 2 clusters evaluated.
+        assert!(
+            (0.0..=1.0).contains(&result.metrics.cone_selectivity),
+            "cone selectivity {:.3} should be in [0, 1]",
+            result.metrics.cone_selectivity
+        );
+    }
+
+    #[test]
+    fn pq_overlay_preserves_recall_vs_baseline() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        // Baseline: no PQ, no landmarks.
+        let baseline = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            None,
+            None,
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("baseline: {e}"));
+
+        // PQ UB + landmarks.
+        let pq_result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("pq search: {e}"));
+
+        // Same top-1 result — recall preserved.
+        let baseline_top = baseline.results.first().map(|r| r.node.as_u32());
+        let pq_top = pq_result.results.first().map(|r| r.node.as_u32());
+        assert_eq!(
+            baseline_top, pq_top,
+            "PQ UB should preserve top-1 recall (baseline={baseline_top:?}, pq={pq_top:?})"
+        );
+    }
 }
