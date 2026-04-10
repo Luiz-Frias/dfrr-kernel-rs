@@ -20,6 +20,12 @@
 //! their raw distance scale.
 
 use crate::dfrr::rank::{ClusterId, RankIndex};
+
+/// Floor for `min_ub` in EIG score denominator. Prevents division by zero
+/// when a candidate is PQ-identical to the query (`min_ub = 0.0`).
+/// Small enough (~1 billionth) to not shift scores for realistic distances
+/// (cosine distances in practice are >= ~1e-4).
+const EIG_MIN_UB_FLOOR: f64 = 1e-9;
 use crate::errors::FrontierError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
@@ -43,6 +49,94 @@ pub struct FrontierConfig {
     /// Whether to refine boundaries after first expansion pull (default: true).
     #[serde(default = "default_true")]
     pub refine_after_first_pull: bool,
+    /// Pull selection policy (default: `RankMerge` — current behavior).
+    #[serde(default)]
+    pub pull_policy: PullPolicy,
+}
+
+/// Policy for selecting which bucket to pull from in `pull_small`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullPolicy {
+    /// K-way merge: always pull the globally best-ranked candidate across all
+    /// buckets. Current default behavior.
+    #[default]
+    RankMerge,
+    /// EIG-guided: select the bucket with the highest Expected Information Gain
+    /// score, then pull from that bucket. Concentrates compute where uncertainty
+    /// is highest. Requires PQ UB overlay to be active for meaningful variance.
+    EigGuided,
+}
+
+/// Per-bucket statistics for EIG-guided pull selection.
+///
+/// Tracks running variance of PQ UB distances, live candidate count, and
+/// win/pull ratios. Updated incrementally on push — no recomputation needed.
+///
+/// `Copy` — these are 40 bytes of scalars, trivially copyable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BucketStats {
+    /// Minimum PQ UB distance in this bucket.
+    pub min_ub: f32,
+    /// Running sum of UB distances (for mean computation).
+    sum_ub: f64,
+    /// Running sum of squared UB distances (for variance computation).
+    sum_sq_ub: f64,
+    /// Number of push operations that contributed to running stats.
+    push_count: usize,
+    /// Number of candidates pulled from this bucket.
+    pub total_pulls: u32,
+    /// Number of recent pulls that improved `best_true` (hot-region signal).
+    pub recent_wins: u32,
+}
+
+impl BucketStats {
+    /// Update running statistics with a new PQ UB distance observation.
+    fn observe(&mut self, ub_distance: f32) {
+        if !ub_distance.is_finite() {
+            return;
+        }
+        let d = f64::from(ub_distance);
+        self.sum_ub += d;
+        self.sum_sq_ub += d * d;
+        self.push_count += 1;
+        if ub_distance < self.min_ub || self.push_count == 1 {
+            self.min_ub = ub_distance;
+        }
+    }
+
+    /// Variance of observed UB distances: `E[X²] - E[X]²`.
+    #[must_use]
+    fn variance(&self) -> f64 {
+        if self.push_count < 2 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "push_count is small relative to f64 precision"
+        )]
+        let n = self.push_count as f64;
+        let mean = self.sum_ub / n;
+        let mean_sq = self.sum_sq_ub / n;
+        (-mean).mul_add(mean, mean_sq).max(0.0)
+    }
+
+    /// EIG score: high variance × large bucket × low `min_ub` = high information gain.
+    ///
+    /// This is the Rao-Blackwellized action selection from BED-LLM Primitive 3:
+    /// pull from the bucket that teaches you the most about the frontier, not
+    /// just the bucket with the lowest rank.
+    #[must_use]
+    fn eig_score(&self, live_count: usize) -> f64 {
+        let variance = self.variance();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "live_count is small relative to f64 precision"
+        )]
+        let informativeness = variance * live_count as f64;
+        let attractiveness = 1.0 / (f64::from(self.min_ub) + EIG_MIN_UB_FLOOR);
+        informativeness * attractiveness
+    }
 }
 
 const fn default_true() -> bool {
@@ -79,6 +173,7 @@ impl Default for FrontierConfig {
             split_threshold: 64,
             adaptive_bucket_widths: true,
             refine_after_first_pull: true,
+            pull_policy: PullPolicy::default(),
         }
     }
 }
@@ -114,6 +209,8 @@ pub enum FrontierQuality {
 struct FrontierBucket {
     heap: BinaryHeap<Reverse<FrontierHeapEntry>>,
     live_len: usize,
+    /// Running statistics for EIG-guided pull selection.
+    stats: BucketStats,
 }
 
 impl FrontierBucket {
@@ -327,6 +424,7 @@ impl BucketedFrontier {
                         generation,
                     ));
                     bucket.live_len += 1;
+                    bucket.stats.observe(raw_distance);
                 }
             },
             Entry::Vacant(vac) => {
@@ -353,9 +451,24 @@ impl BucketedFrontier {
                         generation,
                     ));
                     bucket.live_len += 1;
+                    bucket.stats.observe(raw_distance);
                 }
             },
         }
+    }
+
+    /// Record a "win" for a bucket — the pulled candidate improved `best_true`.
+    /// Used by hot-region boosting (B5) to prioritize productive buckets.
+    pub fn record_win(&mut self, bucket_idx: usize) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.stats.recent_wins += 1;
+        }
+    }
+
+    /// Access per-bucket statistics (read-only, for metrics/diagnostics).
+    #[must_use]
+    pub fn bucket_stats(&self, bucket_idx: usize) -> Option<&BucketStats> {
+        self.buckets.get(bucket_idx).map(|b| &b.stats)
     }
 
     fn is_entry_live_for_bucket(&self, bucket_idx: usize, entry: &FrontierHeapEntry) -> bool {
@@ -501,6 +614,11 @@ impl BucketedFrontier {
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
 
+        // EIG-guided: pick the bucket with highest information gain and pull from it.
+        if self.config.pull_policy == PullPolicy::EigGuided {
+            return self.pull_small_eig(pull_count);
+        }
+
         // Collect heads from all active (non-complete, non-empty) buckets.
         let mut streams: Vec<(usize, FrontierHeapEntry)> = Vec::new();
         for idx in 0..self.buckets.len() {
@@ -557,6 +675,58 @@ impl BucketedFrontier {
             self.compact_bucket_if_needed(idx);
         }
 
+        pulled
+    }
+
+    /// Check if any non-complete bucket exceeds the split threshold.
+    #[must_use]
+    /// EIG-guided pull: select the bucket with highest information gain score,
+    /// then pull `k` candidates from that bucket only.
+    ///
+    /// EIG score = variance × `live_count` / (`min_ub` + ε). High variance + large
+    /// bucket + low `min_ub` = high information gain. This is the Rao-Blackwellized
+    /// action selection from BED-LLM Primitive 3.
+    fn pull_small_eig(&mut self, k: usize) -> Vec<FrontierEntry> {
+        // Find the active bucket with the highest EIG score.
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = f64::NEG_INFINITY;
+
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+            let Some(bucket) = self.buckets.get(idx) else {
+                continue;
+            };
+            if bucket.is_empty() {
+                continue;
+            }
+            let score = bucket.stats.eig_score(bucket.live_len);
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(bucket_idx) = best_idx else {
+            return Vec::new();
+        };
+
+        // Pull from the winning bucket.
+        let mut pulled = Vec::with_capacity(k);
+        for _ in 0..k {
+            if let Some(entry) = self.pop_smallest_live(bucket_idx) {
+                pulled.push(entry);
+                // Track pull count for win-rate computation (hot-region, B5).
+                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                    bucket.stats.total_pulls += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        self.compact_bucket_if_needed(bucket_idx);
         pulled
     }
 
