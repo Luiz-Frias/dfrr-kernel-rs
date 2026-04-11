@@ -116,7 +116,8 @@ impl ShadowPQCollector {
         let n_vectors = vectors.len();
         let dimension = vectors.dimension();
 
-        // Pre-encode all vectors.
+        // Pre-encode all vectors. Each vector is L2-normalized before encoding
+        // to match the normalized codebook (trained on normalized vectors).
         let mut codes = Vec::with_capacity(n_vectors * n_sub);
         let mut scratch = vec![0.0_f32; dimension];
         for i in 0..n_vectors {
@@ -128,6 +129,14 @@ impl ShadowPQCollector {
                     reason: format!("dequantize node {i}: {e}"),
                 }
             })?;
+            // L2-normalize to match the normalized codebook.
+            let norm_sq: f32 = scratch.iter().map(|x| x * x).sum();
+            if norm_sq > f32::EPSILON {
+                let inv_norm = 1.0 / norm_sq.sqrt();
+                for x in &mut scratch {
+                    *x *= inv_norm;
+                }
+            }
             let code = codebook.encode(&scratch)?;
             codes.extend_from_slice(&code);
         }

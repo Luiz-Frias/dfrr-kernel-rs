@@ -54,7 +54,7 @@ pub struct ConeConfig {
 impl Default for ConeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             initial_theta_max: std::f32::consts::FRAC_PI_2, // π/2 (90°, permissive start)
             adaptive: true,
             min_theta: std::f32::consts::FRAC_PI_8, // π/8 (floor for narrowing)
