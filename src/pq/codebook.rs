@@ -441,9 +441,14 @@ fn kmeans(
     }
 
     if !converged {
-        return Err(format!(
-            "k-means did not converge after {max_iters} iterations"
-        ));
+        // Non-convergence after max iterations is common with degenerate sub-vector
+        // distributions (many near-zero values). The centroids are still valid
+        // approximations — return them with a warning rather than failing the
+        // entire PQ training pipeline. This matches FAISS/ScaNN behavior.
+        tracing::warn!(
+            max_iters,
+            "k-means did not converge — using best approximation after {max_iters} iterations"
+        );
     }
 
     Ok(centroids)
