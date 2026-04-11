@@ -1098,6 +1098,46 @@ impl ClusterCdfHandle<'_> {
         boundaries
     }
 
+    /// Compute quantile boundary distances from the PQ-distance CDF.
+    ///
+    /// Returns `None` if no PQ CDF is available for this cluster.
+    /// Same algorithm as [`quantile_boundaries`](Self::quantile_boundaries)
+    /// but over the PQ-distance distribution instead of true-distance.
+    #[must_use]
+    pub fn quantile_boundaries_pq(&self, bucket_count: usize) -> Option<Vec<f32>> {
+        let pq_cdf = self.dist.pq_cdf.as_ref()?;
+        if bucket_count <= 1 || pq_cdf.is_empty() || self.dist.total_nodes < 2 {
+            return Some(Vec::new());
+        }
+
+        let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
+        for i in 1..bucket_count {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "bucket counts are small; f32 precision is sufficient"
+            )]
+            let target_fraction = i as f32 / bucket_count as f32;
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "total_nodes is small; product fits in usize"
+            )]
+            let target_count = (target_fraction * self.dist.total_nodes as f32) as usize;
+
+            let boundary = pq_cdf
+                .iter()
+                .find(|entry| entry.cumulative_count >= target_count)
+                .map_or_else(
+                    || pq_cdf.last().map_or(1.0, |entry| entry.distance),
+                    |entry| entry.distance,
+                );
+            boundaries.push(boundary);
+        }
+
+        Some(boundaries)
+    }
+
     /// Compute percentile rank via binary search on the pre-resolved CDF.
     ///
     /// Equivalent to [`RankIndex::percentile_rank`] but skips the cluster

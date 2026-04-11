@@ -850,7 +850,18 @@ impl<'a> SearchRankContext<'a> {
                 }
                 boundaries
             },
-            FrontierRankSurface::RawDistance => self.cdf_handle.quantile_boundaries(bucket_count),
+            FrontierRankSurface::RawDistance => {
+                // When PQ overlay is active, bucket boundaries must be in
+                // PQ squared-L2 space — use the PQ CDF quantiles so bucket
+                // edges match the PQ distances pushed by admit_neighbor_pq_deferred.
+                if self.pq_active {
+                    self.cdf_handle
+                        .quantile_boundaries_pq(bucket_count)
+                        .unwrap_or_else(|| self.cdf_handle.quantile_boundaries(bucket_count))
+                } else {
+                    self.cdf_handle.quantile_boundaries(bucket_count)
+                }
+            },
         }
     }
 
@@ -872,11 +883,15 @@ impl<'a> SearchRankContext<'a> {
         }
     }
 
-    /// Rank using the true-distance CDF regardless of PQ active state.
+    /// Rank a cosine-space distance for comparison against frontier entries.
     ///
-    /// Use this for cosine distances from `best_results` (descent pivot
-    /// selection, pruning thresholds) — never mix cosine distances into the
-    /// PQ-distance CDF.
+    /// When PQ overlay is active with `RawDistance` surface, frontier entries
+    /// hold PQ squared-L2 distances. The cosine threshold must be scaled to
+    /// PQ space for valid comparison: `pq_equiv = 2 × cosine_distance`
+    /// (exact for L2-normalized vectors where `||a-b||² = 2(1 - cos(θ))`).
+    ///
+    /// For `ClusterPercentile`, both sides are in [0,1] percentile space —
+    /// cosine goes through the true CDF, PQ through the PQ CDF.
     fn frontier_rank_true_distance(self, distance: f32) -> Result<f32, SearchError> {
         match self.frontier_surface {
             FrontierRankSurface::ClusterPercentile => self
@@ -885,7 +900,15 @@ impl<'a> SearchRankContext<'a> {
                 .ok_or(SearchError::InvalidQueryVector {
                     reason: "non-finite distance in true-distance rank computation",
                 }),
-            FrontierRankSurface::RawDistance => raw_distance_rank(distance),
+            FrontierRankSurface::RawDistance => {
+                if self.pq_active {
+                    // Scale cosine distance to PQ squared-L2 space.
+                    // For L2-normalized vectors: squared_l2 = 2 × cosine_distance.
+                    raw_distance_rank(distance * COSINE_TO_SQUARED_L2_FACTOR)
+                } else {
+                    raw_distance_rank(distance)
+                }
+            },
         }
     }
 
@@ -2611,6 +2634,13 @@ fn finalize_results(
         metrics,
     }
 }
+
+/// Scale factor to convert cosine distance to PQ squared-L2 space.
+///
+/// For L2-normalized vectors: `||a - b||² = 2(1 - cos(θ)) = 2 × cosine_distance`.
+/// This is exact, not approximate — it follows from the identity
+/// `||a - b||² = ||a||² + ||b||² - 2⟨a,b⟩ = 2 - 2cos(θ)` when `||a|| = ||b|| = 1`.
+const COSINE_TO_SQUARED_L2_FACTOR: f32 = 2.0;
 
 /// Diagnostic raw-distance ranking: bypass CDF percentile mapping and use
 /// cosine distance directly as the rank value.
