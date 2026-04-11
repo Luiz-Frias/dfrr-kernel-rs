@@ -17,7 +17,12 @@ const DEFAULT_SUB_DIM: usize = 192;
 const DEFAULT_N_CENTROIDS: usize = 256;
 
 /// Default minimum training vectors as a multiple of centroids.
-const DEFAULT_MIN_TRAINING_MULTIPLIER: usize = 40;
+///
+/// k-means needs enough data per centroid for stable convergence.
+/// 10× centroids ≈ 2,560 vectors is the minimum for reasonable
+/// codebook quality with 256 centroids. Prior value of 40× (10,240)
+/// blocked PQ entirely on small corpora (< 5K vectors).
+const DEFAULT_MIN_TRAINING_MULTIPLIER: usize = 10;
 
 /// Default shadow PQ sample rate (1.0 = every pair).
 const DEFAULT_SAMPLE_RATE: f32 = 1.0;
