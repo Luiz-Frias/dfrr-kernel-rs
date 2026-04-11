@@ -199,6 +199,27 @@ pub struct DfrrLoopConfig {
     /// Active only when PQ UB overlay is on. Disabled by default.
     #[serde(default)]
     pub cone: ConeConfig,
+    /// Controls when true cosine distance is computed relative to PQ distance.
+    /// `Immediate` (default): compute both for every candidate — zero feedback
+    /// lag, recall parity with non-PQ path.
+    /// `Deferred`: compute cosine only at pull time — saves cosine computations
+    /// for candidates pruned before pulling (beneficial at N=400K+).
+    #[serde(default)]
+    pub pq_scoring_mode: PqScoringMode,
+}
+
+/// Controls when true cosine distance is computed in the PQ UB search path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PqScoringMode {
+    /// Compute both PQ + cosine for every candidate. Immediate `best_results`
+    /// feedback, zero lag, recall parity with non-PQ path. Default.
+    #[default]
+    Immediate,
+    /// Compute PQ only at push time, defer cosine to pull time. Saves cosine
+    /// computations for candidates pruned by completeness before pulling.
+    /// Only beneficial at large N (400K+) where bucket pruning is aggressive.
+    Deferred,
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -219,6 +240,7 @@ impl Default for DfrrLoopConfig {
             bq1_percentile_assist_sample_count: None,
             bq1_percentile_assist_target_rank: None,
             cone: ConeConfig::default(),
+            pq_scoring_mode: PqScoringMode::default(),
         }
     }
 }
@@ -1806,18 +1828,18 @@ fn search_level<V: VectorStore>(
 
     // Build descent entries for next-level pivot selection.
     //
-    // When PQ UB is active, frontier entries have ranks in PQ squared-L2
-    // space but best_results has true cosine distances. Mixing these two
-    // metrics in a single sort produces incorrect pivot ordering. Fix:
-    // re-rank ALL entries using true-distance ranking for consistent sorting.
+    // In Immediate mode: frontier entries store true cosine in raw_distance
+    // (set by admit_neighbor_pq_immediate) — no metric mixing.
+    // In Deferred mode: frontier entries store PQ distance — re-rank via
+    // best_results true distance to avoid metric mixing.
+    // No PQ: frontier entries have cosine directly.
     let remaining = frontier.pull_small(descent_pivot_count * 2);
     let mut descent_entries: Vec<FrontierEntry> =
         Vec::with_capacity(remaining.len() + state.best_results.live_count);
-    if execution.pq_active() {
-        // PQ active: frontier entries have PQ distances, not cosine.
-        // Check if each frontier entry was deferred-scored (exists in
-        // best_results with a true distance). Use the true distance for
-        // ranking; skip entries without true distances.
+    let pq_deferred = execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred;
+    if pq_deferred {
+        // Deferred mode: frontier entries have PQ distances only.
+        // Use true distance from best_results if available; skip unscored.
         for entry in &remaining {
             if let Some(true_dist) = state.best_results.distance_for(entry.node) {
                 descent_entries.push(FrontierEntry {
@@ -1827,11 +1849,9 @@ fn search_level<V: VectorStore>(
                     quality: entry.quality,
                 });
             }
-            // Entries not in best_results were never pulled/scored — skip.
-            // They only have PQ approximate distances which would mis-sort.
         }
     } else {
-        // No PQ: frontier entries already have true cosine distances.
+        // Immediate or no PQ: frontier entries have true cosine distances.
         descent_entries.extend_from_slice(&remaining);
     }
     for candidate in state.best_results.candidate_views() {
@@ -1954,13 +1974,12 @@ fn expand_level<V: VectorStore>(
             "dfrr pulled candidate batch"
         );
 
-        // ── Deferred scoring (PQ UB overlay) ────────────────────────
-        // When PQ UB is active, pulled candidates were pushed with PQ
-        // approximate distance (not true distance). Score them now with
-        // true cosine distance and insert into best_results BEFORE
-        // expanding neighbors — this keeps admission_threshold() current
-        // for the neighbor push decisions that follow.
-        if execution.pq_active() {
+        // ── Deferred scoring (PQ Deferred mode only) ─────────────────
+        // In Deferred mode, pulled candidates were pushed with PQ distance
+        // only. Score them now with true cosine before expanding neighbors.
+        // In Immediate mode, this block is skipped — scoring already
+        // happened at push time in admit_neighbor_pq_immediate.
+        if execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred {
             let threshold_before = state.best_results.admission_threshold();
 
             for entry in &batch {
@@ -2002,6 +2021,7 @@ fn expand_level<V: VectorStore>(
             level,
             &batch,
             rank_context,
+            config.pq_scoring_mode,
             state,
         )?;
 
@@ -2039,6 +2059,7 @@ fn expand_batch_neighbors<V: VectorStore>(
     level: u8,
     batch: &[FrontierEntry],
     rank_context: SearchRankContext<'_>,
+    pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
@@ -2095,10 +2116,26 @@ fn expand_batch_neighbors<V: VectorStore>(
                 continue;
             }
 
-            // Distance evaluation + frontier push: PQ UB (deferred) or standard (eager).
-            // Dispatch on execution (no state borrow) to avoid borrow conflict
-            // with the mutable state passed to the helpers.
-            if execution.pq_active() {
+            // Distance evaluation + frontier push.
+            // Three modes:
+            // - PQ Immediate: compute both PQ + cosine, push with PQ rank,
+            //   insert cosine into best_results (zero feedback lag)
+            // - PQ Deferred: compute PQ only, defer cosine to pull time
+            //   (saves cosine for pruned candidates at large N)
+            // - No PQ: standard eager cosine path
+            if execution.pq_active() && pq_scoring_mode == PqScoringMode::Immediate {
+                admit_neighbor_pq_immediate(
+                    frontier,
+                    neighbor,
+                    entry.node,
+                    level,
+                    bq1_hamming,
+                    bq1_decision,
+                    rank_context,
+                    execution,
+                    state,
+                )?;
+            } else if execution.pq_active() {
                 let _ = admit_neighbor_pq_deferred(
                     frontier,
                     neighbor,
@@ -2127,6 +2164,71 @@ fn expand_batch_neighbors<V: VectorStore>(
         state.workspace.neighbor_buf.clear();
     }
 
+    Ok(())
+}
+
+/// PQ Immediate path: compute BOTH PQ + cosine for every candidate.
+///
+/// PQ distance → frontier ordering (which bucket to explore first).
+/// Cosine distance → `best_results` (immediate feedback, zero lag).
+///
+/// This is the non-PQ eager path + a PQ distance for frontier ordering.
+/// Same total per-candidate cost as deferred (cosine + PQ), but feedback
+/// is immediate — `admission_threshold` tightens after every candidate,
+/// not once per pull batch.
+fn admit_neighbor_pq_immediate<V: VectorStore>(
+    frontier: &mut BucketedFrontier,
+    neighbor: NodeId,
+    source: NodeId,
+    level: u8,
+    bq1_hamming: Option<Bq1Distance>,
+    bq1_decision: Bq1Decision,
+    rank_context: SearchRankContext<'_>,
+    execution: SearchExecutionContext<'_, V>,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    // 1. Compute true cosine distance (same as eager path).
+    let true_dist = cosine_distance(
+        execution.query,
+        neighbor,
+        execution.vectors,
+        &mut state.workspace.scratch,
+    )?;
+    state.metrics.expansions += 1;
+    record_bq1_percentile_observation(bq1_hamming, true_dist, rank_context, state)?;
+
+    // 2. Insert into best_results IMMEDIATELY (zero feedback lag).
+    state.best_results.insert(neighbor, true_dist);
+
+    // 3. Compute PQ distance for frontier ordering.
+    let (Some(pq), Some(table)) = (execution.pq_bound, state.workspace.pq_table.as_ref()) else {
+        // Fallback: no PQ available, use cosine rank directly.
+        let rank = rank_context.frontier_rank_true_distance(true_dist)?;
+        let quality = frontier_quality_from_bq1(bq1_hamming, state);
+        frontier.push_with_rank_and_quality(neighbor, true_dist, rank, quality);
+        return Ok(());
+    };
+    let pq_dist = pq.approximate_distance(table, neighbor);
+    state.metrics.pq_ub_evaluated += 1;
+
+    // 4. Push to frontier with PQ-based rank (frontier ordering uses PQ).
+    let pq_rank = rank_context.frontier_rank(pq_dist)?;
+    let quality = frontier_quality_from_bq1(bq1_hamming, state);
+    frontier.push_with_rank_and_quality(neighbor, true_dist, pq_rank, quality);
+    trace!(
+        phase = "candidate",
+        level,
+        source = source.as_u32(),
+        node = neighbor.as_u32(),
+        hamming = bq1_hamming.map_or(0, |d| d.raw),
+        bq1 = ?bq1_decision,
+        true_dist,
+        pq_dist,
+        pq_rank,
+        quality = ?quality,
+        frontier_size = frontier.len(),
+        "dfrr admitted candidate (PQ immediate)"
+    );
     Ok(())
 }
 
@@ -2397,6 +2499,7 @@ fn run_secondary_expansion<V: VectorStore>(
             level,
             &batch,
             rank_context,
+            PqScoringMode::Immediate,
             state,
         )?;
         prune_with_best_rank(frontier, rank_context, level, state)?;
@@ -4065,9 +4168,11 @@ mod tests {
             result.metrics.pq_ub_evaluated > 0,
             "PQ UB should have been evaluated"
         );
+        // In Immediate mode (default), deferred_scores is 0 — cosine is
+        // computed at push time, not pull time. PQ UB is still evaluated.
         assert!(
-            result.metrics.deferred_scores > 0,
-            "deferred scoring should have occurred"
+            result.metrics.expansions > 0,
+            "cosine distance should have been computed (immediate mode)"
         );
     }
 
