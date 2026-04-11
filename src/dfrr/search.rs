@@ -872,6 +872,23 @@ impl<'a> SearchRankContext<'a> {
         }
     }
 
+    /// Rank using the true-distance CDF regardless of PQ active state.
+    ///
+    /// Use this for cosine distances from `best_results` (descent pivot
+    /// selection, pruning thresholds) — never mix cosine distances into the
+    /// PQ-distance CDF.
+    fn frontier_rank_true_distance(self, distance: f32) -> Result<f32, SearchError> {
+        match self.frontier_surface {
+            FrontierRankSurface::ClusterPercentile => self
+                .cdf_handle
+                .percentile_rank(distance)
+                .ok_or(SearchError::InvalidQueryVector {
+                    reason: "non-finite distance in true-distance rank computation",
+                }),
+            FrontierRankSurface::RawDistance => raw_distance_rank(distance),
+        }
+    }
+
     fn percentile_rank(self, distance: f32) -> Option<f32> {
         self.cdf_handle.percentile_rank(distance)
     }
@@ -1762,9 +1779,11 @@ fn search_level<V: VectorStore>(
     let remaining = frontier.pull_small(descent_pivot_count * 2);
     let mut descent_entries = remaining;
     for candidate in state.best_results.candidate_views() {
+        // best_results stores cosine distances — always rank against the
+        // true-distance CDF, never the PQ-distance CDF.
         descent_entries.push(FrontierEntry {
             node: candidate.node(),
-            rank: rank_context.frontier_rank(candidate.distance())?,
+            rank: rank_context.frontier_rank_true_distance(candidate.distance())?,
             raw_distance: candidate.distance(),
             quality: FrontierQuality::Unclassified,
         });
@@ -2085,23 +2104,12 @@ fn admit_neighbor_pq_deferred<V: VectorStore>(
     let pq_dist = pq.approximate_distance(table, neighbor);
     state.metrics.pq_ub_evaluated += 1;
 
-    // Pre-filter: if PQ distance exceeds admission threshold, skip.
-    if let Some(threshold) = state.best_results.admission_threshold()
-        && pq_dist > threshold
-    {
-        state.metrics.pq_ub_skipped += 1;
-        trace!(
-            phase = "candidate",
-            level,
-            source = source.as_u32(),
-            node = neighbor.as_u32(),
-            pq_dist,
-            threshold,
-            decision = "pq_ub_skip",
-            "dfrr skipped candidate via PQ upper bound"
-        );
-        return Ok(false);
-    }
+    // NOTE: PQ distance (ADC squared-L2) is NOT directly comparable to the
+    // cosine-space admission threshold from best_results. These are different
+    // metrics — filtering here would be ~2× too aggressive for unit-normalized
+    // vectors (squared L2 ≈ 2 × cosine distance). PQ distance is used ONLY
+    // for frontier ordering (rank). True distance filtering happens at pull
+    // time via deferred scoring in expand_level.
 
     // Landmark triangle inequality LB: provably worse candidates are skipped.
     // Uses cached angular threshold (updated once per pull batch, not per candidate).
@@ -2193,7 +2201,9 @@ fn prune_with_best_rank(
     // (admission threshold) — not the best distance. Buckets whose
     // closest candidate exceeds this threshold cannot contribute to top-k.
     if let Some(threshold) = state.best_results.admission_threshold() {
-        let threshold_rank = rank_context.frontier_rank(threshold)?;
+        // admission_threshold() returns cosine distance — always rank against
+        // the true-distance CDF, not the PQ CDF.
+        let threshold_rank = rank_context.frontier_rank_true_distance(threshold)?;
         let pruned = frontier.prune_complete_counted(threshold_rank);
         state.metrics.rank_pruned_count += pruned;
         if pruned > 0 {
@@ -2308,6 +2318,23 @@ fn run_secondary_expansion<V: VectorStore>(
             break;
         }
         state.metrics.pulls += 1;
+
+        // Deferred scoring: when PQ active, pulled candidates have PQ distance
+        // only. Score with true cosine distance before expanding neighbors.
+        // Same logic as the main expand_level loop — must be shared here too.
+        if execution.pq_active() {
+            for entry in &batch {
+                let true_dist = cosine_distance(
+                    execution.query,
+                    entry.node,
+                    execution.vectors,
+                    &mut state.workspace.scratch,
+                )?;
+                state.metrics.deferred_scores += 1;
+                state.metrics.expansions += 1;
+                state.best_results.insert(entry.node, true_dist);
+            }
+        }
 
         expand_batch_neighbors(
             frontier,
