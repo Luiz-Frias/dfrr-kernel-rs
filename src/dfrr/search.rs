@@ -1134,6 +1134,11 @@ impl BestCandidates {
     ///
     /// Uses a cached worst-distance value when available (O(1) hit).
     /// Recomputes from `by_node` on cache miss and stores the result.
+    /// Look up the true cosine distance for a node, if it's in the top-k set.
+    fn distance_for(&self, node: NodeId) -> Option<f32> {
+        self.by_node.get(&node).map(|d| d.into_inner())
+    }
+
     fn admission_threshold(&mut self) -> Option<f32> {
         if self.live_count < self.max_size {
             return None;
@@ -1799,11 +1804,37 @@ fn search_level<V: VectorStore>(
         ..config.pivots
     };
 
+    // Build descent entries for next-level pivot selection.
+    //
+    // When PQ UB is active, frontier entries have ranks in PQ squared-L2
+    // space but best_results has true cosine distances. Mixing these two
+    // metrics in a single sort produces incorrect pivot ordering. Fix:
+    // re-rank ALL entries using true-distance ranking for consistent sorting.
     let remaining = frontier.pull_small(descent_pivot_count * 2);
-    let mut descent_entries = remaining;
+    let mut descent_entries: Vec<FrontierEntry> =
+        Vec::with_capacity(remaining.len() + state.best_results.live_count);
+    if execution.pq_active() {
+        // PQ active: frontier entries have PQ distances, not cosine.
+        // Check if each frontier entry was deferred-scored (exists in
+        // best_results with a true distance). Use the true distance for
+        // ranking; skip entries without true distances.
+        for entry in &remaining {
+            if let Some(true_dist) = state.best_results.distance_for(entry.node) {
+                descent_entries.push(FrontierEntry {
+                    node: entry.node,
+                    rank: rank_context.frontier_rank_true_distance(true_dist)?,
+                    raw_distance: true_dist,
+                    quality: entry.quality,
+                });
+            }
+            // Entries not in best_results were never pulled/scored — skip.
+            // They only have PQ approximate distances which would mis-sort.
+        }
+    } else {
+        // No PQ: frontier entries already have true cosine distances.
+        descent_entries.extend_from_slice(&remaining);
+    }
     for candidate in state.best_results.candidate_views() {
-        // best_results stores cosine distances — always rank against the
-        // true-distance CDF, never the PQ-distance CDF.
         descent_entries.push(FrontierEntry {
             node: candidate.node(),
             rank: rank_context.frontier_rank_true_distance(candidate.distance())?,
