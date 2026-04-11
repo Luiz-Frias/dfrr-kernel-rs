@@ -205,8 +205,9 @@ pub struct RankIndex {
     /// Reverse map: `NodeId → ClusterId`. Indexed by `node.as_u32() as usize`.
     /// Built at index time from cluster assignments. Enables O(1) cluster lookup
     /// per candidate during search (used by cone angular gate).
+    /// `None` entries represent node IDs with no cluster assignment (gaps).
     #[serde(skip)]
-    node_clusters: Vec<ClusterId>,
+    node_clusters: Vec<Option<ClusterId>>,
 }
 
 // Custom Deserialize: rebuild precomputed CDFs from the BTreeMap distances
@@ -1021,12 +1022,15 @@ impl RankIndex {
     #[inline]
     #[must_use]
     pub fn cluster_for_node(&self, node: NodeId) -> Option<ClusterId> {
-        self.node_clusters.get(node.as_u32() as usize).copied()
+        self.node_clusters
+            .get(node.as_u32() as usize)
+            .copied()
+            .flatten()
     }
 
     /// Borrow the node→cluster reverse map for threading into search contexts.
     #[must_use]
-    pub fn node_cluster_map(&self) -> &[ClusterId] {
+    pub fn node_cluster_map(&self) -> &[Option<ClusterId>] {
         &self.node_clusters
     }
 
@@ -1193,17 +1197,25 @@ fn percentile_rank_from_cdf(cdf: &[CdfEntry], raw_distance: f32) -> f32 {
 ///
 /// Iterates all cluster distributions and maps each node back to its cluster.
 /// The result is indexed by `node.as_u32() as usize` for O(1) lookup.
-fn build_node_cluster_map(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<ClusterId> {
-    let total_nodes: usize = clusters.values().map(|d| d.total_nodes).sum();
-    // Default to ClusterId(0) — any out-of-range access returns via bounds check.
-    let default_cluster = ClusterId(0);
-    let mut map = vec![default_cluster; total_nodes];
+fn build_node_cluster_map(
+    clusters: &BTreeMap<ClusterId, ClusterDistribution>,
+) -> Vec<Option<ClusterId>> {
+    // Size by max node ID + 1 to handle sparse/gapped IDs correctly.
+    // Nodes without assignments get `None` instead of a false ClusterId(0).
+    let max_id = clusters
+        .values()
+        .flat_map(|d| d.distances.values().flatten())
+        .map(|node| node.as_u32() as usize)
+        .max()
+        .map_or(0, |m| m + 1);
+
+    let mut map = vec![None; max_id];
 
     for (&cluster_id, dist) in clusters {
         for nodes in dist.distances.values() {
             for &node in nodes {
                 if let Some(slot) = map.get_mut(node.as_u32() as usize) {
-                    *slot = cluster_id;
+                    *slot = Some(cluster_id);
                 }
             }
         }

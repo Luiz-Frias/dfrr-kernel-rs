@@ -436,6 +436,20 @@ pub struct PQBoundConfig {
     pub landmark: crate::dfrr::landmarks::LandmarkConfig,
 }
 
+impl PQBoundConfig {
+    /// Validate configuration values.
+    pub fn validate(self) -> Result<(), DfrrConfigError> {
+        if !self.safety_margin.is_finite() || self.safety_margin <= 0.0 {
+            return Err(DfrrConfigError::BelowMinimum {
+                field: "pq_bound.safety_margin",
+                min: 1,
+                found: 0,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl Default for PQBoundConfig {
     fn default() -> Self {
         Self {

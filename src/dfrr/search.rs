@@ -754,7 +754,7 @@ struct SearchExecutionContext<'a, V: VectorStore> {
     pq_bound: Option<&'a PQBound>,
     landmark_index: Option<&'a LandmarkIndex>,
     /// Node→cluster reverse map for cone angular gate. O(1) lookup per candidate.
-    node_cluster_map: &'a [ClusterId],
+    node_cluster_map: &'a [Option<ClusterId>],
     query: QueryContext<'a>,
 }
 
@@ -773,7 +773,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
         binary_vectors: Option<&'a BinaryVectors>,
         pq_bound: Option<&'a PQBound>,
         landmark_index: Option<&'a LandmarkIndex>,
-        node_cluster_map: &'a [ClusterId],
+        node_cluster_map: &'a [Option<ClusterId>],
         query: QueryContext<'a>,
     ) -> Self {
         Self {
@@ -1664,7 +1664,7 @@ pub fn dfrr_search_with_strategy(
 fn adapt_cone_from_results(
     state: &mut SearchState,
     rank_index: &RankIndex,
-    node_cluster_map: &[ClusterId],
+    node_cluster_map: &[Option<ClusterId>],
     query: QueryContext<'_>,
 ) {
     let Some(ref mut gate) = state.cone_gate else {
@@ -1676,7 +1676,7 @@ fn adapt_cone_from_results(
     let mut cos_angles: Vec<f32> = Vec::new();
 
     for candidate in state.best_results.candidate_views() {
-        let Some(&cluster) = node_cluster_map.get(candidate.node().as_u32() as usize) else {
+        let Some(&Some(cluster)) = node_cluster_map.get(candidate.node().as_u32() as usize) else {
             continue;
         };
         let Some(centroid) = centroids.get(&cluster) else {
@@ -2019,7 +2019,7 @@ fn expand_batch_neighbors<V: VectorStore>(
             // This is the cheapest gate (O(1) index + hashset), checked ABOVE BQ1
             // and distance computation to avoid wasting compute on regions
             // the cone has already eliminated.
-            if let Some(&cluster) = execution.node_cluster_map.get(neighbor.as_u32() as usize)
+            if let Some(&Some(cluster)) = execution.node_cluster_map.get(neighbor.as_u32() as usize)
                 && !state.cone_mask.is_admitted(cluster)
             {
                 state.metrics.cone_pruned += 1;
