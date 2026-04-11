@@ -1605,7 +1605,13 @@ fn build_pq_bound_if_eligible(
         )
     })?;
 
-    // 2. Extract report (borrow) → evaluate decision gate.
+    // 2. Extract report (borrow) for observability. On the warm path the
+    //    collector has zero observations (no queries have run), so the
+    //    decision is always `Insufficient`. We log the decision but only
+    //    block activation on an explicit `Skip` (which requires 500+
+    //    observations proving PQ bounds are too loose to be useful).
+    //    `Insufficient` means "not enough data to judge" → optimistically
+    //    activate so PQ UB is available from the first query.
     let report = collector.report();
     let decision = report.decision();
     tracing::info!(
@@ -1615,37 +1621,33 @@ fn build_pq_bound_if_eligible(
         "PQ tightness decision evaluated"
     );
 
-    match decision {
-        PQDecision::Integrate | PQDecision::Partial => {
-            // 3. Consume collector → PQBound (codes MOVED, observation buffer freed).
-            let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-            let pq_bound =
-                crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors).map_err(|error| {
-                    ErrorEnvelope::invariant(
-                        ErrorCode::new("vector", "dfrr_pq_bound_build"),
-                        format!("PQ bound construction failed: {error}"),
-                    )
-                })?;
-
-            // 4. Build PQ-distance CDFs in the rank index for ClusterPercentile composition.
-            let mut rank_index = rank_index;
-            rank_index.build_pq_cdf(&pq_bound);
-            tracing::info!(
-                n_vectors,
-                safety_margin = pq_config.safety_margin,
-                "PQ bound constructed and PQ CDFs built"
-            );
-
-            Ok((Some(pq_bound), rank_index))
-        },
-        PQDecision::Skip | PQDecision::Insufficient => {
-            tracing::info!(
-                ?decision,
-                "PQ bounds skipped — rank-based pruning sufficient"
-            );
-            Ok((None, rank_index))
-        },
+    if decision == PQDecision::Skip {
+        tracing::info!(
+            "PQ bounds explicitly skipped — tightness report indicates bounds are too loose"
+        );
+        return Ok((None, rank_index));
     }
+
+    // 3. Consume collector → PQBound (codes MOVED, observation buffer freed).
+    let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+    let pq_bound = crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors).map_err(|error| {
+        ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_pq_bound_build"),
+            format!("PQ bound construction failed: {error}"),
+        )
+    })?;
+
+    // 4. Build PQ-distance CDFs in the rank index for ClusterPercentile composition.
+    let mut rank_index = rank_index;
+    rank_index.build_pq_cdf(&pq_bound);
+    tracing::info!(
+        ?decision,
+        n_vectors,
+        safety_margin = pq_config.safety_margin,
+        "PQ bound constructed and PQ CDFs built"
+    );
+
+    Ok((Some(pq_bound), rank_index))
 }
 
 /// Build a `LandmarkIndex` if the PQ bound config has landmarks enabled.
