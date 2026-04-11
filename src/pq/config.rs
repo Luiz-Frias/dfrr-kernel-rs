@@ -6,8 +6,12 @@
 use super::error::PQError;
 use serde::{Deserialize, Serialize};
 
-/// Default sub-vector dimensionality (standard sweet spot for PQ).
-const DEFAULT_SUB_DIM: usize = 8;
+/// Default sub-vector dimensionality.
+///
+/// Larger `sub_dim` = fewer sub-vectors = tighter approximation but coarser
+/// quantization. For 384-dim: `sub_dim=192` gives `n_sub=2` (minimal quantization),
+/// `sub_dim=8` gives `n_sub=48` (aggressive). Starting high for correctness.
+const DEFAULT_SUB_DIM: usize = 192;
 
 /// Default centroids per sub-quantizer (u8 code space).
 const DEFAULT_N_CENTROIDS: usize = 256;
@@ -166,18 +170,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn for_dimension_384_produces_48_sub_vectors() {
+    fn for_dimension_384_produces_2_sub_vectors() {
         let config = PQConfig::for_dimension(384).unwrap();
-        assert_eq!(config.n_sub, 48);
-        assert_eq!(config.sub_dim, 8);
+        assert_eq!(config.n_sub, 2);
+        assert_eq!(config.sub_dim, 192);
         assert_eq!(config.n_centroids, 256);
     }
 
     #[test]
-    fn for_dimension_768_produces_96_sub_vectors() {
+    fn for_dimension_768_produces_4_sub_vectors() {
         let config = PQConfig::for_dimension(768).unwrap();
-        assert_eq!(config.n_sub, 96);
-        assert_eq!(config.sub_dim, 8);
+        assert_eq!(config.n_sub, 4);
+        assert_eq!(config.sub_dim, 192);
     }
 
     #[test]
@@ -192,7 +196,7 @@ mod tests {
         assert!(matches!(
             err,
             PQError::DimensionMismatch {
-                sub_dim: 8,
+                sub_dim: 192,
                 remainder: 1,
                 ..
             }
@@ -223,6 +227,6 @@ mod tests {
         let config = ShadowPQConfig::for_dimension(384).unwrap();
         assert!(config.enabled);
         assert!((config.sample_rate - 1.0).abs() < f32::EPSILON);
-        assert_eq!(config.codebook.n_sub, 48);
+        assert_eq!(config.codebook.n_sub, 2);
     }
 }
