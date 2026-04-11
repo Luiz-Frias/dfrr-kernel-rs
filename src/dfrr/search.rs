@@ -2075,6 +2075,12 @@ fn expand_batch_neighbors<V: VectorStore>(
             // is negligible compared to one cache miss saved).
             if let Some(&future_neighbor) = neighbors.get(i + PREFETCH_AHEAD) {
                 execution.vectors.prefetch_node(future_neighbor);
+                // Prefetch PQ codes alongside vector data — one cache line (48B
+                // at n_sub=48) per node. Hides the code fetch latency for
+                // approximate_distance() which fires after cosine_distance().
+                if let Some(pq) = execution.pq_bound {
+                    pq.prefetch_code(future_neighbor);
+                }
             }
 
             let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;

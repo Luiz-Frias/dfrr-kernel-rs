@@ -260,6 +260,20 @@ impl PQBound {
         &self.codes
     }
 
+    /// Prefetch the PQ code bytes for a future candidate node.
+    ///
+    /// Issues a software prefetch hint for the code slice at
+    /// `codes[node * n_sub]`. At `n_sub=48`, this is 48 bytes — fits in a
+    /// single cache line (64B on ARM/x86). Call `PREFETCH_AHEAD` neighbors
+    /// ahead in the expansion loop alongside `prefetch_node` for vectors.
+    #[inline]
+    pub fn prefetch_code(&self, node: NodeId) {
+        let start = node.as_u32() as usize * self.n_sub;
+        if let Some(ptr) = self.codes.get(start..).map(<[u8]>::as_ptr) {
+            crate::dfrr::prefetch::prefetch_read_data(ptr);
+        }
+    }
+
     /// Raw code slice for a node. Returns `None` if the node index is out of
     /// range — unreachable when the bound was constructed with the correct
     /// vector count.
