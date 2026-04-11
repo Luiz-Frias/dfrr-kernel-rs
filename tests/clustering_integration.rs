@@ -237,6 +237,8 @@ fn clustered_rank_index_enables_pruning() {
         &graph,
         &vectors,
         None,
+        None,
+        None,
         query,
         5,
         &rank_index,
@@ -524,4 +526,254 @@ fn default_config_backward_compatible() {
         "item_5",
         "self-query should return the same vector as top match"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: dfrr_search_with_strategy_new_params_accept_none
+// ---------------------------------------------------------------------------
+
+/// Verify that `dfrr_search_with_strategy` works correctly with the new
+/// `pq_bound: None` and `landmark_index: None` parameters (Phase 09 addition).
+///
+/// These parameters are the new `None` call-sites added in the PR diff.
+/// When both are `None`, the search should behave identically to the baseline
+/// (no PQ UB overlay, no landmark pruning), and the new metrics fields in
+/// `DfrrSearchMetrics` should remain at their zero/default values.
+#[test]
+fn dfrr_search_with_strategy_new_params_accept_none() {
+    let dim = 16;
+    let count = 40;
+    let raw_vectors = generate_test_vectors(count, dim);
+    let slices: Vec<&[f32]> = raw_vectors.iter().map(|v| v.as_slice()).collect();
+
+    let vectors =
+        Float32Vectors::from_f32(slices.as_slice()).expect("Float32Vectors build should succeed");
+
+    let config = DfrrConfig {
+        max_neighbors: 8,
+        ef_construction: 32,
+        ef_search: 16,
+        max_levels: 4,
+    };
+
+    let mut graph =
+        FlatGraph::new(config.max_levels, config.max_neighbors).expect("FlatGraph::new");
+    build_graph(&mut graph, &vectors, config).expect("build_graph");
+
+    let (rank_index, _cluster_ids) = build_multi_cluster_rank_index(&vectors, 2, dim);
+
+    let query = &raw_vectors[0];
+
+    // Call with both new params as None — should succeed without errors.
+    let result = dfrr_search_with_strategy(
+        &graph,
+        &vectors,
+        None, // binary_vectors
+        None, // pq_bound (new param)
+        None, // landmark_index (new param)
+        query,
+        5,
+        &rank_index,
+        QueryRankStrategy::NearestCentroid {
+            fallback_cluster: None,
+        },
+        DfrrLoopConfig::default(),
+    )
+    .expect("dfrr_search_with_strategy should succeed with None params");
+
+    // Basic correctness: should return results.
+    assert!(
+        !result.results.is_empty(),
+        "search should return results with None pq_bound and None landmark_index"
+    );
+
+    // PQ-specific metrics should be zero since pq_bound = None.
+    assert_eq!(
+        result.metrics.pq_ub_evaluated, 0,
+        "pq_ub_evaluated should be 0 when pq_bound is None"
+    );
+    assert_eq!(
+        result.metrics.pq_ub_skipped, 0,
+        "pq_ub_skipped should be 0 when pq_bound is None"
+    );
+    assert_eq!(
+        result.metrics.deferred_scores, 0,
+        "deferred_scores should be 0 when pq_bound is None"
+    );
+    assert_eq!(
+        result.metrics.landmark_pruned, 0,
+        "landmark_pruned should be 0 when landmark_index is None"
+    );
+
+    // Cone gate doesn't activate without PQ UB, so cone_pruned should be 0.
+    assert_eq!(
+        result.metrics.cone_pruned, 0,
+        "cone_pruned should be 0 when pq_bound is None"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: cluster_for_node_correctness_after_build
+// ---------------------------------------------------------------------------
+
+/// Verify that `RankIndex::cluster_for_node` returns correct cluster assignments
+/// after building a multi-cluster rank index.
+///
+/// Tests the new `node_clusters` reverse-map field added in the PR diff.
+#[test]
+fn cluster_for_node_correctness_after_build() {
+    let dim = 8;
+    let count = 20;
+    let raw_vectors = generate_test_vectors(count, dim);
+    let slices: Vec<&[f32]> = raw_vectors.iter().map(|v| v.as_slice()).collect();
+
+    let vectors =
+        Float32Vectors::from_f32(slices.as_slice()).expect("Float32Vectors build should succeed");
+
+    let cluster_count = 3;
+    let (rank_index, cluster_ids) = build_multi_cluster_rank_index(&vectors, cluster_count, dim);
+
+    // Build a round-robin assignment map to verify against.
+    // build_multi_cluster_rank_index assigns node i to cluster i % cluster_count.
+    for i in 0..count {
+        let node = NodeId::new(i as u32).expect("valid node id");
+        let expected_cluster_idx = i % cluster_count;
+        let expected_cluster = cluster_ids[expected_cluster_idx];
+
+        let actual = rank_index.cluster_for_node(node);
+        assert_eq!(
+            actual,
+            Some(expected_cluster),
+            "node {i} should be in cluster {expected_cluster_idx} (cluster_id={}), got {:?}",
+            expected_cluster.as_u32(),
+            actual
+        );
+    }
+
+    // Out-of-range node should return None.
+    let out_of_range = NodeId::new(count as u32 + 10).expect("valid node id");
+    assert_eq!(
+        rank_index.cluster_for_node(out_of_range),
+        None,
+        "out-of-range node should return None"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: node_cluster_map_size_matches_vector_count
+// ---------------------------------------------------------------------------
+
+/// Verify that `RankIndex::node_cluster_map` returns a slice of the correct
+/// length (equals the number of indexed nodes) after build.
+#[test]
+fn node_cluster_map_size_matches_vector_count() {
+    let dim = 8;
+    let count = 30;
+    let raw_vectors = generate_test_vectors(count, dim);
+    let slices: Vec<&[f32]> = raw_vectors.iter().map(|v| v.as_slice()).collect();
+
+    let vectors =
+        Float32Vectors::from_f32(slices.as_slice()).expect("Float32Vectors build should succeed");
+
+    let (rank_index, _) = build_multi_cluster_rank_index(&vectors, 4, dim);
+
+    let map = rank_index.node_cluster_map();
+    assert_eq!(
+        map.len(),
+        count,
+        "node_cluster_map length ({}) should equal vector count ({})",
+        map.len(),
+        count
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: rank_index_has_pq_cdf_false_without_build_pq_cdf
+// ---------------------------------------------------------------------------
+
+/// Verify that `has_pq_cdf` returns false before `build_pq_cdf` is called.
+/// After a fresh `RankIndex::build`, no PQ CDFs exist.
+#[test]
+fn rank_index_has_pq_cdf_false_without_build() {
+    let dim = 8;
+    let count = 20;
+    let raw_vectors = generate_test_vectors(count, dim);
+    let slices: Vec<&[f32]> = raw_vectors.iter().map(|v| v.as_slice()).collect();
+
+    let vectors =
+        Float32Vectors::from_f32(slices.as_slice()).expect("Float32Vectors build should succeed");
+
+    let (rank_index, _) = build_multi_cluster_rank_index(&vectors, 2, dim);
+
+    assert!(
+        !rank_index.has_pq_cdf(),
+        "has_pq_cdf should be false before build_pq_cdf is called"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: search_metrics_cone_selectivity_with_no_centroids
+// ---------------------------------------------------------------------------
+
+/// When the rank index has no centroids (no centroid-routing was configured),
+/// the cone gate cannot evaluate any clusters, so:
+/// - cone_pruned = 0 (no pruning occurred — no PQ UB either)
+/// - The search still completes successfully.
+///
+/// This covers the path where `evaluate_centroids` is called with an empty map.
+#[test]
+fn search_metrics_fields_are_accessible_on_result() {
+    let dim = 16;
+    let count = 40;
+    let raw_vectors = generate_test_vectors(count, dim);
+    let slices: Vec<&[f32]> = raw_vectors.iter().map(|v| v.as_slice()).collect();
+
+    let vectors =
+        Float32Vectors::from_f32(slices.as_slice()).expect("vectors");
+
+    let config = DfrrConfig {
+        max_neighbors: 8,
+        ef_construction: 32,
+        ef_search: 16,
+        max_levels: 4,
+    };
+
+    let mut graph =
+        FlatGraph::new(config.max_levels, config.max_neighbors).expect("graph");
+    build_graph(&mut graph, &vectors, config).expect("build");
+
+    let (rank_index, _cluster_ids) = build_multi_cluster_rank_index(&vectors, 2, dim);
+
+    let query = &raw_vectors[3];
+    let result = dfrr_search_with_strategy(
+        &graph,
+        &vectors,
+        None,
+        None,
+        None,
+        query,
+        5,
+        &rank_index,
+        QueryRankStrategy::NearestCentroid { fallback_cluster: None },
+        DfrrLoopConfig::default(),
+    )
+    .expect("search");
+
+    // All new Phase 09 metrics should be accessible (not panic on access).
+    let _ = result.metrics.pq_ub_evaluated;
+    let _ = result.metrics.pq_ub_skipped;
+    let _ = result.metrics.deferred_scores;
+    let _ = result.metrics.cone_pruned;
+    let _ = result.metrics.cone_selectivity;
+    let _ = result.metrics.landmark_pruned;
+
+    // Without PQ UB wired, none of these should fire.
+    assert_eq!(result.metrics.pq_ub_evaluated, 0);
+    assert_eq!(result.metrics.pq_ub_skipped, 0);
+    assert_eq!(result.metrics.deferred_scores, 0);
+    assert_eq!(result.metrics.cone_pruned, 0);
+    assert_eq!(result.metrics.landmark_pruned, 0);
+
+    // Search should still produce results.
+    assert!(!result.results.is_empty(), "search should produce results");
 }
