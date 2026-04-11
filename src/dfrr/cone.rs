@@ -324,9 +324,9 @@ impl ConeGate {
             return;
         }
 
-        // Convert to angle, add 10% margin, clamp to floor.
+        // Convert to angle, add 10% margin, clamp to [min_theta, current theta_max].
         let worst_angle = min_cos.clamp(-1.0, 1.0).acos();
-        let new_theta = (worst_angle * 1.1).clamp(self.min_theta, std::f32::consts::FRAC_PI_2);
+        let new_theta = (worst_angle * 1.1).clamp(self.min_theta, self.theta_max);
 
         // Only narrow, never widen beyond current setting.
         if new_theta < self.theta_max {
@@ -350,8 +350,9 @@ impl ConeGate {
 // ---------------------------------------------------------------------------
 
 /// Normalize a vector to unit length in-place. Returns `false` if zero-norm.
+#[cfg(test)]
 #[must_use]
-pub fn normalize_to_unit(v: &mut [f32]) -> bool {
+fn normalize_to_unit(v: &mut [f32]) -> bool {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
     if norm_sq <= f32::EPSILON {
         return false;
