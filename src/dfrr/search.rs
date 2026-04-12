@@ -2481,10 +2481,10 @@ fn run_secondary_expansion<V: VectorStore>(
         }
         state.metrics.pulls += 1;
 
-        // Deferred scoring: when PQ active, pulled candidates have PQ distance
-        // only. Score with true cosine distance before expanding neighbors.
-        // Same logic as the main expand_level loop — must be shared here too.
-        if execution.pq_active() {
+        // Deferred scoring: only in Deferred mode. In Immediate mode,
+        // candidates were already scored at push time — skip to avoid
+        // double-counting expansions.
+        if execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred {
             for entry in &batch {
                 let true_dist = cosine_distance(
                     execution.query,
@@ -2496,6 +2496,11 @@ fn run_secondary_expansion<V: VectorStore>(
                 state.metrics.expansions += 1;
                 state.best_results.insert(entry.node, true_dist);
             }
+
+            // Refresh cached angular threshold after scoring so landmark LB
+            // checks in the subsequent expand_batch_neighbors use a current value.
+            let threshold_after = state.best_results.admission_threshold();
+            state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
         }
 
         expand_batch_neighbors(
