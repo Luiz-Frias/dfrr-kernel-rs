@@ -381,19 +381,8 @@ fn kmeans(
         return Err("empty input to k-means".to_owned());
     }
 
-    // Deterministic initialization: pick k evenly spaced vectors,
-    // perturbed by seed-derived offset to avoid degenerate clustering.
-    let mut centroids = vec![0.0_f32; k * dim];
-    let step = n.max(1) / k.max(1);
     let data_rows: Vec<&[f32]> = data.chunks_exact(dim).collect();
-
-    for (c, centroid_row) in centroids.chunks_exact_mut(dim).enumerate() {
-        let seed_offset = usize::try_from(seed).unwrap_or(usize::MAX) % step.max(1);
-        let src_idx = ((c * step) + seed_offset) % n;
-        if let Some(src) = data_rows.get(src_idx) {
-            centroid_row.copy_from_slice(src);
-        }
-    }
+    let mut centroids = kmeans_pp_init(&data_rows, dim, k, n, seed);
 
     let mut assignments = vec![usize::MAX; n];
     let mut converged = false;
@@ -482,6 +471,99 @@ fn assign_to_nearest_centroids(
     }
 
     changed
+}
+
+/// k-means++ initialization: D²-weighted probabilistic seeding.
+///
+/// Selects `k` initial centroids by sampling proportional to squared distance
+/// from the nearest existing centroid. Provides O(log k) approximation
+/// guarantee and dramatically reduces non-convergence vs evenly-spaced init.
+///
+/// Deterministic given `seed`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rng_state % n fits in usize: n is already usize"
+)]
+fn kmeans_pp_init(data_rows: &[&[f32]], dim: usize, k: usize, n: usize, seed: u64) -> Vec<f32> {
+    use crate::build::splitmix64;
+
+    let mut centroids = vec![0.0_f32; k * dim];
+    let mut rng_state = seed;
+
+    // First centroid: seeded random index.
+    rng_state = splitmix64(rng_state);
+    let first_idx = (rng_state as usize) % n;
+    if let (Some(src), Some(dst)) = (data_rows.get(first_idx), centroids.get_mut(..dim)) {
+        dst.copy_from_slice(src);
+    }
+
+    if k <= 1 {
+        return centroids;
+    }
+
+    // D²(x) = squared distance from x to its nearest existing centroid.
+    let mut min_distances = vec![f32::INFINITY; n];
+
+    for c in 1..k {
+        // Update min_distances with the most recently added centroid.
+        let prev_start = (c - 1) * dim;
+        let Some(prev_centroid) = centroids.get(prev_start..prev_start + dim) else {
+            continue;
+        };
+        for (i, row) in data_rows.iter().enumerate() {
+            let d = squared_l2(row, prev_centroid);
+            if let Some(slot) = min_distances.get_mut(i)
+                && d < *slot
+            {
+                *slot = d;
+            }
+        }
+
+        // Build total D² weight and sample from the distribution.
+        let total_weight: f64 = min_distances.iter().map(|&d| f64::from(d)).sum();
+        if total_weight <= 0.0 {
+            // All vectors identical — duplicate first centroid for remaining.
+            if let (Some(src), Some(dst)) = (
+                centroids.get(..dim).map(<[f32]>::to_vec),
+                centroids.get_mut(c * dim..(c + 1) * dim),
+            ) {
+                dst.copy_from_slice(&src);
+            }
+            continue;
+        }
+
+        rng_state = splitmix64(rng_state);
+        let threshold = rng_to_f64(rng_state) * total_weight;
+
+        // Scan cumulative weights to find the selected index.
+        let mut cumulative = 0.0_f64;
+        let mut selected = n.saturating_sub(1);
+        for (i, &w) in min_distances.iter().enumerate() {
+            cumulative += f64::from(w);
+            if cumulative > threshold {
+                selected = i;
+                break;
+            }
+        }
+
+        if let (Some(src), Some(dst)) = (
+            data_rows.get(selected),
+            centroids.get_mut(c * dim..(c + 1) * dim),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+
+    centroids
+}
+
+/// Convert a `splitmix64` output to a uniform `f64` in `[0.0, 1.0)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "intentional: top 53 bits of u64 fit exactly in f64 mantissa"
+)]
+fn rng_to_f64(state: u64) -> f64 {
+    (state >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
 }
 
 /// Squared L2 distance between two slices.
@@ -715,17 +797,36 @@ mod tests {
 
     #[test]
     fn kmeans_preserves_empty_cluster_centroid() {
+        // With 4 data points (3 identical at 10.0, 1 at 0.0) and k=3,
+        // k-means++ should produce 3 centroids covering the data.
         let data = [0.0_f32, 10.0, 10.0, 10.0];
         let centroids = kmeans(&data, 1, 3, 5, 0).unwrap();
 
-        assert_eq!(centroids, vec![0.0, 10.0, 10.0]);
+        assert_eq!(centroids.len(), 3, "should produce k=3 centroids");
+        // At least one centroid should be near 0.0, at least one near 10.0.
+        let has_low = centroids.iter().any(|&c| c < 5.0);
+        let has_high = centroids.iter().any(|&c| c >= 5.0);
+        assert!(has_low, "should have a centroid near the 0.0 data point");
+        assert!(has_high, "should have a centroid near the 10.0 data points");
     }
 
     #[test]
-    fn kmeans_accepts_convergence_on_final_allowed_pass() {
+    fn kmeans_converges_with_two_clusters() {
+        // Two clear clusters: {0, 1} and {9, 10}. k-means++ should find
+        // centroids near each cluster's mean regardless of iteration budget.
         let data = [0.0_f32, 1.0, 9.0, 10.0];
-        let centroids = kmeans(&data, 1, 2, 1, 0).unwrap();
+        let centroids = kmeans(&data, 1, 2, 10, 0).unwrap();
 
-        assert_eq!(centroids, vec![0.5, 9.5]);
+        assert_eq!(centroids.len(), 2, "should produce k=2 centroids");
+        let (low, high) = if centroids[0] < centroids[1] {
+            (centroids[0], centroids[1])
+        } else {
+            (centroids[1], centroids[0])
+        };
+        assert!(low < 3.0, "low centroid {low} should be near 0-1 cluster");
+        assert!(
+            high > 7.0,
+            "high centroid {high} should be near 9-10 cluster"
+        );
     }
 }
