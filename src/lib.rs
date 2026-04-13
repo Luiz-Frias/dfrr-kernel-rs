@@ -72,8 +72,9 @@ pub use dfrr::rank::{
 };
 pub use dfrr::search::{
     Bq1Threshold, Bq1ThresholdMode, C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT,
-    DfrrLoopConfig, DfrrSearchMetrics, DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy,
-    MaxIterations, c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
+    ClusterRankingConfig, ClusterRankingStrategy, DfrrLoopConfig, DfrrSearchMetrics,
+    DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
+    c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
 pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 pub use errors::{
