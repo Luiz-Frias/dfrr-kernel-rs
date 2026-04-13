@@ -29,7 +29,7 @@ use crate::dfrr::distance::{
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::landmarks::{LandmarkIndex, QueryLandmarkDistances, cosine_to_angular_threshold};
 use crate::dfrr::pivots::{
-    PivotConfig, PivotRouting, choose_pivots_with_routing, select_descent_pivots,
+    PivotConfig, PivotRouting, PivotScratch, choose_pivots_with_routing_in, select_descent_pivots,
 };
 use crate::dfrr::rank::{
     ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
@@ -916,6 +916,8 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
 struct SearchWorkspace {
     /// Reused scratch for vector dequantization/distance evaluation.
     scratch: Vec<f32>,
+    /// Reused scratch for query-time pivot collection.
+    pivot_scratch: PivotScratch,
     /// Reused neighbor buffer for graph expansion.
     neighbor_buf: Vec<NodeId>,
     /// Pre-allocated PQ ADC distance table (refilled per query, not heap-allocated).
@@ -928,11 +930,11 @@ impl SearchWorkspace {
             let (n_sub, n_centroids) = pq.table_dimensions();
             PQDistanceTable::with_capacity(n_sub, n_centroids)
         });
+        let max_neighbors = graph.level(0).map_or(32, |l| l.max_neighbors() as usize);
         Self {
             scratch: vec![0.0_f32; vectors.dimension()],
-            neighbor_buf: Vec::with_capacity(
-                graph.level(0).map_or(32, |l| l.max_neighbors() as usize),
-            ),
+            pivot_scratch: PivotScratch::new(vectors.dimension(), vectors.len(), max_neighbors),
+            neighbor_buf: Vec::with_capacity(max_neighbors),
             pq_table,
         }
     }
@@ -1523,7 +1525,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             self.cluster_state.0,
             self.config,
         )?;
-        let workspace = prepare_search_workspace(self.execution)?;
+        let mut workspace = prepare_search_workspace(self.execution)?;
 
         let (cone_gate, cone_mask, min_admitted, cone_pruned, cone_selectivity) =
             prepare_cone_routing_for_query(
@@ -1548,6 +1550,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             self.config,
             top_level,
             &cone_mask,
+            &mut workspace,
         )?;
         trace!(
             phase = "cone_evaluation",
@@ -1600,6 +1603,7 @@ fn prepare_initial_pivots<V: VectorStore>(
     config: DfrrLoopConfig,
     top_level: u8,
     cone_mask: &ConeMask,
+    workspace: &mut SearchWorkspace,
 ) -> Result<InitialPivotRouting, SearchError> {
     let query_landmark_distances = execution
         .landmark_index
@@ -1620,7 +1624,7 @@ fn prepare_initial_pivots<V: VectorStore>(
         cone_mask,
         cluster_routing_allowlist.as_ref(),
     );
-    let mut pivots = choose_pivots_with_routing(
+    let mut pivots = choose_pivots_with_routing_in(
         execution.query.values,
         execution.graph,
         execution.vectors,
@@ -1632,6 +1636,7 @@ fn prepare_initial_pivots<V: VectorStore>(
                 node_cluster_map: execution.node_cluster_map,
                 admitted_clusters,
             }),
+        &mut workspace.pivot_scratch,
     )
     .map_err(pivot_to_search_error)?;
     let landmark_cluster_selectivity = if config.landmark_use.uses_cluster_routing() {
@@ -3915,6 +3920,7 @@ mod tests {
             }),
             workspace: SearchWorkspace {
                 scratch: Vec::new(),
+                pivot_scratch: PivotScratch::new(0, 4, 4),
                 neighbor_buf: Vec::new(),
                 pq_table: None,
             },
@@ -4797,6 +4803,7 @@ mod tests {
             bq1_policy: Bq1Policy::Disabled,
             workspace: SearchWorkspace {
                 scratch: vec![0.0; vectors.dimension()],
+                pivot_scratch: PivotScratch::new(vectors.dimension(), vectors.len(), 8),
                 neighbor_buf: Vec::new(),
                 pq_table: None,
             },

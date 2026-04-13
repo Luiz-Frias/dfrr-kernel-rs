@@ -79,6 +79,66 @@ struct ScoredPivot {
     distance: f32,
 }
 
+/// Reusable scratch space for query-time pivot collection.
+#[derive(Debug)]
+pub struct PivotScratch {
+    scratch: Vec<f32>,
+    seen_marks: Vec<u32>,
+    visit_token: u32,
+    first_hop: Vec<NodeId>,
+    candidates: Vec<ScoredPivot>,
+}
+
+impl PivotScratch {
+    /// Allocate scratch buffers sized for the current vector store and graph fanout.
+    #[must_use]
+    pub fn new(dimension: usize, node_count: usize, max_neighbors: usize) -> Self {
+        let candidate_cap = max_neighbors
+            .saturating_mul(max_neighbors.saturating_add(2))
+            .max(1);
+        Self {
+            scratch: vec![0.0_f32; dimension],
+            seen_marks: vec![0_u32; node_count],
+            visit_token: 0,
+            first_hop: Vec::with_capacity(max_neighbors.max(1)),
+            candidates: Vec::with_capacity(candidate_cap),
+        }
+    }
+
+    fn next_visit_token(&mut self) -> u32 {
+        self.visit_token = self.visit_token.wrapping_add(1);
+        if self.visit_token == 0 {
+            self.seen_marks.fill(0);
+            self.visit_token = 1;
+        }
+        self.visit_token
+    }
+
+    fn mark_seen(&mut self, node: NodeId) -> bool {
+        let idx = node.as_u32() as usize;
+        let token = self.next_visit_token_if_needed();
+        self.seen_marks.get_mut(idx).is_some_and(|slot| {
+            let was_seen = *slot == token;
+            *slot = token;
+            was_seen
+        })
+    }
+
+    fn next_visit_token_if_needed(&mut self) -> u32 {
+        if self.visit_token == 0 {
+            self.next_visit_token()
+        } else {
+            self.visit_token
+        }
+    }
+
+    fn reset_for_query(&mut self) {
+        let _ = self.next_visit_token();
+        self.first_hop.clear();
+        self.candidates.clear();
+    }
+}
+
 /// Optional query-time routing gate for pivot collection.
 #[derive(Debug, Clone, Copy)]
 pub struct PivotRouting<'a> {
@@ -104,7 +164,11 @@ pub fn choose_pivots(
     level: u8,
     config: PivotConfig,
 ) -> Result<Vec<NodeId>, PivotError> {
-    choose_pivots_with_routing(query, graph, vectors, level, config, None)
+    let max_neighbors = graph
+        .level(level)
+        .map_or(32, |layer| layer.max_neighbors() as usize);
+    let mut scratch = PivotScratch::new(vectors.dimension(), vectors.len(), max_neighbors);
+    choose_pivots_with_routing_in(query, graph, vectors, level, config, None, &mut scratch)
 }
 
 /// Choose initial pivots from the graph enterpoint and its neighbors, with an
@@ -122,75 +186,58 @@ pub fn choose_pivots_with_routing(
     config: PivotConfig,
     routing: Option<PivotRouting<'_>>,
 ) -> Result<Vec<NodeId>, PivotError> {
+    let max_neighbors = graph
+        .level(level)
+        .map_or(32, |layer| layer.max_neighbors() as usize);
+    let mut scratch = PivotScratch::new(vectors.dimension(), vectors.len(), max_neighbors);
+    choose_pivots_with_routing_in(query, graph, vectors, level, config, routing, &mut scratch)
+}
+
+/// Choose pivots using caller-provided reusable scratch space.
+pub fn choose_pivots_with_routing_in(
+    query: &[f32],
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    level: u8,
+    config: PivotConfig,
+    routing: Option<PivotRouting<'_>>,
+    pivot_scratch: &mut PivotScratch,
+) -> Result<Vec<NodeId>, PivotError> {
     config.validate()?;
+    pivot_scratch.reset_for_query();
     let query_norm_sq = query_norm_sq(query);
-    let mut scratch = vec![0.0_f32; vectors.dimension()];
 
     let enterpoint = graph
         .entrypoint_for_level(level)
         .ok_or(PivotError::NoPivotsAvailable)?;
     let layer = graph.level(level)?;
 
-    let mut candidates: Vec<ScoredPivot> = Vec::with_capacity(config.pivot_count * 2);
-    let mut seen = HashSet::new();
-
-    // Start with the enterpoint.
-    if pivot_routing_allows_node(routing, enterpoint) {
-        let ep_distance = cosine_distance(query, enterpoint, vectors, query_norm_sq, &mut scratch)?;
-        candidates.push(ScoredPivot {
-            node: enterpoint,
-            distance: ep_distance,
-        });
-    }
-    seen.insert(enterpoint);
-
-    // 1-hop: expand through enterpoint's neighbors at this level.
-    let neighbors = layer.active_neighbors(enterpoint)?;
-    let mut first_hop_expansion = Vec::with_capacity(neighbors.len());
-    for neighbor in neighbors {
-        if seen.contains(&neighbor) {
-            continue;
-        }
-        seen.insert(neighbor);
-        if !pivot_routing_allows_node(routing, neighbor) {
-            continue;
-        }
-        let d = cosine_distance(query, neighbor, vectors, query_norm_sq, &mut scratch)?;
-        candidates.push(ScoredPivot {
-            node: neighbor,
-            distance: d,
-        });
-        first_hop_expansion.push(neighbor);
-    }
-
-    // 2-hop: expand through each 1-hop neighbor's neighbors.
-    // Widens the candidate pool from ~17 to ~289, giving much better
-    // pivot selection for queries far from the enterpoint.
-    for &hop_node in &first_hop_expansion {
-        if let Ok(hop_neighbors) = layer.active_neighbors(hop_node) {
-            for neighbor in hop_neighbors {
-                if seen.contains(&neighbor) {
-                    continue;
-                }
-                seen.insert(neighbor);
-                if !pivot_routing_allows_node(routing, neighbor) {
-                    continue;
-                }
-                let d = cosine_distance(query, neighbor, vectors, query_norm_sq, &mut scratch)?;
-                candidates.push(ScoredPivot {
-                    node: neighbor,
-                    distance: d,
-                });
-            }
-        }
-    }
+    collect_entrypoint_pivot(
+        query,
+        vectors,
+        query_norm_sq,
+        enterpoint,
+        routing,
+        pivot_scratch,
+    )?;
+    collect_first_hop_pivots(
+        query,
+        vectors,
+        query_norm_sq,
+        layer,
+        enterpoint,
+        routing,
+        pivot_scratch,
+    )?;
+    collect_second_hop_pivots(query, vectors, query_norm_sq, layer, routing, pivot_scratch)?;
 
     trace!(
         phase = "pivot_candidates",
         level,
         enterpoint = enterpoint.as_u32(),
-        candidate_count = candidates.len(),
-        candidates = ?candidates
+        candidate_count = pivot_scratch.candidates.len(),
+        candidates = ?pivot_scratch
+            .candidates
             .iter()
             .map(|candidate| (candidate.node.as_u32(), candidate.distance))
             .collect::<Vec<_>>(),
@@ -198,7 +245,7 @@ pub fn choose_pivots_with_routing(
     );
 
     // Sort: distance ascending, then node id ascending (deterministic).
-    candidates.sort_by(|a, b| {
+    pivot_scratch.candidates.sort_by(|a, b| {
         OrderedFloat(a.distance)
             .cmp(&OrderedFloat(b.distance))
             .then_with(|| a.node.as_u32().cmp(&b.node.as_u32()))
@@ -207,8 +254,9 @@ pub fn choose_pivots_with_routing(
     trace!(
         phase = "pivot_candidates_sorted",
         level,
-        candidate_count = candidates.len(),
-        candidates = ?candidates
+        candidate_count = pivot_scratch.candidates.len(),
+        candidates = ?pivot_scratch
+            .candidates
             .iter()
             .map(|candidate| (candidate.node.as_u32(), candidate.distance))
             .collect::<Vec<_>>(),
@@ -216,7 +264,8 @@ pub fn choose_pivots_with_routing(
     );
 
     // Take up to pivot_count.
-    let pivots: Vec<NodeId> = candidates
+    let pivots: Vec<NodeId> = pivot_scratch
+        .candidates
         .iter()
         .take(config.pivot_count)
         .map(|c| c.node)
@@ -230,6 +279,95 @@ pub fn choose_pivots_with_routing(
     );
 
     Ok(pivots)
+}
+
+fn collect_entrypoint_pivot(
+    query: &[f32],
+    vectors: &impl VectorStore,
+    query_norm_sq: f32,
+    enterpoint: NodeId,
+    routing: Option<PivotRouting<'_>>,
+    pivot_scratch: &mut PivotScratch,
+) -> Result<(), PivotError> {
+    if pivot_routing_allows_node(routing, enterpoint) {
+        let ep_distance = cosine_distance(
+            query,
+            enterpoint,
+            vectors,
+            query_norm_sq,
+            pivot_scratch.scratch.as_mut_slice(),
+        )?;
+        pivot_scratch.candidates.push(ScoredPivot {
+            node: enterpoint,
+            distance: ep_distance,
+        });
+    }
+    let _ = pivot_scratch.mark_seen(enterpoint);
+    Ok(())
+}
+
+fn collect_first_hop_pivots(
+    query: &[f32],
+    vectors: &impl VectorStore,
+    query_norm_sq: f32,
+    layer: &crate::graph::LevelGraph,
+    enterpoint: NodeId,
+    routing: Option<PivotRouting<'_>>,
+    pivot_scratch: &mut PivotScratch,
+) -> Result<(), PivotError> {
+    let neighbors = layer.active_neighbors(enterpoint)?;
+    for neighbor in neighbors {
+        if pivot_scratch.mark_seen(neighbor) || !pivot_routing_allows_node(routing, neighbor) {
+            continue;
+        }
+        let d = cosine_distance(
+            query,
+            neighbor,
+            vectors,
+            query_norm_sq,
+            pivot_scratch.scratch.as_mut_slice(),
+        )?;
+        pivot_scratch.candidates.push(ScoredPivot {
+            node: neighbor,
+            distance: d,
+        });
+        pivot_scratch.first_hop.push(neighbor);
+    }
+    Ok(())
+}
+
+fn collect_second_hop_pivots(
+    query: &[f32],
+    vectors: &impl VectorStore,
+    query_norm_sq: f32,
+    layer: &crate::graph::LevelGraph,
+    routing: Option<PivotRouting<'_>>,
+    pivot_scratch: &mut PivotScratch,
+) -> Result<(), PivotError> {
+    let first_hop_nodes = pivot_scratch.first_hop.clone();
+    for hop_node in first_hop_nodes {
+        if let Ok(hop_neighbors) = layer.active_neighbors(hop_node) {
+            for neighbor in hop_neighbors {
+                if pivot_scratch.mark_seen(neighbor)
+                    || !pivot_routing_allows_node(routing, neighbor)
+                {
+                    continue;
+                }
+                let d = cosine_distance(
+                    query,
+                    neighbor,
+                    vectors,
+                    query_norm_sq,
+                    pivot_scratch.scratch.as_mut_slice(),
+                )?;
+                pivot_scratch.candidates.push(ScoredPivot {
+                    node: neighbor,
+                    distance: d,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn pivot_routing_allows_node(routing: Option<PivotRouting<'_>>, node: NodeId) -> bool {
