@@ -43,6 +43,7 @@ use crate::search::SearchResult;
 use crate::types::NodeId;
 use crate::vectors::{BinaryVectors, VectorStore, quantize_query_to_binary};
 use ordered_float::OrderedFloat;
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -504,6 +505,25 @@ struct PendingNeighbor {
     bq1_hamming: Option<Bq1Distance>,
     bq1_decision: Bq1Decision,
 }
+
+#[derive(Debug, Clone, Copy)]
+enum EvaluatedNeighbor {
+    Immediate {
+        pending: PendingNeighbor,
+        true_dist: f32,
+        pq_dist: Option<f32>,
+    },
+    Deferred {
+        pending: PendingNeighbor,
+        pq_dist: f32,
+    },
+    Eager {
+        pending: PendingNeighbor,
+        true_dist: f32,
+    },
+}
+
+const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 32;
 
 struct InitialPivotRouting {
     pivots: Vec<NodeId>,
@@ -1676,7 +1696,7 @@ fn prepare_initial_pivots<V: VectorStore>(
     })
 }
 
-impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
+impl<'a, V: VectorStore + Sync> DfrrSearchPlan<'a, V, ReadyToSearch> {
     /// Execute DFRR search and transition plan into rerank/finalize phase.
     pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
         let mut pivots = self.pivots;
@@ -1758,7 +1778,7 @@ impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
 /// Returns `SearchError` on graph/vector access failures.
 pub fn dfrr_search(
     graph: &FlatGraph,
-    vectors: &impl VectorStore,
+    vectors: &(impl VectorStore + Sync),
     query: &[f32],
     top_k: usize,
     rank_index: &RankIndex,
@@ -1809,7 +1829,7 @@ pub fn dfrr_search(
 )]
 pub fn dfrr_search_with_strategy(
     graph: &FlatGraph,
-    vectors: &impl VectorStore,
+    vectors: &(impl VectorStore + Sync),
     binary_vectors: Option<&BinaryVectors>,
     pq_bound: Option<&PQBound>,
     landmark_index: Option<&LandmarkIndex>,
@@ -2259,7 +2279,7 @@ fn cluster_routing_decision(
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
-fn search_level<V: VectorStore>(
+fn search_level<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
     pivots: &[NodeId],
     level: u8,
@@ -2445,7 +2465,7 @@ fn seed_from_pivots<V: VectorStore>(
 }
 
 /// Run the main expansion loop for one level.
-fn expand_level<V: VectorStore>(
+fn expand_level<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     execution: SearchExecutionContext<'_, V>,
     level: u8,
@@ -2569,7 +2589,7 @@ fn expand_level<V: VectorStore>(
     Ok(())
 }
 
-fn expand_batch_neighbors<V: VectorStore>(
+fn expand_batch_neighbors<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
     execution: SearchExecutionContext<'_, V>,
@@ -2579,45 +2599,15 @@ fn expand_batch_neighbors<V: VectorStore>(
     pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    let pending = collect_pending_neighbors(layer, execution, level, batch, state)?;
-    for pending_neighbor in pending {
-        if execution.pq_active() && pq_scoring_mode == PqScoringMode::Immediate {
-            admit_neighbor_pq_immediate(
-                frontier,
-                pending_neighbor.node,
-                pending_neighbor.source,
-                pending_neighbor.level,
-                pending_neighbor.bq1_hamming,
-                pending_neighbor.bq1_decision,
-                rank_context,
-                execution,
-                state,
-            )?;
-        } else if execution.pq_active() {
-            let _ = admit_neighbor_pq_deferred(
-                frontier,
-                pending_neighbor.node,
-                pending_neighbor.source,
-                pending_neighbor.level,
-                pending_neighbor.bq1_hamming,
-                rank_context,
-                execution,
-                state,
-            )?;
-        } else {
-            admit_neighbor_eager(
-                frontier,
-                execution,
-                pending_neighbor.node,
-                pending_neighbor.source,
-                pending_neighbor.level,
-                pending_neighbor.bq1_hamming,
-                pending_neighbor.bq1_decision,
-                rank_context,
-                state,
-            )?;
-        }
-    }
+    let pending =
+        collect_pending_neighbors(layer, execution, level, batch, pq_scoring_mode, state)?;
+    let evaluated = evaluate_pending_neighbors(
+        execution,
+        state.workspace.pq_table.as_ref(),
+        pq_scoring_mode,
+        &pending,
+    )?;
+    apply_evaluated_neighbors(frontier, rank_context, state, &evaluated)?;
 
     Ok(())
 }
@@ -2627,6 +2617,7 @@ fn collect_pending_neighbors<V: VectorStore>(
     execution: SearchExecutionContext<'_, V>,
     level: u8,
     batch: &[FrontierEntry],
+    pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
 ) -> Result<Vec<PendingNeighbor>, SearchError> {
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
@@ -2700,6 +2691,28 @@ fn collect_pending_neighbors<V: VectorStore>(
                 continue;
             }
 
+            if execution.pq_active()
+                && pq_scoring_mode == PqScoringMode::Deferred
+                && state.landmark_use.uses_candidate_lower_bound()
+                && let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
+                    execution.landmark_index,
+                    &state.query_landmark_distances,
+                    state.cached_angular_threshold,
+                )
+                && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
+            {
+                state.metrics.landmark_pruned += 1;
+                trace!(
+                    phase = "candidate",
+                    level,
+                    source = entry.node.as_u32(),
+                    node = neighbor.as_u32(),
+                    decision = "landmark_prune",
+                    "dfrr pruned candidate via landmark triangle inequality"
+                );
+                continue;
+            }
+
             pending.push(PendingNeighbor {
                 node: neighbor,
                 source: entry.node,
@@ -2715,178 +2728,225 @@ fn collect_pending_neighbors<V: VectorStore>(
     Ok(pending)
 }
 
-/// PQ Immediate path: compute BOTH PQ + cosine for every candidate.
-///
-/// PQ distance → frontier ordering (which bucket to explore first).
-/// Cosine distance → `best_results` (immediate feedback, zero lag).
-///
-/// This is the non-PQ eager path + a PQ distance for frontier ordering.
-/// Same total per-candidate cost as deferred (cosine + PQ), but feedback
-/// is immediate — `admission_threshold` tightens after every candidate,
-/// not once per pull batch.
-fn admit_neighbor_pq_immediate<V: VectorStore>(
-    frontier: &mut BucketedFrontier,
-    neighbor: NodeId,
-    source: NodeId,
-    level: u8,
-    bq1_hamming: Option<Bq1Distance>,
-    bq1_decision: Bq1Decision,
-    rank_context: SearchRankContext<'_>,
+fn evaluate_pending_neighbors<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
-    state: &mut SearchState,
-) -> Result<(), SearchError> {
-    // 1. Compute true cosine distance (same as eager path).
-    let true_dist = cosine_distance(
-        execution.query,
-        neighbor,
-        execution.vectors,
-        &mut state.workspace.scratch,
-    )?;
-    state.metrics.expansions += 1;
-    record_bq1_percentile_observation(bq1_hamming, true_dist, rank_context, state)?;
+    pq_table: Option<&PQDistanceTable>,
+    pq_scoring_mode: PqScoringMode,
+    pending: &[PendingNeighbor],
+) -> Result<Vec<EvaluatedNeighbor>, SearchError> {
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    // 2. Insert into best_results IMMEDIATELY (zero feedback lag).
-    state.best_results.insert(neighbor, true_dist);
-
-    // 3. Compute PQ distance for frontier ordering.
-    let (Some(pq), Some(table)) = (execution.pq_bound, state.workspace.pq_table.as_ref()) else {
-        // Fallback: no PQ available, use cosine rank directly.
-        let rank = rank_context.frontier_rank_true_distance(true_dist)?;
-        let quality = frontier_quality_from_bq1(bq1_hamming, state);
-        frontier.push_with_rank_and_quality(neighbor, true_dist, rank, quality);
-        return Ok(());
+    let eval_one = |scratch: &mut Vec<f32>, pending_neighbor: &PendingNeighbor| {
+        evaluate_pending_neighbor(
+            execution,
+            pq_table,
+            pq_scoring_mode,
+            pending_neighbor,
+            scratch,
+        )
     };
-    let pq_dist = pq.approximate_distance(table, neighbor);
-    state.metrics.pq_ub_evaluated += 1;
 
-    // 4. Push to frontier with PQ-based rank (frontier ordering uses PQ).
-    let pq_rank = rank_context.frontier_rank(pq_dist)?;
-    let quality = frontier_quality_from_bq1(bq1_hamming, state);
-    frontier.push_with_rank_and_quality(neighbor, true_dist, pq_rank, quality);
-    trace!(
-        phase = "candidate",
-        level,
-        source = source.as_u32(),
-        node = neighbor.as_u32(),
-        hamming = bq1_hamming.map_or(0, |d| d.raw),
-        bq1 = ?bq1_decision,
-        true_dist,
-        pq_dist,
-        pq_rank,
-        quality = ?quality,
-        frontier_size = frontier.len(),
-        "dfrr admitted candidate (PQ immediate)"
-    );
+    if pending.len() < PARALLEL_PENDING_EVAL_THRESHOLD {
+        let mut scratch = vec![0.0_f32; execution.vectors.dimension()];
+        return pending.iter().map(|p| eval_one(&mut scratch, p)).collect();
+    }
+
+    pending
+        .par_iter()
+        .map_init(
+            || vec![0.0_f32; execution.vectors.dimension()],
+            |scratch, pending_neighbor| eval_one(scratch, pending_neighbor),
+        )
+        .collect()
+}
+
+fn evaluate_pending_neighbor<V: VectorStore + Sync>(
+    execution: SearchExecutionContext<'_, V>,
+    pq_table: Option<&PQDistanceTable>,
+    pq_scoring_mode: PqScoringMode,
+    pending_neighbor: &PendingNeighbor,
+    scratch: &mut Vec<f32>,
+) -> Result<EvaluatedNeighbor, SearchError> {
+    match (execution.pq_active(), pq_scoring_mode) {
+        (true, PqScoringMode::Immediate) => {
+            let true_dist = cosine_distance(
+                execution.query,
+                pending_neighbor.node,
+                execution.vectors,
+                scratch.as_mut_slice(),
+            )?;
+            let pq_dist = execution
+                .pq_bound
+                .zip(pq_table)
+                .map(|(pq, table)| pq.approximate_distance(table, pending_neighbor.node));
+            Ok(EvaluatedNeighbor::Immediate {
+                pending: *pending_neighbor,
+                true_dist,
+                pq_dist,
+            })
+        },
+        (true, PqScoringMode::Deferred) => {
+            let (Some(pq), Some(table)) = (execution.pq_bound, pq_table) else {
+                debug_assert!(false, "parallel deferred evaluation missing PQ bound/table");
+                return Ok(EvaluatedNeighbor::Eager {
+                    pending: *pending_neighbor,
+                    true_dist: cosine_distance(
+                        execution.query,
+                        pending_neighbor.node,
+                        execution.vectors,
+                        scratch.as_mut_slice(),
+                    )?,
+                });
+            };
+            Ok(EvaluatedNeighbor::Deferred {
+                pending: *pending_neighbor,
+                pq_dist: pq.approximate_distance(table, pending_neighbor.node),
+            })
+        },
+        (false, _) => Ok(EvaluatedNeighbor::Eager {
+            pending: *pending_neighbor,
+            true_dist: cosine_distance(
+                execution.query,
+                pending_neighbor.node,
+                execution.vectors,
+                scratch.as_mut_slice(),
+            )?,
+        }),
+    }
+}
+
+fn apply_evaluated_neighbors(
+    frontier: &mut BucketedFrontier,
+    rank_context: SearchRankContext<'_>,
+    state: &mut SearchState,
+    evaluated: &[EvaluatedNeighbor],
+) -> Result<(), SearchError> {
+    for candidate in evaluated {
+        match candidate {
+            EvaluatedNeighbor::Immediate {
+                pending,
+                true_dist,
+                pq_dist,
+            } => apply_evaluated_neighbor_pq_immediate(
+                frontier,
+                rank_context,
+                state,
+                *pending,
+                *true_dist,
+                *pq_dist,
+            )?,
+            EvaluatedNeighbor::Deferred { pending, pq_dist } => {
+                apply_evaluated_neighbor_pq_deferred(
+                    frontier,
+                    rank_context,
+                    state,
+                    *pending,
+                    *pq_dist,
+                )?;
+            },
+            EvaluatedNeighbor::Eager { pending, true_dist } => {
+                apply_evaluated_neighbor_eager(
+                    frontier,
+                    rank_context,
+                    state,
+                    *pending,
+                    *true_dist,
+                )?;
+            },
+        }
+    }
     Ok(())
 }
 
-/// PQ UB path: push neighbor with approximate PQ distance (true distance deferred).
-/// Returns `true` if the neighbor was admitted, `false` if it was pre-filtered.
-///
-/// # Panics
-///
-/// Debug-asserts that `execution.pq_bound` and `state.workspace.pq_table` are `Some`.
-fn admit_neighbor_pq_deferred<V: VectorStore>(
+fn apply_evaluated_neighbor_pq_immediate(
     frontier: &mut BucketedFrontier,
-    neighbor: NodeId,
-    source: NodeId,
-    level: u8,
-    bq1_hamming: Option<Bq1Distance>,
     rank_context: SearchRankContext<'_>,
-    execution: SearchExecutionContext<'_, V>,
     state: &mut SearchState,
-) -> Result<bool, SearchError> {
-    // Extract PQ bound and table from execution/workspace.
-    // Caller guarantees these are Some (dispatched via pq_active()).
-    let (Some(pq), Some(table)) = (execution.pq_bound, state.workspace.pq_table.as_ref()) else {
-        debug_assert!(
-            false,
-            "admit_neighbor_pq_deferred called without PQ bound/table"
-        );
-        return Ok(true); // fallback: admit without filtering
-    };
-    let pq_dist = pq.approximate_distance(table, neighbor);
-    state.metrics.pq_ub_evaluated += 1;
+    pending: PendingNeighbor,
+    true_dist: f32,
+    pq_dist: Option<f32>,
+) -> Result<(), SearchError> {
+    state.metrics.expansions += 1;
+    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
+    state.best_results.insert(pending.node, true_dist);
 
-    // NOTE: PQ distance (ADC squared-L2) is NOT directly comparable to the
-    // cosine-space admission threshold from best_results. These are different
-    // metrics — filtering here would be ~2× too aggressive for unit-normalized
-    // vectors (squared L2 ≈ 2 × cosine distance). PQ distance is used ONLY
-    // for frontier ordering (rank). True distance filtering happens at pull
-    // time via deferred scoring in expand_level.
-
-    // Landmark triangle inequality LB: provably worse candidates are skipped.
-    // Uses cached angular threshold (updated once per pull batch, not per candidate).
-    if state.landmark_use.uses_candidate_lower_bound()
-        && let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
-            execution.landmark_index,
-            &state.query_landmark_distances,
-            state.cached_angular_threshold,
-        )
-        && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
-    {
-        state.metrics.landmark_pruned += 1;
+    if let Some(pq_dist) = pq_dist {
+        state.metrics.pq_ub_evaluated += 1;
+        let pq_rank = rank_context.frontier_rank(pq_dist)?;
+        let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+        frontier.push_with_rank_and_quality(pending.node, true_dist, pq_rank, quality);
         trace!(
             phase = "candidate",
-            level,
-            source = source.as_u32(),
-            node = neighbor.as_u32(),
-            decision = "landmark_prune",
-            "dfrr pruned candidate via landmark triangle inequality"
+            level = pending.level,
+            source = pending.source.as_u32(),
+            node = pending.node.as_u32(),
+            hamming = pending.bq1_hamming.map_or(0, |d| d.raw),
+            bq1 = ?pending.bq1_decision,
+            true_dist,
+            pq_dist,
+            pq_rank,
+            quality = ?quality,
+            frontier_size = frontier.len(),
+            "dfrr admitted candidate (PQ immediate)"
         );
-        return Ok(false);
+        return Ok(());
     }
 
+    let rank = rank_context.frontier_rank_true_distance(true_dist)?;
+    let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    frontier.push_with_rank_and_quality(pending.node, true_dist, rank, quality);
+    Ok(())
+}
+
+fn apply_evaluated_neighbor_pq_deferred(
+    frontier: &mut BucketedFrontier,
+    rank_context: SearchRankContext<'_>,
+    state: &mut SearchState,
+    pending: PendingNeighbor,
+    pq_dist: f32,
+) -> Result<(), SearchError> {
+    state.metrics.pq_ub_evaluated += 1;
     let base_rank = rank_context.frontier_rank(pq_dist)?;
-    let quality = frontier_quality_from_bq1(bq1_hamming, state);
-    frontier.push_with_rank_and_quality(neighbor, pq_dist, base_rank, quality);
+    let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    frontier.push_with_rank_and_quality(pending.node, pq_dist, base_rank, quality);
     trace!(
         phase = "candidate",
-        level,
-        source = source.as_u32(),
-        node = neighbor.as_u32(),
+        level = pending.level,
+        source = pending.source.as_u32(),
+        node = pending.node.as_u32(),
         pq_dist,
         base_rank,
         quality = ?quality,
         frontier_size = frontier.len(),
         "dfrr admitted candidate (PQ UB deferred)"
     );
-    Ok(true)
+    Ok(())
 }
 
-/// Standard path: compute true cosine distance eagerly and push with it.
-fn admit_neighbor_eager<V: VectorStore>(
+fn apply_evaluated_neighbor_eager(
     frontier: &mut BucketedFrontier,
-    execution: SearchExecutionContext<'_, V>,
-    neighbor: NodeId,
-    source: NodeId,
-    level: u8,
-    bq1_hamming: Option<Bq1Distance>,
-    bq1_decision: Bq1Decision,
     rank_context: SearchRankContext<'_>,
     state: &mut SearchState,
+    pending: PendingNeighbor,
+    true_dist: f32,
 ) -> Result<(), SearchError> {
-    let distance = cosine_distance(
-        execution.query,
-        neighbor,
-        execution.vectors,
-        &mut state.workspace.scratch,
-    )?;
     state.metrics.expansions += 1;
-    record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
+    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
 
-    let base_rank = rank_context.frontier_rank(distance)?;
-    let quality = frontier_quality_from_bq1(bq1_hamming, state);
-    frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
-    state.best_results.insert(neighbor, distance);
+    let base_rank = rank_context.frontier_rank(true_dist)?;
+    let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    frontier.push_with_rank_and_quality(pending.node, true_dist, base_rank, quality);
+    state.best_results.insert(pending.node, true_dist);
     trace!(
         phase = "candidate",
-        level,
-        source = source.as_u32(),
-        node = neighbor.as_u32(),
-        hamming = bq1_hamming.map_or(0, |distance| distance.raw),
-        bq1 = ?bq1_decision,
-        distance,
+        level = pending.level,
+        source = pending.source.as_u32(),
+        node = pending.node.as_u32(),
+        hamming = pending.bq1_hamming.map_or(0, |distance| distance.raw),
+        bq1 = ?pending.bq1_decision,
+        distance = true_dist,
         base_rank,
         alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
         quality = ?quality,
@@ -2928,7 +2988,7 @@ fn prune_with_best_rank(
     Ok(())
 }
 
-fn run_exhaustion_guard<V: VectorStore>(
+fn run_exhaustion_guard<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     execution: SearchExecutionContext<'_, V>,
     layer: &LevelGraph,
@@ -3005,7 +3065,7 @@ fn run_exhaustion_guard<V: VectorStore>(
     Ok(())
 }
 
-fn run_secondary_expansion<V: VectorStore>(
+fn run_secondary_expansion<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
     execution: SearchExecutionContext<'_, V>,
