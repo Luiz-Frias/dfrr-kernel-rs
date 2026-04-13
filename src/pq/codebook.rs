@@ -301,6 +301,20 @@ impl PQCodebook {
     pub const fn n_centroids(&self) -> usize {
         self.config.n_centroids
     }
+
+    /// Construct from pre-built parts (config, dimension, centroids).
+    ///
+    /// Intended for test fixtures and snapshot restore. No validation is
+    /// performed — the caller must ensure `centroids.len() ==
+    /// config.n_sub * config.n_centroids * config.sub_dim`.
+    #[must_use]
+    pub const fn from_parts(config: PQConfig, dimension: usize, centroids: Vec<f32>) -> Self {
+        Self {
+            config,
+            dimension,
+            centroids,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

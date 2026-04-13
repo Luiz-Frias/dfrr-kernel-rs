@@ -70,6 +70,7 @@ pub use dfrr::search::{
     DfrrLoopConfig, DfrrSearchMetrics, DfrrSearchResult, FrontierRankSurface, MaxIterations,
     c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
+pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,
     PivotError, RankIndexError, SearchError, SnapshotError, VectorStoreError,
