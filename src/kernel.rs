@@ -51,6 +51,10 @@ pub(crate) struct DfrrReadyState {
     pub(crate) query_strategy: QueryRankStrategy,
     /// Maps DFRR `NodeId(i)` → original string ID from `VectorIndex`.
     pub(crate) node_to_id: Vec<Box<str>>,
+    /// PQ upper bound for search-time frontier ordering (Phase 09).
+    /// Constructed from `ShadowPQCollector` at build/promotion time.
+    /// `None` when PQ data is unavailable or `PQDecision` is `Skip`.
+    pub(crate) pq_bound: Option<crate::dfrr::ub::PQBound>,
 }
 
 #[derive(Debug, Clone)]
@@ -1008,6 +1012,7 @@ impl DfrrKernel {
             &state.graph,
             &vector_store,
             Some(&state.binary_vectors),
+            state.pq_bound.as_ref(),
             query,
             limit,
             &state.rank_index,
@@ -1540,6 +1545,7 @@ fn build_dfrr_state_from_vector_slices(
         rank_index: clustered.rank_index,
         query_strategy,
         node_to_id,
+        pq_bound: None, // Wired in B6 (config + PQDecision gating)
     })
 }
 
@@ -1588,6 +1594,7 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
         rank_index,
         query_strategy,
         node_to_id: Vec::new(),
+        pq_bound: None, // Wired in B6 (config + PQDecision gating)
     })
 }
 

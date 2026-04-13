@@ -974,6 +974,7 @@ fn run_sweep_config(
             &graph,
             vectors_store,
             None,
+            None,
             query,
             top_k,
             rank_index,
@@ -1004,6 +1005,7 @@ fn run_sweep_config(
         let dfrr_query_aware = dfrr_search_with_strategy(
             &graph,
             vectors_store,
+            None,
             None,
             query,
             top_k,
@@ -1062,6 +1064,7 @@ fn run_sweep_config(
                     &graph,
                     vectors_store,
                     None,
+                    None,
                     q,
                     top_k,
                     rank_index,
@@ -1078,6 +1081,7 @@ fn run_sweep_config(
             let result = dfrr_search_with_strategy(
                 &graph,
                 vectors_store,
+                None,
                 None,
                 q,
                 top_k,

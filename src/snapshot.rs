@@ -986,6 +986,7 @@ pub(crate) fn load_dfrr_state(
         rank_index,
         query_strategy: meta.query_strategy,
         node_to_id,
+        pq_bound: None,
     }))
 }
 
@@ -1512,6 +1513,7 @@ mod tests {
             rank_index: clustered.rank_index,
             query_strategy,
             node_to_id,
+            pq_bound: None,
         };
         let identity = DfrrStateIdentity {
             collection_identity: "snapshot-roundtrip".into(),
@@ -1632,6 +1634,7 @@ mod tests {
             rank_index: clustered.rank_index,
             query_strategy,
             node_to_id: vec!["node_0".into(), "node_1".into(), "node_2".into()],
+            pq_bound: None,
         };
         let identity = DfrrStateIdentity {
             collection_identity: "runtime-path-override".into(),
@@ -1716,6 +1719,7 @@ mod tests {
             node_to_id: (0..raw_vectors.len())
                 .map(|i| format!("node_{i}").into_boxed_str())
                 .collect(),
+            pq_bound: None,
         };
 
         let first_dir = temp_root();
@@ -1815,6 +1819,7 @@ mod tests {
             rank_index: clustered.rank_index,
             query_strategy,
             node_to_id: vec!["node_0".into(), "node_1".into()],
+            pq_bound: None,
         };
         let identity = DfrrStateIdentity {
             collection_identity: "version-mismatch".into(),
@@ -1885,6 +1890,7 @@ mod tests {
             node_to_id: (0..raw_vectors.len())
                 .map(|i| format!("node_{i}").into_boxed_str())
                 .collect(),
+            pq_bound: None,
         };
         let v2_dir = temp_root();
         fs::create_dir_all(&v2_dir)?;

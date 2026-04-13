@@ -28,6 +28,7 @@ use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{
     ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
 };
+use crate::dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 use crate::errors::{
     FrontierError, GraphError, PivotError, RankIndexError, SearchError, VectorStoreError,
 };
@@ -259,6 +260,14 @@ pub struct DfrrSearchMetrics {
     pub bq1_percentile_good_samples: usize,
     /// Number of times the percentile assist tightened a learned upward cutoff.
     pub bq1_percentile_cutoff_updates: usize,
+    /// Number of candidates evaluated by PQ upper bound (approximate distance computed).
+    pub pq_ub_evaluated: usize,
+    /// Number of candidates skipped by PQ upper bound pre-filter
+    /// (`pq_dist > admission_threshold`).
+    pub pq_ub_skipped: usize,
+    /// Number of deferred true-distance scores computed at pull time
+    /// (only counted when PQ UB overlay is active).
+    pub deferred_scores: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -674,6 +683,10 @@ pub enum FrontierRankSurface {
 struct SearchRankContext<'a> {
     cdf_handle: ClusterCdfHandle<'a>,
     frontier_surface: FrontierRankSurface,
+    /// Whether the distance input to `frontier_rank` is from PQ approximation.
+    /// When true and `ClusterPercentile` surface is active, dispatches to the
+    /// PQ-distance CDF instead of the true-distance CDF.
+    pq_active: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -700,6 +713,7 @@ struct SearchExecutionContext<'a, V: VectorStore> {
     graph: &'a FlatGraph,
     vectors: &'a V,
     binary_vectors: Option<&'a BinaryVectors>,
+    pq_bound: Option<&'a PQBound>,
     query: QueryContext<'a>,
 }
 
@@ -716,14 +730,21 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
         graph: &'a FlatGraph,
         vectors: &'a V,
         binary_vectors: Option<&'a BinaryVectors>,
+        pq_bound: Option<&'a PQBound>,
         query: QueryContext<'a>,
     ) -> Self {
         Self {
             graph,
             vectors,
             binary_vectors,
+            pq_bound,
             query,
         }
+    }
+
+    /// Whether PQ upper bound overlay is active for this search.
+    const fn pq_active(&self) -> bool {
+        self.pq_bound.is_some()
     }
 }
 
@@ -733,24 +754,36 @@ struct SearchWorkspace {
     scratch: Vec<f32>,
     /// Reused neighbor buffer for graph expansion.
     neighbor_buf: Vec<NodeId>,
+    /// Pre-allocated PQ ADC distance table (refilled per query, not heap-allocated).
+    pq_table: Option<PQDistanceTable>,
 }
 
 impl SearchWorkspace {
-    fn new(graph: &FlatGraph, vectors: &impl VectorStore) -> Self {
+    fn new(graph: &FlatGraph, vectors: &impl VectorStore, pq_bound: Option<&PQBound>) -> Self {
+        let pq_table = pq_bound.map(|pq| {
+            let (n_sub, n_centroids) = pq.table_dimensions();
+            PQDistanceTable::with_capacity(n_sub, n_centroids)
+        });
         Self {
             scratch: vec![0.0_f32; vectors.dimension()],
             neighbor_buf: Vec::with_capacity(
                 graph.level(0).map_or(32, |l| l.max_neighbors() as usize),
             ),
+            pq_table,
         }
     }
 }
 
 impl<'a> SearchRankContext<'a> {
-    const fn new(cdf_handle: ClusterCdfHandle<'a>, frontier_surface: FrontierRankSurface) -> Self {
+    const fn new(
+        cdf_handle: ClusterCdfHandle<'a>,
+        frontier_surface: FrontierRankSurface,
+        pq_active: bool,
+    ) -> Self {
         Self {
             cdf_handle,
             frontier_surface,
+            pq_active,
         }
     }
 
@@ -778,12 +811,18 @@ impl<'a> SearchRankContext<'a> {
 
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
         match self.frontier_surface {
-            FrontierRankSurface::ClusterPercentile => self
-                .cdf_handle
-                .percentile_rank(distance)
-                .ok_or(SearchError::InvalidQueryVector {
+            FrontierRankSurface::ClusterPercentile => {
+                // When PQ overlay is active, use PQ-distance CDF for percentile
+                // ranking. Falls back to true-distance CDF if PQ CDF unavailable.
+                let rank = if self.pq_active {
+                    self.cdf_handle.percentile_rank_pq(distance)
+                } else {
+                    self.cdf_handle.percentile_rank(distance)
+                };
+                rank.ok_or(SearchError::InvalidQueryVector {
                     reason: "non-finite distance in rank computation",
-                }),
+                })
+            },
             FrontierRankSurface::RawDistance => raw_distance_rank(distance),
         }
     }
@@ -1130,6 +1169,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         graph: &'a FlatGraph,
         vectors: &'a V,
         binary_vectors: Option<&'a BinaryVectors>,
+        pq_bound: Option<&'a PQBound>,
         query: &'a [f32],
         top_k: usize,
         rank_index: &'a RankIndex,
@@ -1164,7 +1204,13 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         }
 
         Ok(Self {
-            execution: SearchExecutionContext::new(graph, vectors, binary_vectors, query_context),
+            execution: SearchExecutionContext::new(
+                graph,
+                vectors,
+                binary_vectors,
+                pq_bound,
+                query_context,
+            ),
             top_k,
             rank_index,
             rank_strategy,
@@ -1256,12 +1302,27 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             self.cluster_state.0,
             self.config,
         )?;
+        let mut workspace = SearchWorkspace::new(
+            self.execution.graph,
+            self.execution.vectors,
+            self.execution.pq_bound,
+        );
+
+        // Fill PQ distance table once per query when PQ UB overlay is active.
+        if let (Some(pq), Some(table)) = (self.execution.pq_bound, workspace.pq_table.as_mut()) {
+            pq.fill_query_table(table, self.execution.query.values)
+                .map_err(|e| SearchError::CapacityOverflow {
+                    context: "PQ distance table fill",
+                    value: e.to_string().len(),
+                })?;
+        }
+
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
             bq1_policy,
-            workspace: SearchWorkspace::new(self.execution.graph, self.execution.vectors),
+            workspace,
         };
 
         Ok(DfrrSearchPlan {
@@ -1349,6 +1410,7 @@ pub fn dfrr_search(
         graph,
         vectors,
         None,
+        None,
         query,
         top_k,
         rank_index,
@@ -1375,12 +1437,16 @@ pub fn dfrr_search(
         dfrr.splits = tracing::field::Empty,
         dfrr.levels = tracing::field::Empty,
         dfrr.hamming_skipped = tracing::field::Empty,
+        dfrr.pq_ub_evaluated = tracing::field::Empty,
+        dfrr.pq_ub_skipped = tracing::field::Empty,
+        dfrr.deferred_scores = tracing::field::Empty,
     )
 )]
 pub fn dfrr_search_with_strategy(
     graph: &FlatGraph,
     vectors: &impl VectorStore,
     binary_vectors: Option<&BinaryVectors>,
+    pq_bound: Option<&PQBound>,
     query: &[f32],
     top_k: usize,
     rank_index: &RankIndex,
@@ -1399,6 +1465,7 @@ pub fn dfrr_search_with_strategy(
         graph,
         vectors,
         binary_vectors,
+        pq_bound,
         query,
         top_k,
         rank_index,
@@ -1423,6 +1490,9 @@ pub fn dfrr_search_with_strategy(
     span.record("dfrr.splits", result.metrics.total_splits);
     span.record("dfrr.levels", result.metrics.levels_traversed);
     span.record("dfrr.hamming_skipped", result.metrics.hamming_skipped);
+    span.record("dfrr.pq_ub_evaluated", result.metrics.pq_ub_evaluated);
+    span.record("dfrr.pq_ub_skipped", result.metrics.pq_ub_skipped);
+    span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
 
     Ok(result)
 }
@@ -1447,7 +1517,11 @@ fn search_level<V: VectorStore>(
     let cdf_handle = rank_index
         .cluster_cdf(query_cluster)
         .map_err(rank_index_to_search_error)?;
-    let rank_context = SearchRankContext::new(cdf_handle, config.frontier_rank_surface);
+    let rank_context = SearchRankContext::new(
+        cdf_handle,
+        config.frontier_rank_surface,
+        execution.pq_active(),
+    );
 
     // Apply adaptive bucket boundaries if enabled.
     if config.frontier.adaptive_bucket_widths {
@@ -1508,6 +1582,9 @@ fn seed_from_pivots<V: VectorStore>(
 
         // Always seed pivots into the frontier (even if visited at a higher
         // level) so descent pivots actually participate in lower-level expansion.
+        //
+        // For pivots we always compute true distance (pivots are few — typically
+        // 2-8). This gives accurate initial best_results regardless of PQ mode.
         let distance = cosine_distance(
             execution.query,
             pivot,
@@ -1515,8 +1592,18 @@ fn seed_from_pivots<V: VectorStore>(
             &mut state.workspace.scratch,
         )?;
         state.metrics.expansions += 1;
-        let rank = rank_context.frontier_rank(distance)?;
-        frontier.push_with_rank(pivot, distance, rank);
+
+        // When PQ active, also compute PQ distance for frontier ordering.
+        let frontier_dist = if let (Some(pq), Some(table)) =
+            (execution.pq_bound, state.workspace.pq_table.as_ref())
+        {
+            pq.approximate_distance(table, pivot)
+        } else {
+            distance
+        };
+
+        let rank = rank_context.frontier_rank(frontier_dist)?;
+        frontier.push_with_rank(pivot, frontier_dist, rank);
         trace!(
             phase = "seed",
             level,
@@ -1580,6 +1667,26 @@ fn expand_level<V: VectorStore>(
             batch_nodes = ?batch.iter().map(|entry| entry.node.as_u32()).collect::<Vec<_>>(),
             "dfrr pulled candidate batch"
         );
+
+        // ── Deferred scoring (PQ UB overlay) ────────────────────────
+        // When PQ UB is active, pulled candidates were pushed with PQ
+        // approximate distance (not true distance). Score them now with
+        // true cosine distance and insert into best_results BEFORE
+        // expanding neighbors — this keeps admission_threshold() current
+        // for the neighbor push decisions that follow.
+        if execution.pq_active() {
+            for entry in &batch {
+                let true_dist = cosine_distance(
+                    execution.query,
+                    entry.node,
+                    execution.vectors,
+                    &mut state.workspace.scratch,
+                )?;
+                state.metrics.deferred_scores += 1;
+                state.metrics.expansions += 1;
+                state.best_results.insert(entry.node, true_dist);
+            }
+        }
 
         expand_batch_neighbors(
             frontier,
@@ -1669,39 +1776,144 @@ fn expand_batch_neighbors<V: VectorStore>(
                 continue;
             }
 
-            let distance = cosine_distance(
-                execution.query,
-                neighbor,
-                execution.vectors,
-                &mut state.workspace.scratch,
-            )?;
-            state.metrics.expansions += 1;
-            record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
-
-            let base_rank = rank_context.frontier_rank(distance)?;
-            let quality = frontier_quality_from_bq1(bq1_hamming, state);
-            frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
-            state.best_results.insert(neighbor, distance);
-            trace!(
-                phase = "candidate",
-                level,
-                source = entry.node.as_u32(),
-                node = neighbor.as_u32(),
-                hamming = bq1_hamming.map_or(0, |distance| distance.raw),
-                bq1 = ?bq1_decision,
-                distance,
-                base_rank,
-                alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
-                quality = ?quality,
-                rank = base_rank,
-                frontier_size = frontier.len(),
-                "dfrr admitted candidate"
-            );
+            // Distance evaluation + frontier push: PQ UB (deferred) or standard (eager).
+            // Dispatch on execution (no state borrow) to avoid borrow conflict
+            // with the mutable state passed to the helpers.
+            if execution.pq_active() {
+                let _ = admit_neighbor_pq_deferred(
+                    frontier,
+                    neighbor,
+                    entry.node,
+                    level,
+                    bq1_hamming,
+                    rank_context,
+                    execution,
+                    state,
+                )?;
+            } else {
+                admit_neighbor_eager(
+                    frontier,
+                    execution,
+                    neighbor,
+                    entry.node,
+                    level,
+                    bq1_hamming,
+                    bq1_decision,
+                    rank_context,
+                    state,
+                )?;
+            }
         }
         state.workspace.neighbor_buf = neighbors;
         state.workspace.neighbor_buf.clear();
     }
 
+    Ok(())
+}
+
+/// PQ UB path: push neighbor with approximate PQ distance (true distance deferred).
+/// Returns `true` if the neighbor was admitted, `false` if it was pre-filtered.
+///
+/// # Panics
+///
+/// Debug-asserts that `execution.pq_bound` and `state.workspace.pq_table` are `Some`.
+fn admit_neighbor_pq_deferred<V: VectorStore>(
+    frontier: &mut BucketedFrontier,
+    neighbor: NodeId,
+    source: NodeId,
+    level: u8,
+    bq1_hamming: Option<Bq1Distance>,
+    rank_context: SearchRankContext<'_>,
+    execution: SearchExecutionContext<'_, V>,
+    state: &mut SearchState,
+) -> Result<bool, SearchError> {
+    // Extract PQ bound and table from execution/workspace.
+    // Caller guarantees these are Some (dispatched via pq_active()).
+    let (Some(pq), Some(table)) = (execution.pq_bound, state.workspace.pq_table.as_ref()) else {
+        debug_assert!(
+            false,
+            "admit_neighbor_pq_deferred called without PQ bound/table"
+        );
+        return Ok(true); // fallback: admit without filtering
+    };
+    let pq_dist = pq.approximate_distance(table, neighbor);
+    state.metrics.pq_ub_evaluated += 1;
+
+    // Pre-filter: if PQ distance exceeds admission threshold, skip.
+    if let Some(threshold) = state.best_results.admission_threshold()
+        && pq_dist > threshold
+    {
+        state.metrics.pq_ub_skipped += 1;
+        trace!(
+            phase = "candidate",
+            level,
+            source = source.as_u32(),
+            node = neighbor.as_u32(),
+            pq_dist,
+            threshold,
+            decision = "pq_ub_skip",
+            "dfrr skipped candidate via PQ upper bound"
+        );
+        return Ok(false);
+    }
+
+    let base_rank = rank_context.frontier_rank(pq_dist)?;
+    let quality = frontier_quality_from_bq1(bq1_hamming, state);
+    frontier.push_with_rank_and_quality(neighbor, pq_dist, base_rank, quality);
+    trace!(
+        phase = "candidate",
+        level,
+        source = source.as_u32(),
+        node = neighbor.as_u32(),
+        pq_dist,
+        base_rank,
+        quality = ?quality,
+        frontier_size = frontier.len(),
+        "dfrr admitted candidate (PQ UB deferred)"
+    );
+    Ok(true)
+}
+
+/// Standard path: compute true cosine distance eagerly and push with it.
+fn admit_neighbor_eager<V: VectorStore>(
+    frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    neighbor: NodeId,
+    source: NodeId,
+    level: u8,
+    bq1_hamming: Option<Bq1Distance>,
+    bq1_decision: Bq1Decision,
+    rank_context: SearchRankContext<'_>,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    let distance = cosine_distance(
+        execution.query,
+        neighbor,
+        execution.vectors,
+        &mut state.workspace.scratch,
+    )?;
+    state.metrics.expansions += 1;
+    record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
+
+    let base_rank = rank_context.frontier_rank(distance)?;
+    let quality = frontier_quality_from_bq1(bq1_hamming, state);
+    frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
+    state.best_results.insert(neighbor, distance);
+    trace!(
+        phase = "candidate",
+        level,
+        source = source.as_u32(),
+        node = neighbor.as_u32(),
+        hamming = bq1_hamming.map_or(0, |distance| distance.raw),
+        bq1 = ?bq1_decision,
+        distance,
+        base_rank,
+        alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
+        quality = ?quality,
+        rank = base_rank,
+        frontier_size = frontier.len(),
+        "dfrr admitted candidate"
+    );
     Ok(())
 }
 
@@ -2522,6 +2734,7 @@ mod tests {
             &graph,
             &vectors,
             None,
+            None,
             &query,
             2,
             &rank_index,
@@ -2555,6 +2768,7 @@ mod tests {
         let plan = SearchPlanBuilder::new(
             &graph,
             &vectors,
+            None,
             None,
             &query,
             2,
@@ -2703,6 +2917,7 @@ mod tests {
             &graph,
             &vectors,
             Some(&binary_vectors),
+            None,
             &[1.0_f32, 1.0],
             4,
             &rank_index,
@@ -2743,6 +2958,7 @@ mod tests {
             workspace: SearchWorkspace {
                 scratch: Vec::new(),
                 neighbor_buf: Vec::new(),
+                pq_table: None,
             },
         }
     }
@@ -2848,6 +3064,7 @@ mod tests {
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let mut state = make_bq1_assist_state();
 
@@ -2893,6 +3110,7 @@ mod tests {
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let mut state = make_bq1_assist_state();
 
@@ -2977,10 +3195,12 @@ mod tests {
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
 
         // Observations at distances that produce raw rank ≈ 0.5 in each cluster.
@@ -3201,10 +3421,12 @@ mod tests {
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
             FrontierRankSurface::ClusterPercentile,
+            false,
         );
 
         // Observations at the 50th percentile: distance 0.175 (c0) and 0.75 (c1).
