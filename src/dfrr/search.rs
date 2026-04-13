@@ -46,6 +46,7 @@ use ordered_float::OrderedFloat;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 use std::marker::PhantomData;
@@ -570,6 +571,10 @@ enum EvaluatedNeighbor {
 // Small pending batches are cheaper to evaluate serially than to hand to Rayon.
 // Keep the parallel path for heavier fan-out where the scheduling cost is amortized.
 const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 128;
+
+thread_local! {
+    static PARALLEL_PENDING_EVAL_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 struct InitialPivotRouting {
     pivots: Vec<NodeId>,
@@ -3015,10 +3020,15 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
 
     let collected = pending
         .par_iter()
-        .map_init(
-            || vec![0.0_f32; execution.vectors.dimension()],
-            |scratch, pending_neighbor| eval_one(scratch, pending_neighbor),
-        )
+        .map(|pending_neighbor| {
+            PARALLEL_PENDING_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                if scratch.len() != execution.vectors.dimension() {
+                    scratch.resize(execution.vectors.dimension(), 0.0);
+                }
+                eval_one(&mut scratch, pending_neighbor)
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
     evaluated.reserve(collected.len());
     evaluated.extend(collected);
