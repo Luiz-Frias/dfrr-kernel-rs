@@ -28,7 +28,9 @@ use crate::dfrr::distance::{
 };
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::landmarks::{LandmarkIndex, QueryLandmarkDistances, cosine_to_angular_threshold};
-use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
+use crate::dfrr::pivots::{
+    PivotConfig, PivotRouting, choose_pivots_with_routing, select_descent_pivots,
+};
 use crate::dfrr::rank::{
     ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
 };
@@ -492,6 +494,14 @@ struct SearchState {
     /// Updated once per pull batch (when `admission_threshold` changes).
     /// `None` when no admission threshold exists yet (top-k not full).
     cached_angular_threshold: Option<f32>,
+}
+
+struct InitialPivotRouting {
+    pivots: Vec<NodeId>,
+    query_landmark_distances: Option<QueryLandmarkDistances>,
+    landmark_cluster_selectivity: f32,
+    cluster_routing_allowlist: Option<BTreeSet<ClusterId>>,
+    cluster_routing_selectivity: f32,
 }
 
 enum Bq1Policy {
@@ -1506,15 +1516,6 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             "dfrr resolved top-level entrypoint"
         );
 
-        let mut pivots = choose_pivots(
-            self.execution.query.values,
-            self.execution.graph,
-            self.execution.vectors,
-            top_level,
-            self.config.pivots,
-        )
-        .map_err(pivot_to_search_error)?;
-
         let bq1_policy = Bq1Policy::from_config(
             self.execution.query,
             self.execution.binary_vectors,
@@ -1533,24 +1534,21 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 &self.config.cone,
             );
 
-        let (query_landmark_distances, landmark_cluster_selectivity) =
-            prepare_landmark_routing_for_query(
-                self.execution,
-                self.config.landmark_use,
-                self.rank_index.cluster_centroids(),
-                &mut pivots,
-            );
-        let (cluster_routing_allowlist, cluster_routing_selectivity) =
-            build_cluster_routing_allowlist(
-                self.execution.query.values,
-                self.rank_index,
-                self.cluster_state.0,
-                self.rank_strategy,
-                &self.config.cluster_ranking,
-                &cone_mask,
-                self.execution.landmark_index,
-                query_landmark_distances.as_ref(),
-            );
+        let InitialPivotRouting {
+            pivots,
+            query_landmark_distances,
+            landmark_cluster_selectivity,
+            cluster_routing_allowlist,
+            cluster_routing_selectivity,
+        } = prepare_initial_pivots(
+            self.execution,
+            self.rank_index,
+            self.cluster_state.0,
+            self.rank_strategy,
+            self.config,
+            top_level,
+            &cone_mask,
+        )?;
         trace!(
             phase = "cone_evaluation",
             cone_selectivity,
@@ -1592,6 +1590,69 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             _phase: PhantomData,
         })
     }
+}
+
+fn prepare_initial_pivots<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    rank_index: &RankIndex,
+    query_cluster: ClusterId,
+    rank_strategy: QueryRankStrategy,
+    config: DfrrLoopConfig,
+    top_level: u8,
+    cone_mask: &ConeMask,
+) -> Result<InitialPivotRouting, SearchError> {
+    let query_landmark_distances = execution
+        .landmark_index
+        .map(|li| li.query_distances(execution.query.values));
+    let (cluster_routing_allowlist, cluster_routing_selectivity) = build_cluster_routing_allowlist(
+        execution.query.values,
+        rank_index,
+        query_cluster,
+        rank_strategy,
+        &config.cluster_ranking,
+        cone_mask,
+        execution.landmark_index,
+        query_landmark_distances.as_ref(),
+    );
+    let pivot_routing_allowlist = build_pivot_routing_allowlist(
+        query_cluster,
+        rank_index,
+        cone_mask,
+        cluster_routing_allowlist.as_ref(),
+    );
+    let mut pivots = choose_pivots_with_routing(
+        execution.query.values,
+        execution.graph,
+        execution.vectors,
+        top_level,
+        config.pivots,
+        pivot_routing_allowlist
+            .as_ref()
+            .map(|admitted_clusters| PivotRouting {
+                node_cluster_map: execution.node_cluster_map,
+                admitted_clusters,
+            }),
+    )
+    .map_err(pivot_to_search_error)?;
+    let landmark_cluster_selectivity = if config.landmark_use.uses_cluster_routing() {
+        prioritize_pivots_by_landmark_clusters(
+            &mut pivots,
+            rank_index.cluster_centroids(),
+            execution.node_cluster_map,
+            execution.landmark_index,
+            query_landmark_distances.as_ref(),
+        )
+    } else {
+        1.0
+    };
+
+    Ok(InitialPivotRouting {
+        pivots,
+        query_landmark_distances,
+        landmark_cluster_selectivity,
+        cluster_routing_allowlist,
+        cluster_routing_selectivity,
+    })
 }
 
 impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
@@ -1875,30 +1936,6 @@ fn effective_min_cone_admitted(cluster_count: usize, rank_strategy: QueryRankStr
     exploration_floor.max(fractional_floor).min(cluster_count)
 }
 
-fn prepare_landmark_routing_for_query<V: VectorStore>(
-    execution: SearchExecutionContext<'_, V>,
-    landmark_use: LandmarkUsePolicy,
-    centroids: &BTreeMap<ClusterId, Vec<f32>>,
-    pivots: &mut [NodeId],
-) -> (Option<QueryLandmarkDistances>, f32) {
-    let query_landmark_distances = execution
-        .landmark_index
-        .map(|li| li.query_distances(execution.query.values));
-    let landmark_cluster_selectivity = if landmark_use.uses_cluster_routing() {
-        prioritize_pivots_by_landmark_clusters(
-            pivots,
-            centroids,
-            execution.node_cluster_map,
-            execution.landmark_index,
-            query_landmark_distances.as_ref(),
-        )
-    } else {
-        1.0
-    };
-
-    (query_landmark_distances, landmark_cluster_selectivity)
-}
-
 fn prepare_cone_routing_for_query(
     query: &[f32],
     pq_active: bool,
@@ -1974,6 +2011,30 @@ fn build_cluster_routing_allowlist(
     )]
     let selectivity = allowlist.len() as f32 / cluster_count as f32;
     (Some(allowlist), selectivity)
+}
+
+fn build_pivot_routing_allowlist(
+    query_cluster: ClusterId,
+    rank_index: &RankIndex,
+    cone_mask: &ConeMask,
+    cluster_routing_allowlist: Option<&BTreeSet<ClusterId>>,
+) -> Option<BTreeSet<ClusterId>> {
+    if let Some(allowlist) = cluster_routing_allowlist {
+        let mut routed = allowlist.clone();
+        routed.insert(query_cluster);
+        return Some(routed);
+    }
+
+    let admitted: BTreeSet<ClusterId> = rank_index
+        .cluster_centroids()
+        .keys()
+        .copied()
+        .filter(|&cluster_id| cluster_id == query_cluster || cone_mask.is_admitted(cluster_id))
+        .collect();
+    if admitted.is_empty() || admitted.len() == rank_index.cluster_count() {
+        return None;
+    }
+    Some(admitted)
 }
 
 fn effective_cluster_budget(
@@ -2134,15 +2195,12 @@ fn prioritize_pivots_by_landmark_clusters(
     }
 }
 
-fn filter_pivots_for_cluster_routing(
+fn filter_pivots_for_routing(
     pivots: &[NodeId],
     node_cluster_map: &[Option<ClusterId>],
+    cone_mask: &ConeMask,
     allowlist: Option<&BTreeSet<ClusterId>>,
 ) -> Vec<NodeId> {
-    let Some(allowlist) = allowlist else {
-        return pivots.to_vec();
-    };
-
     let filtered: Vec<NodeId> = pivots
         .iter()
         .copied()
@@ -2151,12 +2209,12 @@ fn filter_pivots_for_cluster_routing(
                 .get(pivot.as_u32() as usize)
                 .copied()
                 .flatten()
-                .is_none_or(|cluster| allowlist.contains(&cluster))
+                .is_none_or(|cluster| {
+                    cone_mask.is_admitted(cluster)
+                        && allowlist.is_none_or(|admitted| admitted.contains(&cluster))
+                })
         })
         .collect();
-    if filtered.is_empty() {
-        return pivots.to_vec();
-    }
     filtered
 }
 
@@ -2218,9 +2276,10 @@ fn search_level<V: VectorStore>(
     }
 
     // Seed frontier from pivots.
-    let routed_pivots = filter_pivots_for_cluster_routing(
+    let routed_pivots = filter_pivots_for_routing(
         pivots,
         execution.node_cluster_map,
+        &state.cone_mask,
         state.cluster_routing_allowlist.as_ref(),
     );
     seed_from_pivots(

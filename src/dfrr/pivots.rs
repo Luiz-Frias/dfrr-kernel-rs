@@ -20,7 +20,7 @@ use crate::types::NodeId;
 use crate::vectors::VectorStore;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use tracing::trace;
 
 /// Configuration for pivot selection.
@@ -79,6 +79,15 @@ struct ScoredPivot {
     distance: f32,
 }
 
+/// Optional query-time routing gate for pivot collection.
+#[derive(Debug, Clone, Copy)]
+pub struct PivotRouting<'a> {
+    /// Node→cluster reverse map for routing checks.
+    pub node_cluster_map: &'a [Option<ClusterId>],
+    /// Admitted clusters for this query.
+    pub admitted_clusters: &'a BTreeSet<ClusterId>,
+}
+
 /// Choose initial pivots from the graph enterpoint and its neighbors.
 ///
 /// Returns up to `config.pivot_count` pivots, sorted by distance to `query`
@@ -95,6 +104,24 @@ pub fn choose_pivots(
     level: u8,
     config: PivotConfig,
 ) -> Result<Vec<NodeId>, PivotError> {
+    choose_pivots_with_routing(query, graph, vectors, level, config, None)
+}
+
+/// Choose initial pivots from the graph enterpoint and its neighbors, with an
+/// optional cluster-routing gate applied during candidate collection.
+///
+/// The enterpoint is always used as the traversal root, but only admitted
+/// candidates are retained and expanded into the next hop when routing is
+/// active. This narrows the field-of-view during pivot intake before the
+/// bucketed frontier is seeded.
+pub fn choose_pivots_with_routing(
+    query: &[f32],
+    graph: &FlatGraph,
+    vectors: &impl VectorStore,
+    level: u8,
+    config: PivotConfig,
+    routing: Option<PivotRouting<'_>>,
+) -> Result<Vec<NodeId>, PivotError> {
     config.validate()?;
     let query_norm_sq = query_norm_sq(query);
     let mut scratch = vec![0.0_f32; vectors.dimension()];
@@ -108,38 +135,47 @@ pub fn choose_pivots(
     let mut seen = HashSet::new();
 
     // Start with the enterpoint.
-    let ep_distance = cosine_distance(query, enterpoint, vectors, query_norm_sq, &mut scratch)?;
-    candidates.push(ScoredPivot {
-        node: enterpoint,
-        distance: ep_distance,
-    });
+    if pivot_routing_allows_node(routing, enterpoint) {
+        let ep_distance = cosine_distance(query, enterpoint, vectors, query_norm_sq, &mut scratch)?;
+        candidates.push(ScoredPivot {
+            node: enterpoint,
+            distance: ep_distance,
+        });
+    }
     seen.insert(enterpoint);
 
     // 1-hop: expand through enterpoint's neighbors at this level.
     let neighbors = layer.active_neighbors(enterpoint)?;
+    let mut first_hop_expansion = Vec::with_capacity(neighbors.len());
     for neighbor in neighbors {
         if seen.contains(&neighbor) {
             continue;
         }
         seen.insert(neighbor);
+        if !pivot_routing_allows_node(routing, neighbor) {
+            continue;
+        }
         let d = cosine_distance(query, neighbor, vectors, query_norm_sq, &mut scratch)?;
         candidates.push(ScoredPivot {
             node: neighbor,
             distance: d,
         });
+        first_hop_expansion.push(neighbor);
     }
 
     // 2-hop: expand through each 1-hop neighbor's neighbors.
     // Widens the candidate pool from ~17 to ~289, giving much better
     // pivot selection for queries far from the enterpoint.
-    let first_hop: Vec<NodeId> = candidates.iter().map(|c| c.node).collect();
-    for &hop_node in &first_hop {
+    for &hop_node in &first_hop_expansion {
         if let Ok(hop_neighbors) = layer.active_neighbors(hop_node) {
             for neighbor in hop_neighbors {
                 if seen.contains(&neighbor) {
                     continue;
                 }
                 seen.insert(neighbor);
+                if !pivot_routing_allows_node(routing, neighbor) {
+                    continue;
+                }
                 let d = cosine_distance(query, neighbor, vectors, query_norm_sq, &mut scratch)?;
                 candidates.push(ScoredPivot {
                     node: neighbor,
@@ -194,6 +230,17 @@ pub fn choose_pivots(
     );
 
     Ok(pivots)
+}
+
+fn pivot_routing_allows_node(routing: Option<PivotRouting<'_>>, node: NodeId) -> bool {
+    routing.is_none_or(|routing| {
+        routing
+            .node_cluster_map
+            .get(node.as_u32() as usize)
+            .copied()
+            .flatten()
+            .is_none_or(|cluster| routing.admitted_clusters.contains(&cluster))
+    })
 }
 
 /// Select descent pivots from the current frontier for the next level.
@@ -536,5 +583,42 @@ mod tests {
         // Base level (0) should work
         let pivots = choose_pivots(&query, &graph, &vectors, 0, config).unwrap();
         assert!(!pivots.is_empty());
+    }
+
+    #[test]
+    fn choose_pivots_with_routing_filters_non_admitted_clusters() {
+        let (graph, vectors, _) = tiny_fixture();
+        let query = [0.95_f32, 0.05];
+        let config = PivotConfig {
+            pivot_count: 4,
+            ..PivotConfig::default()
+        };
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster id: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster id: {e}"));
+        let admitted_clusters = BTreeSet::from([c0]);
+        let node_cluster_map = vec![Some(c0), Some(c1), Some(c0), Some(c1)];
+
+        let pivots = choose_pivots_with_routing(
+            &query,
+            &graph,
+            &vectors,
+            0,
+            config,
+            Some(PivotRouting {
+                node_cluster_map: &node_cluster_map,
+                admitted_clusters: &admitted_clusters,
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            !pivots.is_empty(),
+            "routing should still admit at least one pivot"
+        );
+        assert!(
+            pivots.iter().all(|node| matches!(node.as_u32(), 0 | 2)),
+            "routed pivots should only come from the admitted cluster, got {:?}",
+            pivots.iter().map(|node| node.as_u32()).collect::<Vec<_>>()
+        );
     }
 }
