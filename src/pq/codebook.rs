@@ -84,6 +84,19 @@ impl PQCodebook {
             dst.copy_from_slice(&scratch);
         }
 
+        // L2-normalize each training vector so PQ ADC squared-L2 distances
+        // preserve cosine distance ordering. For already-normalized vectors
+        // (norm ≈ 1.0), this is a no-op division by 1.0.
+        for vec_row in training_data.chunks_exact_mut(dimension) {
+            let norm_sq: f32 = vec_row.iter().map(|x| x * x).sum();
+            if norm_sq > f32::EPSILON {
+                let inv_norm = 1.0 / norm_sq.sqrt();
+                for x in vec_row.iter_mut() {
+                    *x *= inv_norm;
+                }
+            }
+        }
+
         // Train k-means per sub-vector partition.
         let centroid_stride = config.n_centroids * config.sub_dim;
         let mut centroids = vec![0.0_f32; config.n_sub * centroid_stride];

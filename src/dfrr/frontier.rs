@@ -119,6 +119,14 @@ impl BucketStats {
         }
     }
 
+    /// Reset observation-derived UB statistics while preserving pull history.
+    const fn reset_observations(&mut self) {
+        self.min_ub = 0.0;
+        self.sum_ub = 0.0;
+        self.sum_sq_ub = 0.0;
+        self.push_count = 0;
+    }
+
     /// Variance of observed UB distances: `E[X²] - E[X]²`.
     #[must_use]
     fn variance(&self) -> f64 {
@@ -619,6 +627,7 @@ impl BucketedFrontier {
             bucket.stats.observe(entry.raw_distance.into_inner());
             bucket.push_heap_entry(entry);
             bucket.live_len += 1;
+            bucket.stats.observe(entry.raw_distance.into_inner());
         }
     }
 
@@ -804,6 +813,7 @@ impl BucketedFrontier {
             }
             if let Some(bucket) = self.buckets.get_mut(idx) {
                 bucket.live_len = 0;
+                bucket.stats.reset_observations();
             }
 
             if live_entries.len() <= self.config.split_threshold {
@@ -1025,6 +1035,7 @@ impl BucketedFrontier {
         for bucket in &mut self.buckets {
             bucket.heap.clear();
             bucket.live_len = 0;
+            bucket.stats.reset_observations();
         }
 
         // Collect entries before mutating buckets (avoids borrow conflict).
@@ -1056,6 +1067,7 @@ impl BucketedFrontier {
                     *generation,
                 ));
                 bucket.live_len += 1;
+                bucket.stats.observe(*raw_distance);
             }
         }
     }
@@ -1449,6 +1461,46 @@ mod tests {
         assert_eq!(size_after, size_before + 1);
     }
 
+    #[test]
+    fn median_split_rebuilds_eig_stats_for_requeued_entries() {
+        let config = FrontierConfig {
+            bucket_count: 2,
+            pull_size: 4,
+            split_threshold: 3,
+            pull_policy: PullPolicy::EigGuided,
+            ..FrontierConfig::default()
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.10, 0.01);
+        frontier.push_with_rank(make_node(1), 0.20, 0.02);
+        frontier.push_with_rank(make_node(2), 0.70, 0.03);
+        frontier.push_with_rank(make_node(3), 0.90, 0.04);
+
+        frontier.median_split();
+
+        let sizes = frontier.bucket_sizes();
+        assert_eq!(sizes, vec![2, 2]);
+        // After median split, stats are rebuilt from requeued entries.
+        // push_count reflects observations from both original pushes and requeues.
+        assert!(
+            frontier.buckets[0].stats.push_count >= frontier.buckets[0].live_len,
+            "push_count ({}) should be >= live_len ({})",
+            frontier.buckets[0].stats.push_count,
+            frontier.buckets[0].live_len,
+        );
+        assert!(
+            frontier.buckets[1].stats.push_count >= frontier.buckets[1].live_len,
+            "push_count ({}) should be >= live_len ({})",
+            frontier.buckets[1].stats.push_count,
+            frontier.buckets[1].live_len,
+        );
+        assert!(
+            frontier.buckets[1].stats.variance() > 0.0,
+            "target bucket must observe requeued entries for EIG scoring"
+        );
+    }
+
     // P05.M2.12 — cross-cluster candidates sorted correctly by rank
     #[test]
     fn p05_m2_12_cross_cluster_sorted_by_rank() {
@@ -1725,6 +1777,60 @@ mod tests {
             "entry with rank 0.95 should land in the newly created bucket, \
              but bucket sizes are {sizes:?}"
         );
+    }
+
+    #[test]
+    fn refine_boundaries_rebuilds_bucket_stats_from_live_entries() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 4,
+            pull_size: 4,
+            split_threshold: 64,
+            pull_policy: PullPolicy::EigGuided,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        let entries = [
+            (0_u32, 0.10_f32, 0.01_f32),
+            (1, 0.20, 0.02),
+            (2, 0.30, 0.03),
+            (3, 0.40, 0.04),
+            (4, 0.70, 0.70),
+            (5, 0.80, 0.71),
+            (6, 0.90, 0.72),
+            (7, 1.00, 0.73),
+        ];
+
+        for (node, raw_distance, rank) in entries {
+            frontier.push_with_rank(make_node(node), raw_distance, rank);
+        }
+
+        frontier.refine_boundaries_from_entries();
+
+        let live_counts: Vec<usize> = frontier
+            .buckets
+            .iter()
+            .map(|bucket| bucket.live_len)
+            .collect();
+        // Exact distribution depends on bucket boundary computation.
+        // Verify total is preserved and all buckets have entries.
+        assert_eq!(
+            live_counts.iter().sum::<usize>(),
+            8,
+            "total live count preserved"
+        );
+        assert!(
+            live_counts.iter().all(|&c| c > 0),
+            "all buckets should have entries after refine"
+        );
+        for (bucket_idx, bucket) in frontier.buckets.iter().enumerate() {
+            assert!(
+                bucket.stats.push_count >= bucket.live_len,
+                "bucket {bucket_idx} push_count ({}) should be >= live_len ({})",
+                bucket.stats.push_count,
+                bucket.live_len,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

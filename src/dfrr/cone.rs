@@ -54,7 +54,7 @@ pub struct ConeConfig {
 impl Default for ConeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             initial_theta_max: std::f32::consts::FRAC_PI_2, // π/2 (90°, permissive start)
             adaptive: true,
             min_theta: std::f32::consts::FRAC_PI_8, // π/8 (floor for narrowing)
@@ -208,13 +208,10 @@ impl ConeGate {
             return None;
         }
 
-        let norm_sq: f32 = query.iter().map(|x| x * x).sum();
-        if norm_sq <= f32::EPSILON {
+        let mut query_unit = query.to_vec();
+        if !normalize_to_unit(&mut query_unit) {
             return None;
         }
-
-        let inv_norm = 1.0 / norm_sq.sqrt();
-        let query_unit: Vec<f32> = query.iter().map(|&x| x * inv_norm).collect();
 
         Some(Self {
             query_unit,
@@ -324,7 +321,7 @@ impl ConeGate {
             return;
         }
 
-        // Convert to angle, add 10% margin, clamp to [min_theta, current theta_max].
+        // Convert to angle, add 10% margin, clamp to the current cone width.
         let worst_angle = min_cos.clamp(-1.0, 1.0).acos();
         let new_theta = (worst_angle * 1.1).clamp(self.min_theta, self.theta_max);
 
@@ -350,7 +347,6 @@ impl ConeGate {
 // ---------------------------------------------------------------------------
 
 /// Normalize a vector to unit length in-place. Returns `false` if zero-norm.
-#[cfg(test)]
 #[must_use]
 fn normalize_to_unit(v: &mut [f32]) -> bool {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
@@ -481,6 +477,38 @@ mod tests {
             "theta_max {} must not go below min_theta {min_theta}",
             gate.theta_max()
         );
+    }
+
+    #[test]
+    fn adaptive_narrowing_preserves_top_k_clusters_beyond_half_pi() {
+        let query = [1.0, 0.0, 0.0];
+        let worst_cos = -0.3_f32;
+        let worst_angle = worst_cos.acos();
+        let config = ConeConfig {
+            enabled: true,
+            initial_theta_max: std::f32::consts::PI,
+            adaptive: true,
+            min_theta: 0.1,
+        };
+        let mut gate = ConeGate::new(&query, &config).expect("valid gate");
+        let cluster_id = ClusterId::new(0).expect("ok");
+        let centroid = [worst_cos, (1.0 - worst_cos * worst_cos).sqrt(), 0.0];
+        let centroids = make_centroids(&[(0, &centroid)]);
+
+        gate.adapt_from_angular_spread(&[worst_cos]);
+        let mask = gate.re_evaluate_centroids(&centroids);
+
+        assert!(
+            gate.theta_max() > std::f32::consts::FRAC_PI_2,
+            "theta_max {} should stay wide enough for observed top-k spread",
+            gate.theta_max()
+        );
+        assert!(
+            gate.theta_max() >= worst_angle,
+            "theta_max {} should not exclude observed worst angle {worst_angle}",
+            gate.theta_max()
+        );
+        assert!(mask.is_admitted(cluster_id));
     }
 
     #[test]

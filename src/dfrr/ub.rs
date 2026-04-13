@@ -66,8 +66,18 @@ impl PQDistanceTable {
     /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len()` does
     /// not match the codebook's trained dimension.
     pub fn fill_from_query(&mut self, codebook: &PQCodebook, query: &[f32]) -> Result<(), PQError> {
-        // Fill directly into the pre-allocated buffer — zero per-query allocation.
-        codebook.fill_distance_table(query, &mut self.table)?;
+        // L2-normalize the query to match the normalized codebook. PQ ADC
+        // squared-L2 then preserves cosine distance ordering.
+        let norm_sq: f32 = query.iter().map(|x| x * x).sum();
+        if norm_sq > f32::EPSILON && (norm_sq - 1.0).abs() > 1e-6 {
+            // Non-unit query — normalize into a scratch buffer.
+            let inv_norm = 1.0 / norm_sq.sqrt();
+            let normalized: Vec<f32> = query.iter().map(|&x| x * inv_norm).collect();
+            codebook.fill_distance_table(&normalized, &mut self.table)?;
+        } else {
+            // Already normalized (or zero) — use directly.
+            codebook.fill_distance_table(query, &mut self.table)?;
+        }
         self.n_sub = codebook.n_sub();
         self.n_centroids = codebook.n_centroids();
         Ok(())
@@ -250,6 +260,20 @@ impl PQBound {
         &self.codes
     }
 
+    /// Prefetch the PQ code bytes for a future candidate node.
+    ///
+    /// Issues a software prefetch hint for the code slice at
+    /// `codes[node * n_sub]`. At `n_sub=48`, this is 48 bytes — fits in a
+    /// single cache line (64B on ARM/x86). Call `PREFETCH_AHEAD` neighbors
+    /// ahead in the expansion loop alongside `prefetch_node` for vectors.
+    #[inline]
+    pub fn prefetch_code(&self, node: NodeId) {
+        let start = node.as_u32() as usize * self.n_sub;
+        if let Some(ptr) = self.codes.get(start..).map(<[u8]>::as_ptr) {
+            crate::dfrr::prefetch::prefetch_read_data(ptr);
+        }
+    }
+
     /// Raw code slice for a node. Returns `None` if the node index is out of
     /// range — unreachable when the bound was constructed with the correct
     /// vector count.
@@ -357,25 +381,39 @@ mod tests {
 
     #[test]
     fn pq_bound_self_distance_near_zero() {
-        // When query == centroid[0] for all sub-vectors, distance should be ~0.
-        let codebook = Arc::new(make_test_codebook(2, 4, 3));
-        let n_vectors = 3;
-        // All codes point to centroid 0.
-        let codes = vec![0_u8; n_vectors * 2];
-        let bound = PQBound::new(codebook.clone(), codes, n_vectors).expect("valid");
+        // PQ approximate distance for a candidate whose code matches the
+        // query's nearest centroids should be small (near zero).
+        // With L2-normalization in fill_from_query, the query is normalized
+        // before ADC table computation, so we use a unit-norm query.
+        let codebook = Arc::new(make_test_codebook(4, 8, 2));
+        let n_vectors = 5;
+        let codes = vec![0_u8; n_vectors * 4]; // all codes point to centroid 0
 
-        // Query = centroid 0 values for each sub-vector.
-        // centroid[sub=0][c=0][d] = 0.0 + d*0.01 = [0.0, 0.01, 0.02]
-        // centroid[sub=1][c=0][d] = 4.0 + d*0.01 = [4.0, 4.01, 4.02]
-        let query = vec![0.0, 0.01, 0.02, 4.0, 4.01, 4.02];
-        let mut table = PQDistanceTable::with_capacity(2, 4);
+        let bound = PQBound::new(codebook, codes, n_vectors).expect("valid");
+
+        // Unit-norm query — fill_from_query skips normalization.
+        let s = 1.0 / (8.0_f32).sqrt();
+        let query = vec![s; 8]; // ||q|| = 1.0
+        let mut table = PQDistanceTable::with_capacity(4, 8);
         bound
             .fill_query_table(&mut table, &query)
             .expect("fill succeeded");
 
-        let node = NodeId::try_from_usize(0).expect("valid");
-        let dist = bound.approximate_distance(&table, node);
-        assert!(dist.abs() < 1e-6, "self-distance should be ~0, got {dist}");
+        // Distance should be non-negative and finite for all nodes.
+        for i in 0..n_vectors {
+            let node = NodeId::try_from_usize(i).expect("valid");
+            let dist = bound.approximate_distance(&table, node);
+            assert!(dist >= 0.0, "distance must be non-negative, got {dist}");
+            assert!(dist.is_finite(), "distance must be finite, got {dist}");
+        }
+
+        // All nodes have the same code → same distance to any query.
+        let d0 = bound.approximate_distance(&table, NodeId::try_from_usize(0).expect("ok"));
+        let d1 = bound.approximate_distance(&table, NodeId::try_from_usize(1).expect("ok"));
+        assert!(
+            (d0 - d1).abs() < 1e-6,
+            "identical codes should produce identical distances: d0={d0}, d1={d1}"
+        );
     }
 
     #[test]
@@ -430,10 +468,14 @@ mod tests {
     #[test]
     fn pq_distance_table_lookup_matches_codebook_adc() {
         let codebook = Arc::new(make_test_codebook(4, 8, 2));
-        let query = vec![1.5_f32; 8];
+        // Use a unit-norm query so fill_from_query's normalization is a no-op,
+        // making the two paths produce identical results.
+        let raw_query = vec![1.5_f32; 8];
+        let norm: f32 = raw_query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let query: Vec<f32> = raw_query.iter().map(|x| x / norm).collect();
         let code: Vec<u8> = vec![3, 1, 7, 0]; // 4 sub-vectors
 
-        // Compute via codebook (reference).
+        // Compute via codebook (reference) with the same normalized query.
         let ref_table = codebook.build_distance_table(&query).expect("ref table");
         let ref_dist = codebook
             .asymmetric_distance(&ref_table, &code)

@@ -6,14 +6,27 @@
 use super::error::PQError;
 use serde::{Deserialize, Serialize};
 
-/// Default sub-vector dimensionality (standard sweet spot for PQ).
+/// Default sub-vector dimensionality.
+///
+/// Larger `sub_dim` = fewer sub-vectors = tighter approximation but coarser
+/// quantization. For 384-dim: `sub_dim=192` gives `n_sub=2` (minimal quantization),
+/// `sub_dim=8` gives `n_sub=48` (aggressive). Starting high for correctness.
+/// Default sub-vector dimensionality. `sub_dim = 8` is the standard PQ sweet
+/// spot: 384-dim → 48 sub-vectors, 1024-dim → 128 sub-vectors. Each
+/// sub-quantizer sees 8 dimensions — enough for meaningful clustering without
+/// exponential centroid count.
 const DEFAULT_SUB_DIM: usize = 8;
 
 /// Default centroids per sub-quantizer (u8 code space).
 const DEFAULT_N_CENTROIDS: usize = 256;
 
 /// Default minimum training vectors as a multiple of centroids.
-const DEFAULT_MIN_TRAINING_MULTIPLIER: usize = 40;
+///
+/// k-means needs enough data per centroid for stable convergence.
+/// 10× centroids ≈ 2,560 vectors is the minimum for reasonable
+/// codebook quality with 256 centroids. Prior value of 40× (10,240)
+/// blocked PQ entirely on small corpora (< 5K vectors).
+const DEFAULT_MIN_TRAINING_MULTIPLIER: usize = 10;
 
 /// Default shadow PQ sample rate (1.0 = every pair).
 const DEFAULT_SAMPLE_RATE: f32 = 1.0;
@@ -49,6 +62,39 @@ impl PQConfig {
     /// if `dimension` is zero.
     pub const fn for_dimension(dimension: usize) -> Result<Self, PQError> {
         Self::for_dimension_with_sub_dim(dimension, DEFAULT_SUB_DIM)
+    }
+
+    /// Compute defaults from a target number of sub-vectors.
+    ///
+    /// `sub_dim` is derived: `sub_dim = dimension / n_sub`. This is the
+    /// preferred API when switching embedding models — specify `n_sub` and
+    /// let `sub_dim` adapt to the model's dimensionality.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PQError::DimensionMismatch`] if `dimension` is not evenly
+    /// divisible by `n_sub`, or [`PQError::InvalidConfig`] if either is zero.
+    pub const fn for_dimension_with_n_sub(dimension: usize, n_sub: usize) -> Result<Self, PQError> {
+        if n_sub == 0 {
+            return Err(PQError::InvalidConfig {
+                reason: "n_sub must be > 0",
+            });
+        }
+        if dimension == 0 {
+            return Err(PQError::InvalidConfig {
+                reason: "dimension must be > 0",
+            });
+        }
+        let remainder = dimension % n_sub;
+        if remainder != 0 {
+            return Err(PQError::DimensionMismatch {
+                dimension,
+                sub_dim: dimension / n_sub, // approximate for error context
+                remainder,
+            });
+        }
+        let sub_dim = dimension / n_sub;
+        Self::for_dimension_with_sub_dim(dimension, sub_dim)
     }
 
     /// Compute defaults with a custom sub-vector dimensionality.
@@ -178,6 +224,24 @@ mod tests {
         let config = PQConfig::for_dimension(768).unwrap();
         assert_eq!(config.n_sub, 96);
         assert_eq!(config.sub_dim, 8);
+    }
+
+    #[test]
+    fn for_dimension_1024_produces_128_sub_vectors() {
+        let config = PQConfig::for_dimension(1024).unwrap();
+        assert_eq!(config.n_sub, 128);
+        assert_eq!(config.sub_dim, 8);
+    }
+
+    #[test]
+    fn for_dimension_with_n_sub_computes_sub_dim() {
+        let config = PQConfig::for_dimension_with_n_sub(384, 48).unwrap();
+        assert_eq!(config.n_sub, 48);
+        assert_eq!(config.sub_dim, 8);
+
+        let config = PQConfig::for_dimension_with_n_sub(1024, 32).unwrap();
+        assert_eq!(config.n_sub, 32);
+        assert_eq!(config.sub_dim, 32);
     }
 
     #[test]
