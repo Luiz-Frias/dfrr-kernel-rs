@@ -504,6 +504,13 @@ struct InitialPivotRouting {
     cluster_routing_selectivity: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterRoutingDecision {
+    Admitted(Option<ClusterId>),
+    RejectedByCone,
+    RejectedByAllowlist,
+}
+
 enum Bq1Policy {
     Disabled,
     Enabled(Bq1State),
@@ -2209,18 +2216,38 @@ fn filter_pivots_for_routing(
     let filtered: Vec<NodeId> = pivots
         .iter()
         .copied()
-        .filter(|pivot| {
-            node_cluster_map
-                .get(pivot.as_u32() as usize)
-                .copied()
-                .flatten()
-                .is_none_or(|cluster| {
-                    cone_mask.is_admitted(cluster)
-                        && allowlist.is_none_or(|admitted| admitted.contains(&cluster))
-                })
+        .filter(|&pivot| {
+            matches!(
+                cluster_routing_decision(pivot, node_cluster_map, cone_mask, allowlist),
+                ClusterRoutingDecision::Admitted(_)
+            )
         })
         .collect();
     filtered
+}
+
+fn cluster_routing_decision(
+    node: NodeId,
+    node_cluster_map: &[Option<ClusterId>],
+    cone_mask: &ConeMask,
+    allowlist: Option<&BTreeSet<ClusterId>>,
+) -> ClusterRoutingDecision {
+    let cluster = node_cluster_map
+        .get(node.as_u32() as usize)
+        .copied()
+        .flatten();
+    let Some(cluster_id) = cluster else {
+        return ClusterRoutingDecision::Admitted(None);
+    };
+    if !cone_mask.is_admitted(cluster_id) {
+        return ClusterRoutingDecision::RejectedByCone;
+    }
+    if let Some(admitted) = allowlist
+        && !admitted.contains(&cluster_id)
+    {
+        return ClusterRoutingDecision::RejectedByAllowlist;
+    }
+    ClusterRoutingDecision::Admitted(Some(cluster_id))
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
@@ -2582,19 +2609,21 @@ fn expand_batch_neighbors<V: VectorStore>(
             // This is the cheapest gate (O(1) index + hashset), checked ABOVE BQ1
             // and distance computation to avoid wasting compute on regions
             // the cone has already eliminated.
-            if let Some(&Some(cluster)) = execution.node_cluster_map.get(neighbor.as_u32() as usize)
-                && !state.cone_mask.is_admitted(cluster)
-            {
-                state.metrics.cone_pruned += 1;
-                continue;
-            }
-            if let Some(ref allowlist) = state.cluster_routing_allowlist
-                && let Some(&Some(cluster)) =
-                    execution.node_cluster_map.get(neighbor.as_u32() as usize)
-                && !allowlist.contains(&cluster)
-            {
-                state.metrics.cluster_routing_pruned += 1;
-                continue;
+            match cluster_routing_decision(
+                neighbor,
+                execution.node_cluster_map,
+                &state.cone_mask,
+                state.cluster_routing_allowlist.as_ref(),
+            ) {
+                ClusterRoutingDecision::Admitted(_) => {},
+                ClusterRoutingDecision::RejectedByCone => {
+                    state.metrics.cone_pruned += 1;
+                    continue;
+                },
+                ClusterRoutingDecision::RejectedByAllowlist => {
+                    state.metrics.cluster_routing_pruned += 1;
+                    continue;
+                },
             }
 
             let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
