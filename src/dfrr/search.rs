@@ -1697,9 +1697,13 @@ fn prepare_initial_pivots<V: VectorStore>(
     cone_mask: &ConeMask,
     workspace: &mut SearchWorkspace,
 ) -> Result<InitialPivotRouting, SearchError> {
-    let query_landmark_distances = execution
-        .landmark_index
-        .map(|li| li.query_distances(execution.query.values));
+    let query_landmark_distances = if config.landmark_use == LandmarkUsePolicy::Off {
+        None
+    } else {
+        execution
+            .landmark_index
+            .map(|li| li.query_distances(execution.query.values))
+    };
     let (cluster_routing_allowlist, cluster_routing_selectivity, cluster_routing_plan) =
         build_cluster_routing_allowlist(
             execution.query.values,
@@ -1707,6 +1711,7 @@ fn prepare_initial_pivots<V: VectorStore>(
             query_cluster,
             rank_strategy,
             &config.cluster_ranking,
+            config.landmark_use,
             cone_mask,
             execution.landmark_index,
             query_landmark_distances.as_ref(),
@@ -2068,6 +2073,7 @@ fn build_cluster_routing_allowlist(
     query_cluster: ClusterId,
     rank_strategy: QueryRankStrategy,
     config: &ClusterRankingConfig,
+    landmark_use: LandmarkUsePolicy,
     cone_mask: &ConeMask,
     landmark_index: Option<&LandmarkIndex>,
     query_landmark_distances: Option<&QueryLandmarkDistances>,
@@ -2081,6 +2087,7 @@ fn build_cluster_routing_allowlist(
         rank_index,
         query_cluster,
         config.strategy,
+        landmark_use,
         cone_mask,
         landmark_index,
         query_landmark_distances,
@@ -2160,6 +2167,7 @@ fn rank_clusters_for_query(
     rank_index: &RankIndex,
     query_cluster: ClusterId,
     strategy: ClusterRankingStrategy,
+    landmark_use: LandmarkUsePolicy,
     cone_mask: &ConeMask,
     landmark_index: Option<&LandmarkIndex>,
     query_landmark_distances: Option<&QueryLandmarkDistances>,
@@ -2177,8 +2185,14 @@ fn rank_clusters_for_query(
                 .get(&cluster_id)
                 .unwrap_or(centroid);
             let exact_dist = cosine_distance_precomputed(query, query_norm_sq, normalized, 1.0);
-            let landmark_lb = match (landmark_index, query_landmark_distances) {
-                (Some(landmarks), Some(qld)) => landmarks.lower_bound_for_vector(centroid, qld),
+            let landmark_lb = match (
+                landmark_use.uses_cluster_routing(),
+                landmark_index,
+                query_landmark_distances,
+            ) {
+                (true, Some(landmarks), Some(qld)) => {
+                    landmarks.lower_bound_for_vector(centroid, qld)
+                },
                 _ => exact_dist,
             };
             let transport_spread = rank_index
@@ -5284,6 +5298,7 @@ mod tests {
                 cluster_budget: Some(1),
                 exploration_floor: 1,
             },
+            LandmarkUsePolicy::ClusterRouting,
             &ConeMask::admit_all(),
             Some(&landmarks),
             Some(&query_dists),
@@ -5362,6 +5377,7 @@ mod tests {
                 cluster_budget: None,
                 exploration_floor: 1,
             },
+            LandmarkUsePolicy::Off,
             &ConeMask::admit_all(),
             None,
             None,
@@ -5444,6 +5460,7 @@ mod tests {
                 cluster_budget: Some(2),
                 exploration_floor: 1,
             },
+            LandmarkUsePolicy::Off,
             &ConeMask::admit_all(),
             None,
             None,
@@ -5458,6 +5475,100 @@ mod tests {
         assert!(
             !plan.remaining_bands.is_empty() || allowlist.len() == rank_index.cluster_count(),
             "the plan should only exhaust all bands if the budget consumed every cluster"
+        );
+    }
+
+    #[test]
+    fn landmark_use_off_disables_landmark_cluster_scoring() {
+        use crate::dfrr::landmarks::LandmarkConfig;
+
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c2,
+                distance: 0.3,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.5, 0.866_025_4],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c2,
+                    vector: vec![0.0, 1.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+
+        let vectors =
+            Float32Vectors::from_f32(&[vec![1.0, 0.0], vec![0.5, 0.866_025_4], vec![0.0, 1.0]])
+                .unwrap_or_else(|e| panic!("vectors: {e}"));
+        let landmarks = LandmarkIndex::build(
+            &vectors,
+            LandmarkConfig {
+                enabled: true,
+                n_landmarks: 2,
+            },
+        )
+        .unwrap_or_else(|e| panic!("landmarks: {e}"));
+        let query_dists = landmarks.query_distances(&[1.0, 0.0]);
+
+        let (off_allowlist, _off_selectivity, _off_plan) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::LandmarkScore,
+                cluster_budget: Some(1),
+                exploration_floor: 1,
+            },
+            LandmarkUsePolicy::Off,
+            &ConeMask::admit_all(),
+            Some(&landmarks),
+            Some(&query_dists),
+        );
+
+        let (fallback_allowlist, _fallback_selectivity, _fallback_plan) =
+            build_cluster_routing_allowlist(
+                &[1.0, 0.0],
+                &rank_index,
+                c0,
+                QueryRankStrategy::nearest_centroid(None),
+                &ClusterRankingConfig {
+                    strategy: ClusterRankingStrategy::LandmarkScore,
+                    cluster_budget: Some(1),
+                    exploration_floor: 1,
+                },
+                LandmarkUsePolicy::Off,
+                &ConeMask::admit_all(),
+                None,
+                None,
+            );
+
+        assert_eq!(
+            off_allowlist, fallback_allowlist,
+            "landmark_use=off should ignore landmark lower bounds during cluster scoring"
         );
     }
 
