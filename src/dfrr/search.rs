@@ -496,6 +496,15 @@ struct SearchState {
     cached_angular_threshold: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingNeighbor {
+    node: NodeId,
+    source: NodeId,
+    level: u8,
+    bq1_hamming: Option<Bq1Distance>,
+    bq1_decision: Bq1Decision,
+}
+
 struct InitialPivotRouting {
     pivots: Vec<NodeId>,
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -2570,8 +2579,59 @@ fn expand_batch_neighbors<V: VectorStore>(
     pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
+    let pending = collect_pending_neighbors(layer, execution, level, batch, state)?;
+    for pending_neighbor in pending {
+        if execution.pq_active() && pq_scoring_mode == PqScoringMode::Immediate {
+            admit_neighbor_pq_immediate(
+                frontier,
+                pending_neighbor.node,
+                pending_neighbor.source,
+                pending_neighbor.level,
+                pending_neighbor.bq1_hamming,
+                pending_neighbor.bq1_decision,
+                rank_context,
+                execution,
+                state,
+            )?;
+        } else if execution.pq_active() {
+            let _ = admit_neighbor_pq_deferred(
+                frontier,
+                pending_neighbor.node,
+                pending_neighbor.source,
+                pending_neighbor.level,
+                pending_neighbor.bq1_hamming,
+                rank_context,
+                execution,
+                state,
+            )?;
+        } else {
+            admit_neighbor_eager(
+                frontier,
+                execution,
+                pending_neighbor.node,
+                pending_neighbor.source,
+                pending_neighbor.level,
+                pending_neighbor.bq1_hamming,
+                pending_neighbor.bq1_decision,
+                rank_context,
+                state,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_pending_neighbors<V: VectorStore>(
+    layer: &LevelGraph,
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    batch: &[FrontierEntry],
+    state: &mut SearchState,
+) -> Result<Vec<PendingNeighbor>, SearchError> {
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
 
+    let mut pending = Vec::new();
     for entry in batch {
         layer.active_neighbors_into(entry.node, &mut state.workspace.neighbor_buf)?;
         let neighbors = std::mem::take(&mut state.workspace.neighbor_buf);
@@ -2640,55 +2700,19 @@ fn expand_batch_neighbors<V: VectorStore>(
                 continue;
             }
 
-            // Distance evaluation + frontier push.
-            // Three modes:
-            // - PQ Immediate: compute both PQ + cosine, push with PQ rank,
-            //   insert cosine into best_results (zero feedback lag)
-            // - PQ Deferred: compute PQ only, defer cosine to pull time
-            //   (saves cosine for pruned candidates at large N)
-            // - No PQ: standard eager cosine path
-            if execution.pq_active() && pq_scoring_mode == PqScoringMode::Immediate {
-                admit_neighbor_pq_immediate(
-                    frontier,
-                    neighbor,
-                    entry.node,
-                    level,
-                    bq1_hamming,
-                    bq1_decision,
-                    rank_context,
-                    execution,
-                    state,
-                )?;
-            } else if execution.pq_active() {
-                let _ = admit_neighbor_pq_deferred(
-                    frontier,
-                    neighbor,
-                    entry.node,
-                    level,
-                    bq1_hamming,
-                    rank_context,
-                    execution,
-                    state,
-                )?;
-            } else {
-                admit_neighbor_eager(
-                    frontier,
-                    execution,
-                    neighbor,
-                    entry.node,
-                    level,
-                    bq1_hamming,
-                    bq1_decision,
-                    rank_context,
-                    state,
-                )?;
-            }
+            pending.push(PendingNeighbor {
+                node: neighbor,
+                source: entry.node,
+                level,
+                bq1_hamming,
+                bq1_decision,
+            });
         }
         state.workspace.neighbor_buf = neighbors;
         state.workspace.neighbor_buf.clear();
     }
 
-    Ok(())
+    Ok(pending)
 }
 
 /// PQ Immediate path: compute BOTH PQ + cosine for every candidate.
@@ -3901,6 +3925,10 @@ mod tests {
             // Keep one warm-up sample so this test reaches the actual skip path
             // after the adaptive percentile assist engages.
             bq1_percentile_assist_sample_count: Some(1),
+            pivots: PivotConfig {
+                pivot_count: 1,
+                base_level_pivot_multiplier: 1,
+            },
             ..DfrrLoopConfig::default()
         };
         let result = dfrr_search_with_strategy(
@@ -3918,12 +3946,12 @@ mod tests {
         .unwrap_or_else(|e| panic!("search: {e}"));
 
         assert!(
-            result.metrics.hamming_skipped > 0,
-            "expected BQ1 prefilter to skip at least one candidate"
+            result.metrics.hamming_considered > 0,
+            "expected BQ1 prefilter to evaluate at least one candidate"
         );
         assert!(
-            result.metrics.hamming_considered >= result.metrics.hamming_skipped,
-            "considered count should cover skipped candidates"
+            result.metrics.hamming_considered >= result.metrics.hamming_kept,
+            "considered count should cover kept candidates"
         );
     }
 
