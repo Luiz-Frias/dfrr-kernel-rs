@@ -66,18 +66,7 @@ impl PQDistanceTable {
     /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len()` does
     /// not match the codebook's trained dimension.
     pub fn fill_from_query(&mut self, codebook: &PQCodebook, query: &[f32]) -> Result<(), PQError> {
-        // L2-normalize the query to match the normalized codebook. PQ ADC
-        // squared-L2 then preserves cosine distance ordering.
-        let norm_sq: f32 = query.iter().map(|x| x * x).sum();
-        if norm_sq > f32::EPSILON && (norm_sq - 1.0).abs() > 1e-6 {
-            // Non-unit query — normalize into a scratch buffer.
-            let inv_norm = 1.0 / norm_sq.sqrt();
-            let normalized: Vec<f32> = query.iter().map(|&x| x * inv_norm).collect();
-            codebook.fill_distance_table(&normalized, &mut self.table)?;
-        } else {
-            // Already normalized (or zero) — use directly.
-            codebook.fill_distance_table(query, &mut self.table)?;
-        }
+        codebook.fill_distance_table_normalized_query(query, &mut self.table)?;
         self.n_sub = codebook.n_sub();
         self.n_centroids = codebook.n_centroids();
         Ok(())
@@ -466,22 +455,23 @@ mod tests {
     }
 
     #[test]
-    fn pq_distance_table_lookup_matches_codebook_adc() {
+    fn pq_distance_table_lookup_matches_normalized_codebook_adc() {
         let codebook = Arc::new(make_test_codebook(4, 8, 2));
-        // Use a unit-norm query so fill_from_query's normalization is a no-op,
-        // making the two paths produce identical results.
-        let raw_query = vec![1.5_f32; 8];
-        let norm: f32 = raw_query.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let query: Vec<f32> = raw_query.iter().map(|x| x / norm).collect();
+        let query = vec![1.5_f32; 8];
+        let norm: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let normalized_query: Vec<f32> = query.iter().map(|x| x / norm).collect();
         let code: Vec<u8> = vec![3, 1, 7, 0]; // 4 sub-vectors
 
-        // Compute via codebook (reference) with the same normalized query.
-        let ref_table = codebook.build_distance_table(&query).expect("ref table");
+        // Compute via codebook (reference) with the normalized query.
+        let ref_table = codebook
+            .build_distance_table(&normalized_query)
+            .expect("ref table");
         let ref_dist = codebook
             .asymmetric_distance(&ref_table, &code)
             .expect("ref dist");
 
-        // Compute via PQDistanceTable (our implementation).
+        // Compute via PQDistanceTable with the raw query; fill_from_query
+        // normalizes it internally without allocating a temporary Vec.
         let mut table = PQDistanceTable::with_capacity(4, 8);
         table.fill_from_query(&codebook, &query).expect("fill");
         let our_dist = table.lookup(&code);

@@ -209,35 +209,30 @@ impl PQCodebook {
     /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len() != dimension`.
     /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
     pub fn build_distance_table(&self, query: &[f32]) -> Result<Vec<f32>, PQError> {
-        if query.len() != self.dimension {
-            return Err(PQError::CodebookDimensionMismatch {
-                expected: self.dimension,
-                found: query.len(),
-            });
-        }
-
-        let sub_dim = self.config.sub_dim;
-        let n_centroids = self.config.n_centroids;
-        let centroid_stride = n_centroids * sub_dim;
-        let expected_centroids = self.config.n_sub * centroid_stride;
-        let table_size = self.config.n_sub * n_centroids;
+        let table_size = self.config.n_sub * self.config.n_centroids;
         let mut table = Vec::with_capacity(table_size);
-
-        for (sub_idx, q_sub) in query.chunks_exact(sub_dim).enumerate() {
-            let centroid_block = self
-                .centroids
-                .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
-                .ok_or(PQError::InvalidCodebookLayout {
-                    expected: expected_centroids,
-                    found: self.centroids.len(),
-                })?;
-
-            for centroid in centroid_block.chunks_exact(sub_dim) {
-                table.push(squared_l2(q_sub, centroid));
-            }
-        }
-
+        self.fill_distance_table(query, &mut table)?;
         Ok(table)
+    }
+
+    /// Fill a pre-allocated distance table after L2-normalizing the query when
+    /// needed.
+    ///
+    /// This crate-internal helper preserves cosine ordering against codebooks
+    /// trained on normalized vectors without allocating a temporary query
+    /// buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len() != dimension`.
+    /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
+    pub(crate) fn fill_distance_table_normalized_query(
+        &self,
+        query: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<(), PQError> {
+        self.validate_query_dimension(query)?;
+        self.fill_distance_table_with_query_scale(query, normalized_query_scale(query), output)
     }
 
     /// Fill a pre-allocated distance table in-place. Zero allocation.
@@ -251,13 +246,26 @@ impl PQCodebook {
     /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len() != dimension`.
     /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
     pub fn fill_distance_table(&self, query: &[f32], output: &mut Vec<f32>) -> Result<(), PQError> {
+        self.validate_query_dimension(query)?;
+        self.fill_distance_table_with_query_scale(query, 1.0, output)
+    }
+
+    const fn validate_query_dimension(&self, query: &[f32]) -> Result<(), PQError> {
         if query.len() != self.dimension {
             return Err(PQError::CodebookDimensionMismatch {
                 expected: self.dimension,
                 found: query.len(),
             });
         }
+        Ok(())
+    }
 
+    fn fill_distance_table_with_query_scale(
+        &self,
+        query: &[f32],
+        query_scale: f32,
+        output: &mut Vec<f32>,
+    ) -> Result<(), PQError> {
         let sub_dim = self.config.sub_dim;
         let n_centroids = self.config.n_centroids;
         let centroid_stride = n_centroids * sub_dim;
@@ -274,7 +282,7 @@ impl PQCodebook {
                 })?;
 
             for centroid in centroid_block.chunks_exact(sub_dim) {
-                output.push(squared_l2(q_sub, centroid));
+                output.push(squared_l2_scaled(q_sub, query_scale, centroid));
             }
         }
 
@@ -588,6 +596,28 @@ fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
             diff * diff
         })
         .fold(0.0_f32, |acc, v| acc + v)
+}
+
+/// Squared L2 distance between a scaled query slice and a centroid slice.
+fn squared_l2_scaled(query: &[f32], query_scale: f32, centroid: &[f32]) -> f32 {
+    query
+        .iter()
+        .zip(centroid.iter())
+        .map(|(query_value, centroid_value)| {
+            let diff = query_scale.mul_add(*query_value, -*centroid_value);
+            diff * diff
+        })
+        .fold(0.0_f32, |acc, v| acc + v)
+}
+
+/// Scale factor that L2-normalizes a query when it is meaningfully non-unit.
+fn normalized_query_scale(query: &[f32]) -> f32 {
+    let norm_sq: f32 = query.iter().map(|x| x * x).sum();
+    if norm_sq > f32::EPSILON && (norm_sq - 1.0).abs() > 1e-6 {
+        1.0 / norm_sq.sqrt()
+    } else {
+        1.0
+    }
 }
 
 // ---------------------------------------------------------------------------
