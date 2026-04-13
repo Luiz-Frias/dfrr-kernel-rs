@@ -1012,6 +1012,10 @@ struct SearchWorkspace {
     pivot_scratch: PivotScratch,
     /// Reused neighbor buffer for graph expansion.
     neighbor_buf: Vec<NodeId>,
+    /// Reused pending neighbor staging buffer for batch expansion.
+    pending_neighbors: Vec<PendingNeighbor>,
+    /// Reused evaluated neighbor staging buffer for deterministic apply.
+    evaluated_neighbors: Vec<EvaluatedNeighbor>,
     /// Pre-allocated PQ ADC distance table (refilled per query, not heap-allocated).
     pq_table: Option<PQDistanceTable>,
 }
@@ -1023,10 +1027,15 @@ impl SearchWorkspace {
             PQDistanceTable::with_capacity(n_sub, n_centroids)
         });
         let max_neighbors = graph.level(0).map_or(32, |l| l.max_neighbors() as usize);
+        let batch_staging_capacity = max_neighbors
+            .saturating_mul(max_neighbors)
+            .max(max_neighbors);
         Self {
             scratch: vec![0.0_f32; vectors.dimension()],
             pivot_scratch: PivotScratch::new(vectors.dimension(), vectors.len(), max_neighbors),
             neighbor_buf: Vec::with_capacity(max_neighbors),
+            pending_neighbors: Vec::with_capacity(batch_staging_capacity),
+            evaluated_neighbors: Vec::with_capacity(batch_staging_capacity),
             pq_table,
         }
     }
@@ -2829,15 +2838,29 @@ fn expand_batch_neighbors<V: VectorStore + Sync>(
     pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    let pending =
-        collect_pending_neighbors(layer, execution, level, batch, pq_scoring_mode, state)?;
-    let evaluated = evaluate_pending_neighbors(
+    let mut pending = std::mem::take(&mut state.workspace.pending_neighbors);
+    collect_pending_neighbors(
+        layer,
+        execution,
+        level,
+        batch,
+        pq_scoring_mode,
+        state,
+        &mut pending,
+    )?;
+    let mut evaluated = std::mem::take(&mut state.workspace.evaluated_neighbors);
+    evaluate_pending_neighbors(
         execution,
         state.workspace.pq_table.as_ref(),
         pq_scoring_mode,
         &pending,
+        &mut evaluated,
     )?;
     apply_evaluated_neighbors(frontier, rank_context, state, &evaluated)?;
+    pending.clear();
+    evaluated.clear();
+    state.workspace.pending_neighbors = pending;
+    state.workspace.evaluated_neighbors = evaluated;
 
     Ok(())
 }
@@ -2849,10 +2872,11 @@ fn collect_pending_neighbors<V: VectorStore>(
     batch: &[FrontierEntry],
     pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
-) -> Result<Vec<PendingNeighbor>, SearchError> {
+    pending: &mut Vec<PendingNeighbor>,
+) -> Result<(), SearchError> {
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
 
-    let mut pending = Vec::new();
+    pending.clear();
     for entry in batch {
         layer.active_neighbors_into(entry.node, &mut state.workspace.neighbor_buf)?;
         let neighbors = std::mem::take(&mut state.workspace.neighbor_buf);
@@ -2955,7 +2979,7 @@ fn collect_pending_neighbors<V: VectorStore>(
         state.workspace.neighbor_buf.clear();
     }
 
-    Ok(pending)
+    Ok(())
 }
 
 fn evaluate_pending_neighbors<V: VectorStore + Sync>(
@@ -2963,9 +2987,11 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
     pq_table: Option<&PQDistanceTable>,
     pq_scoring_mode: PqScoringMode,
     pending: &[PendingNeighbor],
-) -> Result<Vec<EvaluatedNeighbor>, SearchError> {
+    evaluated: &mut Vec<EvaluatedNeighbor>,
+) -> Result<(), SearchError> {
+    evaluated.clear();
     if pending.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let eval_one = |scratch: &mut Vec<f32>, pending_neighbor: &PendingNeighbor| {
@@ -2980,16 +3006,23 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
 
     if pending.len() < PARALLEL_PENDING_EVAL_THRESHOLD {
         let mut scratch = vec![0.0_f32; execution.vectors.dimension()];
-        return pending.iter().map(|p| eval_one(&mut scratch, p)).collect();
+        evaluated.reserve(pending.len());
+        for pending_neighbor in pending {
+            evaluated.push(eval_one(&mut scratch, pending_neighbor)?);
+        }
+        return Ok(());
     }
 
-    pending
+    let collected = pending
         .par_iter()
         .map_init(
             || vec![0.0_f32; execution.vectors.dimension()],
             |scratch, pending_neighbor| eval_one(scratch, pending_neighbor),
         )
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    evaluated.reserve(collected.len());
+    evaluated.extend(collected);
+    Ok(())
 }
 
 fn evaluate_pending_neighbor<V: VectorStore + Sync>(
@@ -4268,6 +4301,8 @@ mod tests {
                 scratch: Vec::new(),
                 pivot_scratch: PivotScratch::new(0, 4, 4),
                 neighbor_buf: Vec::new(),
+                pending_neighbors: Vec::new(),
+                evaluated_neighbors: Vec::new(),
                 pq_table: None,
             },
             cone_gate: None,
@@ -5152,6 +5187,8 @@ mod tests {
                 scratch: vec![0.0; vectors.dimension()],
                 pivot_scratch: PivotScratch::new(vectors.dimension(), vectors.len(), 8),
                 neighbor_buf: Vec::new(),
+                pending_neighbors: Vec::new(),
+                evaluated_neighbors: Vec::new(),
                 pq_table: None,
             },
             cone_gate: None,
