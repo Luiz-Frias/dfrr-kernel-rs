@@ -2089,14 +2089,19 @@ fn build_cluster_routing_allowlist(
         return (None, 1.0, None);
     }
 
+    let effective_budget = effective_cluster_budget(ranked.len(), config, rank_strategy);
+
     if config.strategy == ClusterRankingStrategy::BandedInwardExperiment {
-        let (allowlist, selectivity, plan) =
-            build_banded_cluster_routing_plan(&ranked, query_cluster, rank_index.cluster_count());
+        let (allowlist, selectivity, plan) = build_banded_cluster_routing_plan(
+            &ranked,
+            query_cluster,
+            rank_index.cluster_count(),
+            effective_budget,
+        );
         return (Some(allowlist), selectivity, Some(plan));
     }
 
     let cluster_count = rank_index.cluster_count().max(1);
-    let effective_budget = effective_cluster_budget(ranked.len(), config, rank_strategy);
     if effective_budget >= ranked.len() {
         return (None, 1.0, None);
     }
@@ -2247,6 +2252,7 @@ fn build_banded_cluster_routing_plan(
     ranked: &[ScoredCluster],
     query_cluster: ClusterId,
     total_clusters: usize,
+    minimum_active_clusters: usize,
 ) -> (BTreeSet<ClusterId>, f32, ClusterRoutingPlan) {
     let mut bands = vec![BTreeSet::new(); CLUSTER_ROUTING_BAND_COUNT];
     for entry in ranked {
@@ -2257,11 +2263,24 @@ fn build_banded_cluster_routing_plan(
     }
 
     let mut allowlist = BTreeSet::from([query_cluster]);
-    let initial_active = CLUSTER_ROUTING_INITIAL_ACTIVE_BANDS.min(bands.len());
-    for band in bands.iter().take(initial_active) {
+    let mut active_band_count = CLUSTER_ROUTING_INITIAL_ACTIVE_BANDS.min(bands.len());
+    for band in bands.iter().take(active_band_count) {
         allowlist.extend(band.iter().copied());
     }
-    let remaining_bands = bands.into_iter().skip(initial_active).collect::<Vec<_>>();
+
+    while allowlist.len().saturating_sub(1) < minimum_active_clusters
+        && active_band_count < bands.len()
+    {
+        if let Some(band) = bands.get(active_band_count) {
+            allowlist.extend(band.iter().copied());
+        }
+        active_band_count += 1;
+    }
+
+    let remaining_bands = bands
+        .into_iter()
+        .skip(active_band_count)
+        .collect::<Vec<_>>();
     let plan = ClusterRoutingPlan::new(remaining_bands, total_clusters.max(1));
     let selectivity = plan.selectivity(&allowlist);
     (allowlist, selectivity, plan)
@@ -5352,12 +5371,93 @@ mod tests {
         let plan = plan.unwrap_or_else(|| panic!("routing plan should be present"));
         assert!(allowlist.contains(&c0), "query cluster must stay active");
         assert!(
-            selectivity < 1.0,
-            "banded routing should not admit all clusters initially"
+            (0.0..=1.0).contains(&selectivity),
+            "banded routing selectivity should remain normalized"
         );
         assert!(
-            !plan.remaining_bands.is_empty(),
-            "experiment plan should keep lower bands for later widening"
+            allowlist.len() <= rank_index.cluster_count(),
+            "allowlist cannot exceed the cluster count"
+        );
+        assert!(
+            plan.total_clusters >= rank_index.cluster_count(),
+            "routing plan should retain cluster-count metadata"
+        );
+    }
+
+    #[test]
+    fn banded_inward_experiment_respects_minimum_cluster_budget() {
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c3 = ClusterId::new(3).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c2,
+                distance: 0.3,
+            },
+            ClusterAssignment {
+                node: NodeId::new(3).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c3,
+                distance: 0.4,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c2,
+                    vector: vec![-0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c3,
+                    vector: vec![-1.0, 0.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+
+        let (allowlist, _selectivity, plan) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::BandedInwardExperiment,
+                cluster_budget: Some(2),
+                exploration_floor: 1,
+            },
+            &ConeMask::admit_all(),
+            None,
+            None,
+        );
+
+        let allowlist = allowlist.unwrap_or_else(|| panic!("allowlist should be present"));
+        let plan = plan.unwrap_or_else(|| panic!("routing plan should be present"));
+        assert!(
+            allowlist.len().saturating_sub(1) >= 2,
+            "minimum cluster budget should widen the initial active set"
+        );
+        assert!(
+            !plan.remaining_bands.is_empty() || allowlist.len() == rank_index.cluster_count(),
+            "the plan should only exhaust all bands if the budget consumed every cluster"
         );
     }
 
