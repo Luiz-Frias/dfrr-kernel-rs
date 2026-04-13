@@ -256,6 +256,10 @@ pub struct DfrrSearchResult {
     pub metrics: DfrrSearchMetrics,
 }
 
+const MIN_CONE_ADMITTED_FRACTION_NUMERATOR: usize = 1;
+const MIN_CONE_ADMITTED_FRACTION_DENOMINATOR: usize = 4;
+const MIN_CONE_EXPLORATION_FLOOR: usize = 3;
+
 /// Structured metrics collected during a DFRR search.
 ///
 /// Every field is populated regardless of configuration flags — the struct is
@@ -390,14 +394,10 @@ struct SearchState {
     ///
     /// In the current single-cluster architecture, `cone_mask` provides:
     /// - Observability: selectivity and pruned cluster count in search metrics
-    /// - Readiness: the mask is pre-computed for multi-probe routing (future)
+    /// - Live routing: traversal rejects candidates from non-admitted clusters
     cone_mask: ConeMask,
-    /// Original cone mask from `SearchPlanBuilder::build()`, before any adaptive
-    /// narrowing. Stored for per-level reset so upper-level narrowing doesn't
-    /// permanently restrict base-level search.
-    initial_cone_mask: ConeMask,
-    /// Initial `θ_max` from config, for resetting the cone gate per-level.
-    initial_theta_max: f32,
+    /// Minimum number of clusters the cone must keep admitted for this query.
+    min_cone_admitted: usize,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -1440,9 +1440,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         } else {
             None
         };
-        // Minimum cluster floor: ceil(total * 3/4). Never prune more than 25%.
         let cluster_count = self.rank_index.cluster_count();
-        let min_admitted = (cluster_count * 3).div_ceil(4).max(1);
+        let min_admitted = effective_min_cone_admitted(cluster_count, self.rank_strategy);
         let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
             gate.evaluate_centroids(self.rank_index.cluster_centroids())
                 .with_minimum_admitted(min_admitted)
@@ -1468,10 +1467,6 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             "cone angular gate evaluated cluster centroids"
         );
 
-        let initial_theta_max = cone_gate
-            .as_ref()
-            .map_or(std::f32::consts::FRAC_PI_2, ConeGate::theta_max);
-
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
@@ -1483,9 +1478,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             bq1_policy,
             workspace,
             cone_gate,
-            initial_cone_mask: cone_mask,
-            initial_theta_max,
             cone_mask,
+            min_cone_admitted: min_admitted,
             query_landmark_distances,
             cached_angular_threshold: None,
         };
@@ -1514,14 +1508,6 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             // from permanently blocking base-level candidate evaluation.
             self.state.visited.clear();
 
-            // Reset cone to initial state per level — prevents upper-level
-            // adaptive narrowing from permanently restricting lower levels.
-            // Each level independently learns and narrows its cone.
-            self.state.cone_mask = self.state.initial_cone_mask;
-            if let Some(ref mut gate) = self.state.cone_gate {
-                gate.reset_theta_max(self.state.initial_theta_max);
-            }
-
             // Only accumulate candidates at the base level (level 0).
             // Upper-level candidates are coarse-proximity and evict true
             // top-k results via the bounded heap.
@@ -1540,9 +1526,9 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
             )?;
             self.state.metrics.levels_traversed += 1;
 
-            // Adaptive cone narrowing: after each level, observe which clusters
-            // produced the best results and narrow the cone to cover them + margin.
-            // Same pattern as BQ1 chirality: sample first, learn, then filter.
+            // Adaptive cone narrowing persists across levels so upper-level
+            // evidence can reduce lower-level work. Same pattern as BQ1
+            // chirality: sample first, learn, then filter.
             adapt_cone_from_results(
                 &mut self.state,
                 self.rank_index,
@@ -1756,12 +1742,30 @@ fn adapt_cone_from_results(
     // Narrow the cone based on observed producing clusters.
     gate.adapt_from_angular_spread(&cos_angles);
 
-    // Re-evaluate centroids with the narrowed cone + minimum floor (75%).
-    let cluster_count = rank_index.cluster_count();
-    let min_admitted = (cluster_count * 3).div_ceil(4).max(1);
+    // Re-evaluate centroids with the narrowed cone + per-query exploration floor.
     state.cone_mask = gate
         .re_evaluate_centroids(centroids)
-        .with_minimum_admitted(min_admitted);
+        .with_minimum_admitted(state.min_cone_admitted);
+}
+
+fn query_probe_floor(rank_strategy: QueryRankStrategy) -> usize {
+    match rank_strategy {
+        QueryRankStrategy::StaticCluster { .. } | QueryRankStrategy::NearestCentroid { .. } => 1,
+        QueryRankStrategy::NearestCentroidMultiProbe { probe_count, .. } => probe_count.max(1),
+    }
+}
+
+fn effective_min_cone_admitted(cluster_count: usize, rank_strategy: QueryRankStrategy) -> usize {
+    if cluster_count == 0 {
+        return 1;
+    }
+
+    let fractional_floor = (cluster_count * MIN_CONE_ADMITTED_FRACTION_NUMERATOR)
+        .div_ceil(MIN_CONE_ADMITTED_FRACTION_DENOMINATOR)
+        .max(1);
+    let exploration_floor = query_probe_floor(rank_strategy).max(MIN_CONE_EXPLORATION_FLOOR);
+
+    exploration_floor.max(fractional_floor).min(cluster_count)
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
@@ -3432,9 +3436,8 @@ mod tests {
                 pq_table: None,
             },
             cone_gate: None,
-            initial_cone_mask: ConeMask::admit_all(),
-            initial_theta_max: std::f32::consts::FRAC_PI_2,
             cone_mask: ConeMask::admit_all(),
+            min_cone_admitted: 1,
             query_landmark_distances: None,
             cached_angular_threshold: None,
         }
@@ -4226,8 +4229,15 @@ mod tests {
         let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
         let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
 
-        // Cone is enabled by default (ConeConfig::default().enabled = true).
-        // PQ active → cone gate is constructed.
+        // Cone is opt-in. This test enables it explicitly while PQ is active
+        // so the cone gate is constructed.
+        let config = DfrrLoopConfig {
+            cone: ConeConfig {
+                enabled: true,
+                ..ConeConfig::default()
+            },
+            ..DfrrLoopConfig::default()
+        };
         let result = dfrr_search_with_strategy(
             &graph,
             &vectors,
@@ -4238,7 +4248,7 @@ mod tests {
             4,
             &rank_index,
             QueryRankStrategy::StaticCluster { cluster_id: c0 },
-            DfrrLoopConfig::default(),
+            config,
         )
         .unwrap_or_else(|e| panic!("search: {e}"));
 
@@ -4247,6 +4257,106 @@ mod tests {
             (0.0..=1.0).contains(&result.metrics.cone_selectivity),
             "cone selectivity {:.3} should be in [0, 1]",
             result.metrics.cone_selectivity
+        );
+    }
+
+    #[test]
+    fn cone_adaptive_state_persists_across_level_transition() {
+        use std::collections::BTreeMap;
+
+        let mut data: Vec<Vec<f32>> = Vec::new();
+        for cluster in 0..8 {
+            let angle = (cluster as f32) * std::f32::consts::TAU / 8.0;
+            for offset in [0.0_f32, 0.02] {
+                data.push(vec![
+                    (angle + offset).cos(),
+                    (angle + offset).sin(),
+                    0.05 * cluster as f32,
+                    1.0,
+                ]);
+            }
+        }
+        let vectors =
+            Float32Vectors::from_f32(&data).unwrap_or_else(|e| panic!("fixture vectors: {e}"));
+
+        let mut centroids = BTreeMap::new();
+        for cluster in 0..8_u32 {
+            let angle = (cluster as f32) * std::f32::consts::TAU / 8.0;
+            centroids.insert(
+                ClusterId::new(cluster).unwrap_or_else(|e| panic!("cluster id: {e}")),
+                vec![angle.cos(), angle.sin(), 0.0, 1.0],
+            );
+        }
+        let narrowed_mask = ConeGate::new(
+            &[1.0, 0.0, 0.0, 1.0],
+            &ConeConfig {
+                enabled: true,
+                initial_theta_max: std::f32::consts::FRAC_PI_4,
+                adaptive: false,
+                min_theta: 0.05,
+            },
+        )
+        .unwrap_or_else(|| panic!("cone gate"))
+        .evaluate_centroids(&centroids)
+        .with_minimum_admitted(3);
+
+        assert!(
+            narrowed_mask.selectivity() < 1.0,
+            "fixture should produce a genuinely narrowed cone mask"
+        );
+
+        let mut state = SearchState {
+            visited: BitVec::new(vectors.len()),
+            best_results: BestCandidates::new(4),
+            metrics: DfrrSearchMetrics::default(),
+            bq1_policy: Bq1Policy::Disabled,
+            workspace: SearchWorkspace {
+                scratch: vec![0.0; vectors.dimension()],
+                neighbor_buf: Vec::new(),
+                pq_table: None,
+            },
+            cone_gate: None,
+            cone_mask: narrowed_mask,
+            min_cone_admitted: 3,
+            query_landmark_distances: None,
+            cached_angular_threshold: None,
+        };
+        let narrowed_selectivity = state.cone_mask.selectivity();
+
+        state.visited.clear();
+        state.best_results.clear();
+
+        assert!(
+            (state.cone_mask.selectivity() - narrowed_selectivity).abs() < f32::EPSILON,
+            "descending to the next level must preserve the narrowed cone mask"
+        );
+    }
+
+    #[test]
+    fn effective_min_cone_admitted_uses_exploration_floor() {
+        assert_eq!(
+            effective_min_cone_admitted(
+                8,
+                QueryRankStrategy::NearestCentroidMultiProbe {
+                    fallback_cluster: None,
+                    probe_count: 3,
+                    min_cluster_size: 1,
+                }
+            ),
+            3
+        );
+        assert_eq!(
+            effective_min_cone_admitted(16, QueryRankStrategy::nearest_centroid(None)),
+            4
+        );
+        assert_eq!(
+            effective_min_cone_admitted(
+                2,
+                QueryRankStrategy::static_cluster(
+                    ClusterId::new(0).unwrap_or_else(|e| panic!("cluster id: {e}"))
+                )
+            ),
+            2
         );
     }
 

@@ -92,6 +92,8 @@ pub struct ConeMask {
     /// Bitmask: bit `i` is set if cluster `i` is admitted.
     /// When `total_evaluated == 0`, all clusters are admitted regardless of bits.
     admitted_bits: u64,
+    /// Whether clusters beyond the in-mask range are admitted conservatively.
+    overflow_admitted: bool,
     /// Number of bits set (cached for selectivity computation).
     admitted_count: usize,
     /// Number of clusters evaluated.
@@ -114,8 +116,8 @@ impl ConeMask {
         }
         let id = cluster.as_u32();
         if id > CONE_MASK_MAX_CLUSTER {
-            // Out of bitmask range — admit defensively.
-            return true;
+            // Out of bitmask range — admit according to the conservative overflow policy.
+            return self.overflow_admitted;
         }
         self.admitted_bits & (1_u64 << id) != 0
     }
@@ -166,6 +168,7 @@ impl ConeMask {
     pub const fn admit_all() -> Self {
         Self {
             admitted_bits: 0,
+            overflow_admitted: true,
             admitted_count: 0,
             total_evaluated: 0,
         }
@@ -231,6 +234,7 @@ impl ConeGate {
     #[must_use]
     pub fn evaluate_centroids(&self, centroids: &BTreeMap<ClusterId, Vec<f32>>) -> ConeMask {
         let mut bits: u64 = 0;
+        let mut admitted = 0_usize;
         let mut total = 0;
 
         for (&cluster_id, centroid) in centroids {
@@ -239,7 +243,7 @@ impl ConeGate {
 
             // Clusters beyond bitmask range are admitted defensively.
             if id > CONE_MASK_MAX_CLUSTER {
-                bits |= 1; // set bit 0 as a sentinel (won't match real lookups for id > 63)
+                admitted = admitted.saturating_add(1);
                 continue;
             }
 
@@ -248,6 +252,7 @@ impl ConeGate {
             if centroid_norm_sq <= f32::EPSILON {
                 // Zero-norm centroid — cannot determine direction. Admit defensively.
                 bits |= 1_u64 << id;
+                admitted = admitted.saturating_add(1);
                 continue;
             }
 
@@ -255,6 +260,7 @@ impl ConeGate {
             if centroid.len() != self.query_unit.len() {
                 // Dimension mismatch — admit defensively.
                 bits |= 1_u64 << id;
+                admitted = admitted.saturating_add(1);
                 continue;
             }
 
@@ -268,12 +274,14 @@ impl ConeGate {
 
             if cos_angle >= self.cos_theta_max {
                 bits |= 1_u64 << id;
+                admitted = admitted.saturating_add(1);
             }
         }
 
         ConeMask {
             admitted_bits: bits,
-            admitted_count: bits.count_ones() as usize,
+            overflow_admitted: true,
+            admitted_count: admitted,
             total_evaluated: total,
         }
     }
@@ -555,6 +563,30 @@ mod tests {
         let mask = gate.evaluate_centroids(&centroids);
         assert_eq!(mask.admitted_count(), 2);
         assert!((mask.selectivity() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overflow_cluster_does_not_corrupt_cluster_zero() {
+        let query = [1.0, 0.0, 0.0];
+        let config = ConeConfig {
+            enabled: true,
+            initial_theta_max: 0.05,
+            adaptive: false,
+            min_theta: 0.0,
+        };
+        let gate = ConeGate::new(&query, &config).expect("valid gate");
+        let centroids = make_centroids(&[(0, &[-1.0, 0.0, 0.0]), (64, &[-1.0, 0.0, 0.0])]);
+
+        let mask = gate.evaluate_centroids(&centroids);
+
+        assert!(
+            !mask.is_admitted(ClusterId::new(0).expect("ok")),
+            "overflow admission must not flip cluster 0"
+        );
+        assert!(
+            mask.is_admitted(ClusterId::new(64).expect("ok")),
+            "overflow clusters stay conservatively admitted"
+        );
     }
 
     #[test]
