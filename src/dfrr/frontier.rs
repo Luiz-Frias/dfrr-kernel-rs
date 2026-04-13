@@ -343,6 +343,8 @@ pub struct BucketedFrontier {
     /// When set, `rank_to_bucket` uses `partition_point` binary search
     /// instead of uniform linear mapping.
     boundaries: Option<Vec<f32>>,
+    /// Reused staging buffer for `median_split` live entry extraction.
+    split_scratch: Vec<FrontierHeapEntry>,
 }
 
 impl BucketedFrontier {
@@ -363,6 +365,7 @@ impl BucketedFrontier {
             slots: FxHashMap::default(),
             next_generation: 1,
             boundaries: None,
+            split_scratch: Vec::new(),
         })
     }
 
@@ -627,7 +630,6 @@ impl BucketedFrontier {
             bucket.stats.observe(entry.raw_distance.into_inner());
             bucket.push_heap_entry(entry);
             bucket.live_len += 1;
-            bucket.stats.observe(entry.raw_distance.into_inner());
         }
     }
 
@@ -786,8 +788,10 @@ impl BucketedFrontier {
     /// a new bucket is appended.
     pub fn median_split(&mut self) {
         let bucket_count = self.buckets.len();
+        let mut split_scratch = std::mem::take(&mut self.split_scratch);
 
         for idx in 0..bucket_count {
+            split_scratch.clear();
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
             let too_large = self
                 .buckets
@@ -798,7 +802,6 @@ impl BucketedFrontier {
                 continue;
             }
 
-            let mut live_entries = Vec::new();
             loop {
                 let popped = self
                     .buckets
@@ -808,7 +811,7 @@ impl BucketedFrontier {
                     break;
                 };
                 if self.is_entry_live_for_bucket(idx, &entry) {
-                    live_entries.push(entry);
+                    split_scratch.push(entry);
                 }
             }
             if let Some(bucket) = self.buckets.get_mut(idx) {
@@ -816,20 +819,20 @@ impl BucketedFrontier {
                 bucket.stats.reset_observations();
             }
 
-            if live_entries.len() <= self.config.split_threshold {
-                for entry in live_entries {
+            if split_scratch.len() <= self.config.split_threshold {
+                for &entry in &split_scratch {
                     self.requeue_live_entry(idx, entry);
                 }
                 continue;
             }
 
-            live_entries.sort_by(|left, right| {
+            split_scratch.sort_by(|left, right| {
                 left.rank
                     .cmp(&right.rank)
                     .then_with(|| left.node.cmp(&right.node))
                     .then_with(|| left.raw_distance.cmp(&right.raw_distance))
             });
-            let split_at = live_entries.len() / 2;
+            let split_at = split_scratch.len() / 2;
 
             let mut target_idx = idx + 1;
             while target_idx < self.buckets.len()
@@ -846,20 +849,22 @@ impl BucketedFrontier {
 
             let target_complete = self.complete.get(target_idx).copied().unwrap_or(true);
             if target_complete {
-                for entry in live_entries {
+                for &entry in &split_scratch {
                     self.requeue_live_entry(idx, entry);
                 }
                 continue;
             }
 
-            let high_entries = live_entries.split_off(split_at);
-            for entry in live_entries {
+            for &entry in split_scratch.iter().take(split_at) {
                 self.requeue_live_entry(idx, entry);
             }
-            for entry in high_entries {
+            for &entry in split_scratch.iter().skip(split_at) {
                 self.requeue_live_entry(target_idx, entry);
             }
         }
+
+        split_scratch.clear();
+        self.split_scratch = split_scratch;
     }
 
     /// Mark a bucket as complete (all candidates in that rank band exhausted).
