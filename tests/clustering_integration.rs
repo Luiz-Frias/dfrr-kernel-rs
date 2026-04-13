@@ -358,6 +358,14 @@ fn dfrr_kernel_with_clustering_config() {
         stats.extra.contains_key("levelsTraversed"),
         "extra metrics should contain 'levelsTraversed'"
     );
+    assert!(
+        stats.extra.contains_key("conePruned"),
+        "extra metrics should contain 'conePruned'"
+    );
+    assert!(
+        stats.extra.contains_key("coneSelectivity"),
+        "extra metrics should contain 'coneSelectivity'"
+    );
 
     // Verify match format: each match has an ID and score in [0, 1].
     for m in &output.matches {

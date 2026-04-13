@@ -164,13 +164,18 @@ fn dfrr_kernel_populates_extra_metrics() -> semantic_code_shared::Result<()> {
     let results = kernel.search(&index, &[0.95, 0.05], 2, VectorSearchBackend::F32Hnsw)?;
     let extra = &results.stats.extra;
 
-    // All 5 DFRR-specific metric keys must be present.
+    // Core DFRR metric keys must be present.
     let expected_keys = [
         "pulls",
         "rankPrunedCount",
         "peakBucketUtilization",
         "totalSplits",
         "levelsTraversed",
+        "conePruned",
+        "coneSelectivity",
+        "landmarkPruned",
+        "clusterRoutingPruned",
+        "clusterRoutingSelectivity",
     ];
     for key in &expected_keys {
         assert!(
