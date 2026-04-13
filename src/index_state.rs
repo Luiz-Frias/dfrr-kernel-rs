@@ -266,6 +266,9 @@ pub enum IndexState {
         dfrr_config: DfrrConfig,
         /// Shadow PQ report extracted on promotion (if shadow was active).
         shadow_pq_report: Option<PQTightnessReport>,
+        /// PQ bound extracted from shadow collector at promotion time.
+        /// `Some` when `PQDecision` is `Integrate` or `Partial`.
+        pq_bound: Option<crate::dfrr::ub::PQBound>,
     },
 }
 
@@ -345,6 +348,7 @@ impl IndexState {
             vectors,
             dfrr_config,
             shadow_pq_report: None,
+            pq_bound: None,
         }
     }
 
@@ -577,18 +581,63 @@ impl IndexState {
                     ));
                 }
 
-                // Extract shadow PQ report before dropping the collector.
+                // Extract shadow PQ report (borrow) then conditionally consume
+                // the collector for PQ bound codes (move). The report must be
+                // extracted first since extract_for_pq_bound consumes self.
                 let shadow_pq_report = shadow_pq.as_ref().map(ShadowPQCollector::report);
+                let pq_bound =
+                    extract_pq_bound_from_collector(shadow_pq, shadow_pq_report.as_ref());
 
                 Ok(Self::Ready {
                     graph,
                     vectors,
                     dfrr_config,
                     shadow_pq_report,
+                    pq_bound,
                 })
             },
             Self::Ready { .. } => Err((self, IndexStateError::QueryDuringTransition)),
         }
+    }
+}
+
+/// Extract a `PQBound` from a shadow PQ collector, gated by `PQDecision`.
+///
+/// Consumes the collector (moving ~29MB of PQ codes at 600K vectors) and frees
+/// the observation ring buffer. Returns `None` if no collector, or if the
+/// tightness decision is `Skip`/`Insufficient`.
+fn extract_pq_bound_from_collector(
+    collector: Option<ShadowPQCollector>,
+    report: Option<&PQTightnessReport>,
+) -> Option<crate::dfrr::ub::PQBound> {
+    use crate::pq::report::PQDecision;
+
+    let collector = collector?;
+    let decision = report?.decision();
+
+    match decision {
+        PQDecision::Integrate | PQDecision::Partial => {
+            let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+            match crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors) {
+                Ok(bound) => {
+                    tracing::info!(?decision, n_vectors, "PQ bound extracted at promotion");
+                    Some(bound)
+                },
+                Err(error) => {
+                    warn!(
+                        ?decision,
+                        %error,
+                        "PQ bound construction failed at promotion — proceeding without PQ UB"
+                    );
+                    None
+                },
+            }
+        },
+        PQDecision::Skip | PQDecision::Insufficient => {
+            tracing::debug!(?decision, "PQ bound skipped at promotion");
+            // Collector is dropped here — observation ring buffer freed.
+            None
+        },
     }
 }
 

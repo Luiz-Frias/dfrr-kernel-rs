@@ -243,6 +243,13 @@ impl PQBound {
         self.n_sub
     }
 
+    /// Borrow the raw PQ codes for snapshot persistence.
+    /// Layout: `[n_vectors * n_sub]` — u8 centroid indices, row-major.
+    #[must_use]
+    pub fn codes(&self) -> &[u8] {
+        &self.codes
+    }
+
     /// Raw code slice for a node. Returns `None` if the node index is out of
     /// range — unreachable when the bound was constructed with the correct
     /// vector count.

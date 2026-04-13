@@ -363,6 +363,15 @@ impl Default for ClusteringConfig {
     }
 }
 
+/// Serde default for `pq_bound` — returns `Some(default)` (enabled by default).
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde(default) requires fn signature to match the field type Option<PQBoundConfig>"
+)]
+fn default_pq_bound_config() -> Option<PQBoundConfig> {
+    Some(PQBoundConfig::default())
+}
+
 /// Stable fingerprint for config that affects persisted DFRR ready state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -388,12 +397,61 @@ impl fmt::Display for DfrrReadyStateConfigFingerprint {
     }
 }
 
+/// PQ upper bound build-time activation configuration.
+///
+/// Controls whether PQ UB and landmark bounds are constructed at index-build
+/// time. Orthogonal to search-time knobs in [`DfrrLoopConfig`] (`cone`,
+/// `frontier.pull_policy`, `frontier.hot_region_boost`) which are already
+/// wired.
+///
+/// Activation is further gated by [`PQDecision`](crate::pq::report::PQDecision)
+/// from the tightness report:
+///
+/// | `PQDecision`   | PQ UB active? | Cone pruning? |
+/// |----------------|---------------|---------------|
+/// | `Integrate`    | Yes (full)    | Yes           |
+/// | `Partial`      | Yes (intra)   | Yes (cross)   |
+/// | `Skip`         | No            | No            |
+/// | `Insufficient` | No            | No            |
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PQBoundConfig {
+    /// Master switch for PQ UB activation at build time.
+    ///
+    /// When `true` AND the shadow PQ tightness report yields `Integrate` or
+    /// `Partial`, the kernel constructs a [`PQBound`](crate::dfrr::ub::PQBound)
+    /// from the `ShadowPQCollector` codes.
+    pub enabled: bool,
+    /// Safety margin for UB-backed completeness checks.
+    ///
+    /// A bucket is considered complete when
+    /// `min_pq_distance(bucket) > best_true * safety_margin`.
+    /// - `1.0` = no margin (tight, aggressive pruning).
+    /// - `< 1.0` = conservative (keeps more buckets alive longer).
+    pub safety_margin: f32,
+    /// Landmark-based triangle-inequality lower bounds.
+    ///
+    /// Built at index time; provides per-candidate strict lower bounds
+    /// that complement PQ approximate upper bounds.
+    pub landmark: crate::dfrr::landmarks::LandmarkConfig,
+}
+
+impl Default for PQBoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            safety_margin: 1.0,
+            landmark: crate::dfrr::landmarks::LandmarkConfig::default(),
+        }
+    }
+}
+
 /// Full DFRR kernel config.
 ///
 /// `loop_config` affects runtime search behavior but does not change persisted
 /// ready-state bytes. The config fingerprint intentionally covers only the
 /// graph + clustering inputs that shape persisted state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DfrrKernelConfig {
     /// Loop configuration for the DFRR search.
     pub loop_config: DfrrLoopConfig,
@@ -407,6 +465,26 @@ pub struct DfrrKernelConfig {
     /// Shadow PQ instrumentation configuration (`None` = disabled).
     #[serde(default)]
     pub shadow_pq: Option<crate::pq::config::ShadowPQConfig>,
+    /// PQ upper bound activation configuration (`None` = disabled).
+    ///
+    /// Controls build-time construction of `PQBound` and `LandmarkIndex`.
+    /// Does NOT affect the config fingerprint (runtime behavior only).
+    /// Enabled by default — set to `None` to opt out.
+    #[serde(default = "default_pq_bound_config")]
+    pub pq_bound: Option<PQBoundConfig>,
+}
+
+impl Default for DfrrKernelConfig {
+    fn default() -> Self {
+        Self {
+            loop_config: DfrrLoopConfig::default(),
+            graph_config: DfrrConfig::default(),
+            clustering: ClusteringConfig::default(),
+            vector_runtime_path: DfrrVectorRuntimePathKind::default(),
+            shadow_pq: None,
+            pq_bound: default_pq_bound_config(),
+        }
+    }
 }
 
 impl DfrrKernelConfig {
@@ -574,6 +652,19 @@ mod tests {
         assert_eq!(
             base.ready_state_config_fingerprint(),
             changed_shadow_pq.ready_state_config_fingerprint()
+        );
+
+        let changed_pq_bound = DfrrKernelConfig {
+            pq_bound: Some(PQBoundConfig {
+                enabled: true,
+                safety_margin: 0.8,
+                landmark: crate::dfrr::landmarks::LandmarkConfig::default(),
+            }),
+            ..base
+        };
+        assert_eq!(
+            base.ready_state_config_fingerprint(),
+            changed_pq_bound.ready_state_config_fingerprint()
         );
     }
 }

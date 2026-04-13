@@ -165,6 +165,39 @@ Uses `tracing` crate for structured spans and events.
 - Scopes: `dfrr|hnsw|quantization|mmap|distance|types|config|bench|deps|tooling|ci|docs|tests`
 - Subject: max 50 chars, imperative mood, no period
 
+## Graphite Stacked PRs
+
+### Feature Branch as Merge Target
+
+When a stack targets a long-lived feature branch instead of trunk (`dev`):
+
+1. **Create the feature branch first**, push to remote
+2. **`gt trunk --add <feature-branch>`** — registers server-side (local config alone is NOT enough)
+3. **Then** track branches and submit the stack
+
+Order matters: `gt trunk --add` must happen before `gt submit` creates PRs against that branch. If PRs exist before the trunk is registered server-side, Graphite's server can't resolve the topology and shows phantom "Needs restack."
+
+### Draft-First Submission
+
+Always submit stacks as drafts first to verify Graphite's topology is clean, then publish:
+
+```
+gt submit --stack --no-interactive          # creates draft PRs — verify in Graphite UI
+gt submit --stack --no-interactive --publish # promotes to ready-for-review
+```
+
+### Stale Metadata Recovery
+
+If Graphite shows "Needs restack" / "wrong branch" but `gt restack` says everything is clean, the server has stale metadata. Incremental fixes (force-submit, base-flip, trunk --add) often fail because `gt submit` detects "no-op" and skips the push. The nuclear fix:
+
+1. Close PRs + delete remote branches (`gh pr close <N> --delete-branch`)
+2. Rename branches locally (new names = no stale PR associations)
+3. Re-track with `gt track --parent` and `gt submit --stack`
+
+### Multi-Repo Coordination
+
+Trunk is `dev` by default. Feature branches added via `gt trunk --add` coexist. Use `gt trunk --all` to verify. Cross-repo dependency bumps use the `/dep-bump-release` skill.
+
 ## Safety Boundary
 
 Unsafe code is restricted to `src/mmap.rs`. The wrapper API exposes immutable bytes only and keeps mmap invariants local.

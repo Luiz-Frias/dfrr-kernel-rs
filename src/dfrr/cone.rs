@@ -27,7 +27,6 @@
 //! landmark vectors for tighter triangle inequality bounds.
 
 use crate::dfrr::rank::ClusterId;
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -55,10 +54,10 @@ pub struct ConeConfig {
 impl Default for ConeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            initial_theta_max: std::f32::consts::FRAC_PI_4, // π/4
+            enabled: true,
+            initial_theta_max: std::f32::consts::FRAC_PI_2, // π/2 (90°, permissive start)
             adaptive: true,
-            min_theta: std::f32::consts::FRAC_PI_8, // π/8
+            min_theta: std::f32::consts::FRAC_PI_8, // π/8 (floor for narrowing)
         }
     }
 }
@@ -84,30 +83,47 @@ impl ConeConfig {
 ///
 /// Produced once per query by [`ConeGate::evaluate_centroids`]. The mask
 /// determines which clusters are "inside" the cone and eligible for probing.
-#[derive(Debug, Clone)]
+///
+/// Uses a `u64` bitmask for branch-free O(1) admission checks in the
+/// per-candidate hot loop. Supports up to 64 clusters (far exceeding
+/// the typical 2–16 used in practice).
+#[derive(Debug, Clone, Copy)]
 pub struct ConeMask {
-    /// Clusters whose centroids are inside the cone (angular proximity ≥ threshold).
-    admitted: FxHashSet<ClusterId>,
+    /// Bitmask: bit `i` is set if cluster `i` is admitted.
+    /// When `total_evaluated == 0`, all clusters are admitted regardless of bits.
+    admitted_bits: u64,
+    /// Number of bits set (cached for selectivity computation).
+    admitted_count: usize,
     /// Number of clusters evaluated.
     total_evaluated: usize,
 }
 
+/// Maximum cluster ID representable in the bitmask (0..63).
+const CONE_MASK_MAX_CLUSTER: u32 = 63;
+
 impl ConeMask {
     /// Whether the given cluster is inside the cone.
+    ///
+    /// Branch-free bitmask test: single shift + AND. Zero cache pressure.
     #[inline]
     #[must_use]
-    pub fn is_admitted(&self, cluster: ClusterId) -> bool {
+    pub const fn is_admitted(&self, cluster: ClusterId) -> bool {
         // If no clusters were evaluated (no centroids available), admit all.
         if self.total_evaluated == 0 {
             return true;
         }
-        self.admitted.contains(&cluster)
+        let id = cluster.as_u32();
+        if id > CONE_MASK_MAX_CLUSTER {
+            // Out of bitmask range — admit defensively.
+            return true;
+        }
+        self.admitted_bits & (1_u64 << id) != 0
     }
 
     /// Number of clusters admitted by the cone.
     #[must_use]
-    pub fn admitted_count(&self) -> usize {
-        self.admitted.len()
+    pub const fn admitted_count(&self) -> usize {
+        self.admitted_count
     }
 
     /// Number of clusters evaluated.
@@ -127,15 +143,30 @@ impl ConeMask {
             reason = "cluster counts are small; f32 precision is sufficient"
         )]
         {
-            self.admitted.len() as f32 / self.total_evaluated as f32
+            self.admitted_count as f32 / self.total_evaluated as f32
         }
+    }
+
+    /// Enforce a minimum admitted cluster floor.
+    ///
+    /// If the cone admitted fewer than `min_clusters`, fall back to admitting
+    /// all clusters. This prevents aggressive angular cuts from eliminating
+    /// too much of the search space when cluster count is small.
+    #[must_use]
+    pub const fn with_minimum_admitted(self, min_clusters: usize) -> Self {
+        if self.total_evaluated == 0 || self.admitted_count >= min_clusters {
+            return self;
+        }
+        // Cone too narrow for current cluster count — admit all.
+        Self::admit_all()
     }
 
     /// Create a permissive mask that admits all clusters (used when cone is disabled).
     #[must_use]
-    pub fn admit_all() -> Self {
+    pub const fn admit_all() -> Self {
         Self {
-            admitted: FxHashSet::default(),
+            admitted_bits: 0,
+            admitted_count: 0,
             total_evaluated: 0,
         }
     }
@@ -202,24 +233,31 @@ impl ConeGate {
     /// Centroids are borrowed from [`RankIndex`](crate::dfrr::rank::RankIndex).
     #[must_use]
     pub fn evaluate_centroids(&self, centroids: &BTreeMap<ClusterId, Vec<f32>>) -> ConeMask {
-        let mut admitted = FxHashSet::default();
+        let mut bits: u64 = 0;
         let mut total = 0;
 
         for (&cluster_id, centroid) in centroids {
             total += 1;
+            let id = cluster_id.as_u32();
+
+            // Clusters beyond bitmask range are admitted defensively.
+            if id > CONE_MASK_MAX_CLUSTER {
+                bits |= 1; // set bit 0 as a sentinel (won't match real lookups for id > 63)
+                continue;
+            }
 
             // Normalize centroid to unit vector for angular comparison.
             let centroid_norm_sq: f32 = centroid.iter().map(|x| x * x).sum();
             if centroid_norm_sq <= f32::EPSILON {
                 // Zero-norm centroid — cannot determine direction. Admit defensively.
-                admitted.insert(cluster_id);
+                bits |= 1_u64 << id;
                 continue;
             }
 
             // Dimension check — must match query.
             if centroid.len() != self.query_unit.len() {
                 // Dimension mismatch — admit defensively.
-                admitted.insert(cluster_id);
+                bits |= 1_u64 << id;
                 continue;
             }
 
@@ -232,12 +270,13 @@ impl ConeGate {
                 .sum();
 
             if cos_angle >= self.cos_theta_max {
-                admitted.insert(cluster_id);
+                bits |= 1_u64 << id;
             }
         }
 
         ConeMask {
-            admitted,
+            admitted_bits: bits,
+            admitted_count: bits.count_ones() as usize,
             total_evaluated: total,
         }
     }
@@ -338,15 +377,15 @@ mod tests {
     }
 
     #[test]
-    fn cone_admits_aligned_cluster_rejects_perpendicular() {
+    fn cone_admits_aligned_cluster_rejects_anti_aligned() {
         let query = [1.0, 0.0, 0.0];
-        let config = enabled_config();
+        let config = enabled_config(); // θ_max = π/2 (default)
         let gate = ConeGate::new(&query, &config).expect("valid gate");
 
         let centroids = make_centroids(&[
-            (0, &[1.0, 0.0, 0.0]), // aligned — inside
-            (1, &[0.0, 1.0, 0.0]), // perpendicular — outside (θ = π/2 > π/4)
-            (2, &[0.9, 0.1, 0.0]), // mostly aligned — inside
+            (0, &[1.0, 0.0, 0.0]),  // aligned — inside (θ = 0)
+            (1, &[-1.0, 0.0, 0.0]), // anti-aligned — outside (θ = π > π/2)
+            (2, &[0.9, 0.1, 0.0]),  // mostly aligned — inside
         ]);
 
         let mask = gate.evaluate_centroids(&centroids);
@@ -360,10 +399,10 @@ mod tests {
     #[test]
     fn cone_admits_within_angle_threshold() {
         let query = [1.0, 0.0, 0.0];
-        let config = enabled_config(); // θ_max = π/4
+        let config = enabled_config(); // θ_max = π/2
         let gate = ConeGate::new(&query, &config).expect("valid gate");
 
-        // 30 degrees off-axis — inside π/4 cone.
+        // 30 degrees off-axis — inside π/2 cone.
         let cos30 = std::f32::consts::FRAC_PI_6.cos();
         let sin30 = std::f32::consts::FRAC_PI_6.sin();
         let centroids = make_centroids(&[(0, &[cos30, sin30, 0.0])]);
@@ -437,7 +476,11 @@ mod tests {
     #[test]
     fn disabled_config_returns_none() {
         let query = [1.0, 0.0, 0.0];
-        assert!(ConeGate::new(&query, &ConeConfig::default()).is_none());
+        let disabled = ConeConfig {
+            enabled: false,
+            ..ConeConfig::default()
+        };
+        assert!(ConeGate::new(&query, &disabled).is_none());
     }
 
     #[test]
@@ -462,11 +505,13 @@ mod tests {
         let query = [1.0, 0.0, 0.0];
         let gate = ConeGate::new(&query, &enabled_config()).expect("valid gate");
 
+        // With θ_max = π/2: perpendicular is on the boundary (cos=0 >= cos(π/2)=0),
+        // so we use anti-aligned vectors to get outside the cone.
         let centroids = make_centroids(&[
-            (0, &[1.0, 0.0, 0.0]), // inside
-            (1, &[0.0, 1.0, 0.0]), // outside
-            (2, &[0.0, 0.0, 1.0]), // outside
-            (3, &[0.8, 0.2, 0.0]), // inside
+            (0, &[1.0, 0.0, 0.0]),   // inside (aligned)
+            (1, &[-1.0, 0.0, 0.0]),  // outside (anti-aligned, θ = π)
+            (2, &[-0.5, -0.5, 0.0]), // outside (θ > π/2)
+            (3, &[0.8, 0.2, 0.0]),   // inside (mostly aligned)
         ]);
 
         let mask = gate.evaluate_centroids(&centroids);

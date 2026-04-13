@@ -201,6 +201,7 @@ fn fix3_adaptive_boundaries_distribute_candidates() -> TestResult {
         split_threshold: 64,
         adaptive_bucket_widths: true,
         refine_after_first_pull: true,
+        ..FrontierConfig::default()
     };
     let mut frontier = BucketedFrontier::new(config)?;
     frontier.set_boundaries(vec![0.1, 0.3, 0.5, 0.7]);
@@ -270,6 +271,7 @@ fn fix3_boundaries_disabled_uses_uniform() -> TestResult {
         split_threshold: 64,
         adaptive_bucket_widths: false,
         refine_after_first_pull: false,
+        ..FrontierConfig::default()
     };
     let mut frontier = BucketedFrontier::new(config)?;
 

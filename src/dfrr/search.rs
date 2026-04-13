@@ -275,8 +275,10 @@ pub struct DfrrSearchMetrics {
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
-    /// Number of candidates pruned by cone angular gate.
+    /// Number of clusters pruned by cone angular gate (cluster-level, not per-candidate).
     pub cone_pruned: usize,
+    /// Fraction of clusters admitted by cone gate (0.0–1.0). 1.0 when cone disabled.
+    pub cone_selectivity: f32,
     /// Number of candidates pruned by landmark triangle inequality lower bound.
     pub landmark_pruned: usize,
 }
@@ -358,19 +360,15 @@ struct SearchState {
     workspace: SearchWorkspace,
     /// Optional cone gate for angular pruning (Phase 09 M2).
     /// Active when PQ UB overlay is on and `ConeConfig::enabled`.
-    /// Consumed by frontier quality assignment and pivot selection (wired in B6).
-    #[expect(
-        dead_code,
-        reason = "wired into search dispatch in B6 config integration"
-    )]
+    /// Evaluates cluster centroids once per query to produce `cone_mask`.
+    /// Read at finalize time for observability; used for adaptive narrowing (future).
     cone_gate: Option<ConeGate>,
     /// Cluster-level cone mask: which clusters are inside the query cone.
     /// Produced once per query from `cone_gate.evaluate_centroids()`.
-    /// Consumed by pivot selection and frontier quality (wired in B6).
-    #[expect(
-        dead_code,
-        reason = "wired into search dispatch in B6 config integration"
-    )]
+    ///
+    /// In the current single-cluster architecture, `cone_mask` provides:
+    /// - Observability: selectivity and pruned cluster count in search metrics
+    /// - Readiness: the mask is pre-computed for multi-probe routing (future)
     cone_mask: ConeMask,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
@@ -749,6 +747,8 @@ struct SearchExecutionContext<'a, V: VectorStore> {
     binary_vectors: Option<&'a BinaryVectors>,
     pq_bound: Option<&'a PQBound>,
     landmark_index: Option<&'a LandmarkIndex>,
+    /// Node→cluster reverse map for cone angular gate. O(1) lookup per candidate.
+    node_cluster_map: &'a [ClusterId],
     query: QueryContext<'a>,
 }
 
@@ -767,6 +767,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
         binary_vectors: Option<&'a BinaryVectors>,
         pq_bound: Option<&'a PQBound>,
         landmark_index: Option<&'a LandmarkIndex>,
+        node_cluster_map: &'a [ClusterId],
         query: QueryContext<'a>,
     ) -> Self {
         Self {
@@ -775,6 +776,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
             binary_vectors,
             pq_bound,
             landmark_index,
+            node_cluster_map,
             query,
         }
     }
@@ -1207,6 +1209,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
         vectors: &'a V,
         binary_vectors: Option<&'a BinaryVectors>,
         pq_bound: Option<&'a PQBound>,
+        landmark_index: Option<&'a LandmarkIndex>,
         query: &'a [f32],
         top_k: usize,
         rank_index: &'a RankIndex,
@@ -1246,7 +1249,8 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
                 vectors,
                 binary_vectors,
                 pq_bound,
-                None, // landmark_index — wired in B6 config integration
+                landmark_index,
+                rank_index.node_cluster_map(),
                 query_context,
             ),
             top_k,
@@ -1363,8 +1367,12 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
         } else {
             None
         };
+        // Minimum cluster floor: ceil(total * 3/4). Never prune more than 25%.
+        let cluster_count = self.rank_index.cluster_count();
+        let min_admitted = (cluster_count * 3).div_ceil(4).max(1);
         let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
             gate.evaluate_centroids(self.rank_index.cluster_centroids())
+                .with_minimum_admitted(min_admitted)
         });
 
         // Build per-query landmark distances (once per query, O(k) dot products).
@@ -1373,10 +1381,28 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             .landmark_index
             .map(|li| li.query_distances(self.execution.query.values));
 
+        // Record cone selectivity metrics (cluster-level, computed once per query).
+        let cone_selectivity = cone_mask.selectivity();
+        let cone_pruned = cone_mask
+            .total_evaluated()
+            .saturating_sub(cone_mask.admitted_count());
+        trace!(
+            phase = "cone_evaluation",
+            cone_selectivity,
+            cone_pruned,
+            cone_admitted = cone_mask.admitted_count(),
+            cone_total = cone_mask.total_evaluated(),
+            "cone angular gate evaluated cluster centroids"
+        );
+
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
-            metrics: DfrrSearchMetrics::default(),
+            metrics: DfrrSearchMetrics {
+                cone_pruned,
+                cone_selectivity,
+                ..DfrrSearchMetrics::default()
+            },
             bq1_policy,
             workspace,
             cone_gate,
@@ -1426,6 +1452,17 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
                 &mut self.state,
             )?;
             self.state.metrics.levels_traversed += 1;
+
+            // Adaptive cone narrowing: after each level, observe which clusters
+            // produced the best results and narrow the cone to cover them + margin.
+            // Same pattern as BQ1 chirality: sample first, learn, then filter.
+            adapt_cone_from_results(
+                &mut self.state,
+                self.rank_index,
+                self.execution.node_cluster_map,
+                self.execution.query,
+            );
+
             runtime.advance_after_level();
         }
 
@@ -1448,6 +1485,16 @@ impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
 impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
     /// Finalize plan into outward-facing search results.
     pub fn finalize(mut self) -> DfrrSearchResult {
+        // Record final cone gate state for observability.
+        if let Some(ref gate) = self.state.cone_gate {
+            trace!(
+                phase = "finalize",
+                cone_theta_max = gate.theta_max(),
+                cone_cos_theta_max = gate.cos_theta_max(),
+                cone_pruned = self.state.metrics.cone_pruned,
+                "cone gate final state"
+            );
+        }
         finalize_results(&mut self.state.best_results, self.top_k, self.state.metrics)
     }
 }
@@ -1469,6 +1516,7 @@ pub fn dfrr_search(
     dfrr_search_with_strategy(
         graph,
         vectors,
+        None,
         None,
         None,
         query,
@@ -1500,6 +1548,9 @@ pub fn dfrr_search(
         dfrr.pq_ub_evaluated = tracing::field::Empty,
         dfrr.pq_ub_skipped = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
+        dfrr.cone_pruned = tracing::field::Empty,
+        dfrr.landmark_pruned = tracing::field::Empty,
+        dfrr.cone_selectivity = tracing::field::Empty,
     )
 )]
 pub fn dfrr_search_with_strategy(
@@ -1507,6 +1558,7 @@ pub fn dfrr_search_with_strategy(
     vectors: &impl VectorStore,
     binary_vectors: Option<&BinaryVectors>,
     pq_bound: Option<&PQBound>,
+    landmark_index: Option<&LandmarkIndex>,
     query: &[f32],
     top_k: usize,
     rank_index: &RankIndex,
@@ -1526,6 +1578,7 @@ pub fn dfrr_search_with_strategy(
         vectors,
         binary_vectors,
         pq_bound,
+        landmark_index,
         query,
         top_k,
         rank_index,
@@ -1553,8 +1606,75 @@ pub fn dfrr_search_with_strategy(
     span.record("dfrr.pq_ub_evaluated", result.metrics.pq_ub_evaluated);
     span.record("dfrr.pq_ub_skipped", result.metrics.pq_ub_skipped);
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
+    span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
+    span.record("dfrr.landmark_pruned", result.metrics.landmark_pruned);
+    span.record(
+        "dfrr.cone_selectivity",
+        f64::from(result.metrics.cone_selectivity),
+    );
 
     Ok(result)
+}
+
+/// Adaptive cone narrowing after a search level completes.
+///
+/// Observes which clusters produced the current best results, computes the
+/// angular similarity between the query direction and each producing cluster's
+/// centroid, then narrows the cone to cover those clusters + margin.
+///
+/// Same pattern as BQ1 chirality: first level runs with wide cone (π/2),
+/// subsequent levels use a tighter cone learned from evidence.
+fn adapt_cone_from_results(
+    state: &mut SearchState,
+    rank_index: &RankIndex,
+    node_cluster_map: &[ClusterId],
+    query: QueryContext<'_>,
+) {
+    let Some(ref mut gate) = state.cone_gate else {
+        return;
+    };
+
+    // Collect the clusters that produced top-K candidates.
+    let centroids = rank_index.cluster_centroids();
+    let mut cos_angles: Vec<f32> = Vec::new();
+
+    for candidate in state.best_results.candidate_views() {
+        let Some(&cluster) = node_cluster_map.get(candidate.node().as_u32() as usize) else {
+            continue;
+        };
+        let Some(centroid) = centroids.get(&cluster) else {
+            continue;
+        };
+
+        // cos(angle) = dot(query_unit, centroid_unit)
+        // = dot(query, centroid) / (||query|| * ||centroid||)
+        let centroid_norm_sq: f32 = centroid.iter().map(|x| x * x).sum();
+        if centroid_norm_sq <= f32::EPSILON || query.norm_sq <= f32::EPSILON {
+            continue;
+        }
+        let dot: f32 = query
+            .values
+            .iter()
+            .zip(centroid.iter())
+            .map(|(&q, &c)| q * c)
+            .sum();
+        let cos_angle = dot / (query.norm_sq.sqrt() * centroid_norm_sq.sqrt());
+        cos_angles.push(cos_angle);
+    }
+
+    if cos_angles.is_empty() {
+        return;
+    }
+
+    // Narrow the cone based on observed producing clusters.
+    gate.adapt_from_angular_spread(&cos_angles);
+
+    // Re-evaluate centroids with the narrowed cone + minimum floor (75%).
+    let cluster_count = rank_index.cluster_count();
+    let min_admitted = (cluster_count * 3).div_ceil(4).max(1);
+    state.cone_mask = gate
+        .re_evaluate_centroids(centroids)
+        .with_minimum_admitted(min_admitted);
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
@@ -1589,6 +1709,19 @@ fn search_level<V: VectorStore>(
         if !boundaries.is_empty() {
             frontier.set_boundaries(boundaries);
         }
+    }
+
+    // Cone mask diagnostic: check if the resolved query cluster is admitted.
+    // In single-cluster search, this validates that cone routing is consistent
+    // with cluster resolution. In multi-probe (future), this gates which
+    // clusters are worth probing.
+    if !state.cone_mask.is_admitted(query_cluster) {
+        trace!(
+            phase = "cone_warning",
+            level,
+            query_cluster = query_cluster.as_u32(),
+            "query cluster is NOT admitted by cone — cone may be too narrow"
+        );
     }
 
     // Seed frontier from pivots.
@@ -1842,6 +1975,18 @@ fn expand_batch_neighbors<V: VectorStore>(
                 );
                 continue;
             }
+
+            // Cone angular gate: skip candidates from non-admitted clusters.
+            // This is the cheapest gate (O(1) index + hashset), checked ABOVE BQ1
+            // and distance computation to avoid wasting compute on regions
+            // the cone has already eliminated.
+            if let Some(&cluster) = execution.node_cluster_map.get(neighbor.as_u32() as usize)
+                && !state.cone_mask.is_admitted(cluster)
+            {
+                state.metrics.cone_pruned += 1;
+                continue;
+            }
+
             let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
             if bq1_decision == Bq1Decision::Skipped {
@@ -2836,6 +2981,7 @@ mod tests {
             &vectors,
             None,
             None,
+            None,
             &query,
             2,
             &rank_index,
@@ -2869,6 +3015,7 @@ mod tests {
         let plan = SearchPlanBuilder::new(
             &graph,
             &vectors,
+            None,
             None,
             None,
             &query,
@@ -3018,6 +3165,7 @@ mod tests {
             &graph,
             &vectors,
             Some(&binary_vectors),
+            None,
             None,
             &[1.0_f32, 1.0],
             4,
@@ -3696,6 +3844,227 @@ mod tests {
         assert_eq!(
             result.metrics.bq1_percentile_sampled, 0,
             "no BQ1 sampling when disabled"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // B6 Integration tests: PQ UB + cone + landmarks wired end-to-end
+    // -----------------------------------------------------------------------
+
+    /// Build a larger fixture suitable for PQ codebook training (16 vectors, dim=8).
+    fn pq_capable_fixture() -> (
+        FlatGraph,
+        Float32Vectors,
+        RankIndex,
+        ClusterId,
+        PQBound,
+        LandmarkIndex,
+    ) {
+        use crate::dfrr::clustering::build_clustered_rank_index;
+        use crate::dfrr::landmarks::LandmarkConfig;
+        use crate::pq::config::{PQConfig, ShadowPQConfig};
+        use crate::pq::shadow::ShadowPQCollector;
+        use std::sync::Arc;
+
+        // 16 vectors in dim=8, spread across the unit hypercube.
+        let data: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test values small enough for exact f32"
+                )]
+                let base = i as f32 / 16.0;
+                (0..8).map(|d| base + d as f32 * 0.1).collect()
+            })
+            .collect();
+        let vectors =
+            Float32Vectors::from_f32(&data).unwrap_or_else(|e| panic!("test vectors: {e}"));
+
+        let config = DfrrConfig {
+            max_neighbors: 8,
+            ef_construction: 32,
+            ef_search: 16,
+            max_levels: 4,
+        };
+
+        let mut graph = FlatGraph::new(config.max_levels, config.max_neighbors)
+            .unwrap_or_else(|e| panic!("graph: {e}"));
+        build_graph(&mut graph, &vectors, config).unwrap_or_else(|e| panic!("build: {e}"));
+
+        let clustered =
+            build_clustered_rank_index(&vectors, 2).unwrap_or_else(|e| panic!("clustering: {e}"));
+        let c0 = clustered.default_cluster;
+
+        // Build ShadowPQCollector → extract PQBound.
+        let shadow_config = ShadowPQConfig {
+            enabled: true,
+            sample_rate: 1.0,
+            codebook: PQConfig {
+                n_sub: 2,
+                n_centroids: 2,
+                min_training_vectors: 4,
+                sub_dim: 4,
+            },
+            seed: 42,
+        };
+        let collector = ShadowPQCollector::build(&vectors, shadow_config)
+            .unwrap_or_else(|e| panic!("shadow PQ: {e}"));
+        let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+        let pq_bound = PQBound::new(Arc::new(codebook.as_ref().clone()), codes, n_vectors)
+            .unwrap_or_else(|e| panic!("PQ bound: {e}"));
+
+        // Build PQ CDF.
+        let mut rank_index = clustered.rank_index;
+        rank_index.build_pq_cdf(&pq_bound);
+
+        // Build landmarks.
+        let landmark_config = LandmarkConfig {
+            enabled: true,
+            n_landmarks: 4,
+        };
+        let landmark_index = LandmarkIndex::build(&vectors, landmark_config)
+            .unwrap_or_else(|e| panic!("landmarks: {e}"));
+
+        (graph, vectors, rank_index, c0, pq_bound, landmark_index)
+    }
+
+    #[test]
+    fn pq_overlay_with_landmarks_returns_results() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        assert!(
+            !result.results.is_empty(),
+            "PQ UB + landmarks search should return results"
+        );
+        assert!(
+            result.metrics.pq_ub_evaluated > 0,
+            "PQ UB should have been evaluated"
+        );
+        assert!(
+            result.metrics.deferred_scores > 0,
+            "deferred scoring should have occurred"
+        );
+    }
+
+    #[test]
+    fn fallback_to_eager_when_pq_absent() {
+        let (graph, vectors, rank_index, c0, _pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        // Search WITHOUT PQ bound — should use eager cosine path.
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            None,
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        assert!(
+            !result.results.is_empty(),
+            "eager search should return results"
+        );
+        assert_eq!(
+            result.metrics.pq_ub_evaluated, 0,
+            "no PQ evaluations when PQ is absent"
+        );
+        assert_eq!(
+            result.metrics.deferred_scores, 0,
+            "no deferred scoring when PQ is absent"
+        );
+    }
+
+    #[test]
+    fn cone_selectivity_tracked_when_active() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        // Cone is enabled by default (ConeConfig::default().enabled = true).
+        // PQ active → cone gate is constructed.
+        let result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("search: {e}"));
+
+        // Cone selectivity should be in [0.0, 1.0] — 2 clusters evaluated.
+        assert!(
+            (0.0..=1.0).contains(&result.metrics.cone_selectivity),
+            "cone selectivity {:.3} should be in [0, 1]",
+            result.metrics.cone_selectivity
+        );
+    }
+
+    #[test]
+    fn pq_overlay_preserves_recall_vs_baseline() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+
+        // Baseline: no PQ, no landmarks.
+        let baseline = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            None,
+            None,
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("baseline: {e}"));
+
+        // PQ UB + landmarks.
+        let pq_result = dfrr_search_with_strategy(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            &query,
+            4,
+            &rank_index,
+            QueryRankStrategy::StaticCluster { cluster_id: c0 },
+            DfrrLoopConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("pq search: {e}"));
+
+        // Same top-1 result — recall preserved.
+        let baseline_top = baseline.results.first().map(|r| r.node.as_u32());
+        let pq_top = pq_result.results.first().map(|r| r.node.as_u32());
+        assert_eq!(
+            baseline_top, pq_top,
+            "PQ UB should preserve top-1 recall (baseline={baseline_top:?}, pq={pq_top:?})"
         );
     }
 }
