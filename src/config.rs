@@ -429,10 +429,9 @@ pub struct PQBoundConfig {
     /// - `1.0` = no margin (tight, aggressive pruning).
     /// - `< 1.0` = conservative (keeps more buckets alive longer).
     pub safety_margin: f32,
-    /// Landmark-based triangle-inequality lower bounds.
+    /// Legacy nested landmark config retained for backward-compatible deserialization.
     ///
-    /// Built at index time; provides per-candidate strict lower bounds
-    /// that complement PQ approximate upper bounds.
+    /// New configurations should prefer [`DfrrKernelConfig::landmark`].
     pub landmark: crate::dfrr::landmarks::LandmarkConfig,
 }
 
@@ -479,6 +478,12 @@ pub struct DfrrKernelConfig {
     /// Shadow PQ instrumentation configuration (`None` = disabled).
     #[serde(default)]
     pub shadow_pq: Option<crate::pq::config::ShadowPQConfig>,
+    /// Landmark build configuration (`None` = disabled).
+    ///
+    /// When omitted, the kernel falls back to the legacy nested
+    /// `pq_bound.landmark` configuration for backward compatibility.
+    #[serde(default)]
+    pub landmark: Option<crate::dfrr::landmarks::LandmarkConfig>,
     /// PQ upper bound activation configuration (`None` = disabled).
     ///
     /// Controls build-time construction of `PQBound` and `LandmarkIndex`.
@@ -496,6 +501,7 @@ impl Default for DfrrKernelConfig {
             clustering: ClusteringConfig::default(),
             vector_runtime_path: DfrrVectorRuntimePathKind::default(),
             shadow_pq: None,
+            landmark: None,
             pq_bound: default_pq_bound_config(),
         }
     }
@@ -510,6 +516,17 @@ impl DfrrKernelConfig {
         hasher.write_dfrr_config(self.graph_config);
         hasher.write_clustering_config(self.clustering);
         DfrrReadyStateConfigFingerprint::new(hasher.finish())
+    }
+
+    /// Resolve the effective landmark build configuration.
+    #[must_use]
+    pub fn effective_landmark_config(self) -> Option<crate::dfrr::landmarks::LandmarkConfig> {
+        if let Some(config) = self.landmark {
+            return config.enabled.then_some(config);
+        }
+
+        self.pq_bound
+            .and_then(|pq| pq.landmark.enabled.then_some(pq.landmark))
     }
 }
 
@@ -667,6 +684,17 @@ mod tests {
             base.ready_state_config_fingerprint(),
             changed_shadow_pq.ready_state_config_fingerprint()
         );
+        let changed_landmark = DfrrKernelConfig {
+            landmark: Some(crate::dfrr::landmarks::LandmarkConfig {
+                enabled: true,
+                n_landmarks: 8,
+            }),
+            ..base
+        };
+        assert_eq!(
+            base.ready_state_config_fingerprint(),
+            changed_landmark.ready_state_config_fingerprint()
+        );
 
         let changed_pq_bound = DfrrKernelConfig {
             pq_bound: Some(PQBoundConfig {
@@ -679,6 +707,33 @@ mod tests {
         assert_eq!(
             base.ready_state_config_fingerprint(),
             changed_pq_bound.ready_state_config_fingerprint()
+        );
+    }
+
+    #[test]
+    fn effective_landmark_config_prefers_top_level_field() {
+        let config = DfrrKernelConfig {
+            landmark: Some(crate::dfrr::landmarks::LandmarkConfig {
+                enabled: true,
+                n_landmarks: 6,
+            }),
+            pq_bound: Some(PQBoundConfig {
+                enabled: true,
+                safety_margin: 1.0,
+                landmark: crate::dfrr::landmarks::LandmarkConfig {
+                    enabled: true,
+                    n_landmarks: 20,
+                },
+            }),
+            ..DfrrKernelConfig::default()
+        };
+
+        assert_eq!(
+            config.effective_landmark_config(),
+            Some(crate::dfrr::landmarks::LandmarkConfig {
+                enabled: true,
+                n_landmarks: 6,
+            })
         );
     }
 }

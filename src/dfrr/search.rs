@@ -41,7 +41,7 @@ use crate::vectors::{BinaryVectors, VectorStore, quantize_query_to_binary};
 use ordered_float::OrderedFloat;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 use std::marker::PhantomData;
 use tracing::{instrument, trace};
@@ -206,6 +206,9 @@ pub struct DfrrLoopConfig {
     /// for candidates pruned before pulling (beneficial at N=400K+).
     #[serde(default)]
     pub pq_scoring_mode: PqScoringMode,
+    /// Controls whether landmarks affect candidate pruning, cluster routing, or both.
+    #[serde(default)]
+    pub landmark_use: LandmarkUsePolicy,
 }
 
 /// Controls when true cosine distance is computed in the PQ UB search path.
@@ -220,6 +223,31 @@ pub enum PqScoringMode {
     /// computations for candidates pruned by completeness before pulling.
     /// Only beneficial at large N (400K+) where bucket pruning is aggressive.
     Deferred,
+}
+
+/// Controls how landmark geometry participates in search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandmarkUsePolicy {
+    /// Disable landmark-based behavior entirely.
+    Off,
+    /// Use landmarks only for per-candidate lower-bound pruning.
+    #[default]
+    CandidateLowerBound,
+    /// Use landmarks only to rank clusters and prioritize seed routing.
+    ClusterRouting,
+    /// Use landmarks for both cluster routing and candidate lower bounds.
+    Both,
+}
+
+impl LandmarkUsePolicy {
+    const fn uses_candidate_lower_bound(self) -> bool {
+        matches!(self, Self::CandidateLowerBound | Self::Both)
+    }
+
+    const fn uses_cluster_routing(self) -> bool {
+        matches!(self, Self::ClusterRouting | Self::Both)
+    }
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -241,6 +269,7 @@ impl Default for DfrrLoopConfig {
             bq1_percentile_assist_target_rank: None,
             cone: ConeConfig::default(),
             pq_scoring_mode: PqScoringMode::default(),
+            landmark_use: LandmarkUsePolicy::default(),
         }
     }
 }
@@ -307,6 +336,8 @@ pub struct DfrrSearchMetrics {
     pub cone_selectivity: f32,
     /// Number of candidates pruned by landmark triangle inequality lower bound.
     pub landmark_pruned: usize,
+    /// Fraction of clusters exposed to landmark-based seed routing.
+    pub landmark_cluster_selectivity: f32,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -398,6 +429,8 @@ struct SearchState {
     cone_mask: ConeMask,
     /// Minimum number of clusters the cone must keep admitted for this query.
     min_cone_admitted: usize,
+    /// Search-time landmark activation policy for this query.
+    landmark_use: LandmarkUsePolicy,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -1401,7 +1434,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             "dfrr resolved top-level entrypoint"
         );
 
-        let pivots = choose_pivots(
+        let mut pivots = choose_pivots(
             self.execution.query.values,
             self.execution.graph,
             self.execution.vectors,
@@ -1447,11 +1480,13 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 .with_minimum_admitted(min_admitted)
         });
 
-        // Build per-query landmark distances (once per query, O(k) dot products).
-        let query_landmark_distances = self
-            .execution
-            .landmark_index
-            .map(|li| li.query_distances(self.execution.query.values));
+        let (query_landmark_distances, landmark_cluster_selectivity) =
+            prepare_landmark_routing_for_query(
+                self.execution,
+                self.config.landmark_use,
+                self.rank_index.cluster_centroids(),
+                &mut pivots,
+            );
 
         // Record cone selectivity metrics (cluster-level, computed once per query).
         let cone_selectivity = cone_mask.selectivity();
@@ -1473,6 +1508,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             metrics: DfrrSearchMetrics {
                 cone_pruned,
                 cone_selectivity,
+                landmark_cluster_selectivity,
                 ..DfrrSearchMetrics::default()
             },
             bq1_policy,
@@ -1480,6 +1516,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             cone_gate,
             cone_mask,
             min_cone_admitted: min_admitted,
+            landmark_use: self.config.landmark_use,
             query_landmark_distances,
             cached_angular_threshold: None,
         };
@@ -1766,6 +1803,105 @@ fn effective_min_cone_admitted(cluster_count: usize, rank_strategy: QueryRankStr
     let exploration_floor = query_probe_floor(rank_strategy).max(MIN_CONE_EXPLORATION_FLOOR);
 
     exploration_floor.max(fractional_floor).min(cluster_count)
+}
+
+fn prepare_landmark_routing_for_query<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    landmark_use: LandmarkUsePolicy,
+    centroids: &BTreeMap<ClusterId, Vec<f32>>,
+    pivots: &mut [NodeId],
+) -> (Option<QueryLandmarkDistances>, f32) {
+    let query_landmark_distances = execution
+        .landmark_index
+        .map(|li| li.query_distances(execution.query.values));
+    let landmark_cluster_selectivity = if landmark_use.uses_cluster_routing() {
+        prioritize_pivots_by_landmark_clusters(
+            pivots,
+            centroids,
+            execution.node_cluster_map,
+            execution.landmark_index,
+            query_landmark_distances.as_ref(),
+        )
+    } else {
+        1.0
+    };
+
+    (query_landmark_distances, landmark_cluster_selectivity)
+}
+
+fn prioritize_pivots_by_landmark_clusters(
+    pivots: &mut [NodeId],
+    centroids: &BTreeMap<ClusterId, Vec<f32>>,
+    node_cluster_map: &[Option<ClusterId>],
+    landmark_index: Option<&LandmarkIndex>,
+    query_landmark_distances: Option<&QueryLandmarkDistances>,
+) -> f32 {
+    let (Some(landmarks), Some(query_dists)) = (landmark_index, query_landmark_distances) else {
+        return 1.0;
+    };
+
+    let mut cluster_order: Vec<(ClusterId, f32)> = centroids
+        .iter()
+        .map(|(&cluster_id, centroid)| {
+            (
+                cluster_id,
+                landmarks.lower_bound_for_vector(centroid.as_slice(), query_dists),
+            )
+        })
+        .collect();
+    cluster_order.sort_by(|left, right| {
+        left.1
+            .total_cmp(&right.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let priority: BTreeMap<ClusterId, usize> = cluster_order
+        .iter()
+        .enumerate()
+        .map(|(idx, (cluster_id, _))| (*cluster_id, idx))
+        .collect();
+
+    pivots.sort_by(|left, right| {
+        let left_cluster = node_cluster_map
+            .get(left.as_u32() as usize)
+            .copied()
+            .flatten();
+        let right_cluster = node_cluster_map
+            .get(right.as_u32() as usize)
+            .copied()
+            .flatten();
+        let left_rank = left_cluster
+            .and_then(|cluster| priority.get(&cluster).copied())
+            .unwrap_or(usize::MAX);
+        let right_rank = right_cluster
+            .and_then(|cluster| priority.get(&cluster).copied())
+            .unwrap_or(usize::MAX);
+
+        left_rank
+            .cmp(&right_rank)
+            .then_with(|| left.as_u32().cmp(&right.as_u32()))
+    });
+
+    if cluster_order.is_empty() {
+        return 1.0;
+    }
+
+    let unique_clusters = pivots
+        .iter()
+        .filter_map(|pivot| {
+            node_cluster_map
+                .get(pivot.as_u32() as usize)
+                .copied()
+                .flatten()
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "cluster counts are small; f32 precision is sufficient"
+    )]
+    {
+        unique_clusters as f32 / cluster_order.len() as f32
+    }
 }
 
 /// Process a single graph level: seed, expand, prune, select descent pivots.
@@ -2279,11 +2415,13 @@ fn admit_neighbor_pq_deferred<V: VectorStore>(
 
     // Landmark triangle inequality LB: provably worse candidates are skipped.
     // Uses cached angular threshold (updated once per pull batch, not per candidate).
-    if let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
-        execution.landmark_index,
-        &state.query_landmark_distances,
-        state.cached_angular_threshold,
-    ) && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
+    if state.landmark_use.uses_candidate_lower_bound()
+        && let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
+            execution.landmark_index,
+            &state.query_landmark_distances,
+            state.cached_angular_threshold,
+        )
+        && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
     {
         state.metrics.landmark_pruned += 1;
         trace!(
@@ -3438,6 +3576,7 @@ mod tests {
             cone_gate: None,
             cone_mask: ConeMask::admit_all(),
             min_cone_admitted: 1,
+            landmark_use: LandmarkUsePolicy::default(),
             query_landmark_distances: None,
             cached_angular_threshold: None,
         }
@@ -4318,6 +4457,7 @@ mod tests {
             cone_gate: None,
             cone_mask: narrowed_mask,
             min_cone_admitted: 3,
+            landmark_use: LandmarkUsePolicy::default(),
             query_landmark_distances: None,
             cached_angular_threshold: None,
         };
@@ -4358,6 +4498,53 @@ mod tests {
             ),
             2
         );
+    }
+
+    #[test]
+    fn landmark_cluster_routing_reorders_pivots() {
+        use crate::dfrr::landmarks::LandmarkConfig;
+
+        let vectors = Float32Vectors::from_f32(&[
+            vec![1.0, 0.0],
+            vec![0.9, 0.1],
+            vec![-1.0, 0.0],
+            vec![-0.9, 0.1],
+        ])
+        .unwrap_or_else(|e| panic!("vectors: {e}"));
+        let landmarks = LandmarkIndex::build(
+            &vectors,
+            LandmarkConfig {
+                enabled: true,
+                n_landmarks: 2,
+            },
+        )
+        .unwrap_or_else(|e| panic!("landmarks: {e}"));
+        let query_dists = landmarks.query_distances(&[1.0, 0.0]);
+        let mut pivots = vec![
+            NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+            NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+        ];
+        let mut node_cluster_map = vec![None; 4];
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        node_cluster_map[0] = Some(c0);
+        node_cluster_map[2] = Some(c1);
+        let centroids = BTreeMap::from([(c0, vec![1.0, 0.0]), (c1, vec![-1.0, 0.0])]);
+
+        let selectivity = prioritize_pivots_by_landmark_clusters(
+            &mut pivots,
+            &centroids,
+            &node_cluster_map,
+            Some(&landmarks),
+            Some(&query_dists),
+        );
+
+        assert_eq!(
+            pivots[0].as_u32(),
+            0,
+            "near cluster pivot should be prioritized first"
+        );
+        assert!((0.0..=1.0).contains(&selectivity));
     }
 
     #[test]
