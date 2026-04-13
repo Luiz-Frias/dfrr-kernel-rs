@@ -567,7 +567,9 @@ enum EvaluatedNeighbor {
     },
 }
 
-const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 32;
+// Small pending batches are cheaper to evaluate serially than to hand to Rayon.
+// Keep the parallel path for heavier fan-out where the scheduling cost is amortized.
+const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 128;
 
 struct InitialPivotRouting {
     pivots: Vec<NodeId>,
