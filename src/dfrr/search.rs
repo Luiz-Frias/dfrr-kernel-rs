@@ -335,7 +335,7 @@ pub struct DfrrSearchResult {
 
 const MIN_CONE_ADMITTED_FRACTION_NUMERATOR: usize = 1;
 const MIN_CONE_ADMITTED_FRACTION_DENOMINATOR: usize = 4;
-const MIN_CONE_EXPLORATION_FLOOR: usize = 3;
+const MIN_CONE_EXPLORATION_FLOOR: usize = 1;
 
 /// Structured metrics collected during a DFRR search.
 ///
@@ -4784,7 +4784,7 @@ mod tests {
                     ClusterId::new(0).unwrap_or_else(|e| panic!("cluster id: {e}"))
                 )
             ),
-            2
+            1
         );
     }
 
