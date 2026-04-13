@@ -614,6 +614,9 @@ impl BucketedFrontier {
             slot.quality = entry.quality;
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            // Update EIG stats for the destination bucket so split-off buckets
+            // have accurate variance/min_ub and remain selectable by pull_small_eig.
+            bucket.stats.observe(entry.raw_distance.into_inner());
             bucket.push_heap_entry(entry);
             bucket.live_len += 1;
         }
@@ -726,7 +729,10 @@ impl BucketedFrontier {
             } else {
                 0.0
             };
-            let hot_boost = 1.0 + win_rate * f64::from(self.config.hot_region_boost);
+            // Formula: 1.0 + win_rate × (boost - 1.0). When boost=1.0 → neutral
+            // (multiplier=1.0 for all win rates). When boost=1.5, a 100% win rate
+            // gives 1.5× priority.
+            let hot_boost = 1.0 + win_rate * (f64::from(self.config.hot_region_boost) - 1.0);
             let score = base_score * hot_boost;
             if score > best_score {
                 best_score = score;

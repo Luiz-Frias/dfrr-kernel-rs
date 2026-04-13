@@ -66,11 +66,8 @@ impl PQDistanceTable {
     /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len()` does
     /// not match the codebook's trained dimension.
     pub fn fill_from_query(&mut self, codebook: &PQCodebook, query: &[f32]) -> Result<(), PQError> {
-        // Delegate to codebook which builds a fresh Vec, then swap into our
-        // pre-allocated storage to reuse capacity on subsequent calls.
-        let fresh = codebook.build_distance_table(query)?;
-        self.table.clear();
-        self.table.extend_from_slice(&fresh);
+        // Fill directly into the pre-allocated buffer — zero per-query allocation.
+        codebook.fill_distance_table(query, &mut self.table)?;
         self.n_sub = codebook.n_sub();
         self.n_centroids = codebook.n_centroids();
         Ok(())
@@ -84,6 +81,9 @@ impl PQDistanceTable {
     #[inline]
     #[must_use]
     pub fn lookup(&self, code: &[u8]) -> f32 {
+        if code.len() != self.n_sub {
+            return f32::INFINITY;
+        }
         let mut dist = 0.0_f32;
         for (sub_idx, &c) in code.iter().enumerate() {
             let table_idx = sub_idx * self.n_centroids + usize::from(c);

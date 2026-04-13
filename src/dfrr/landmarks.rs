@@ -346,6 +346,13 @@ impl LandmarkIndex {
                 value: bytes.len(),
             });
         }
+        let expected_vec_len = n_landmarks * dimension;
+        if landmark_vectors.len() != expected_vec_len {
+            return Err(SearchError::CapacityOverflow {
+                context: "landmark vectors length mismatch",
+                value: landmark_vectors.len(),
+            });
+        }
 
         let mut distances = vec![0.0_f32; n_vectors * n_landmarks];
         for (i, chunk) in bytes.chunks_exact(4).enumerate() {

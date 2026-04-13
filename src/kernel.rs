@@ -1534,9 +1534,14 @@ fn build_dfrr_state_from_vector_slices(
     let (pq_bound, rank_index) =
         build_pq_bound_if_eligible(&vectors, &config, clustered.rank_index)?;
 
-    // Landmark construction: gated by pq_bound.landmark config.
-    // Also needs `&vectors` before ownership moves.
-    let landmark_index = build_landmark_index_if_enabled(&vectors, &config)?;
+    // Landmark construction: only when PQ overlay is active (landmarks are
+    // used in admit_neighbor_pq_deferred which only runs when pq_active()).
+    // Building landmarks without PQ wastes build time and memory.
+    let landmark_index = if pq_bound.is_some() {
+        build_landmark_index_if_enabled(&vectors, &config)?
+    } else {
+        None
+    };
 
     let vectors = build_runtime_vectors(config.vector_runtime_path, vectors, &rank_index)?;
     let resolved_vector_runtime_path = vectors.resolved_path();

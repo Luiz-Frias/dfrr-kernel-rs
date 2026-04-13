@@ -227,6 +227,47 @@ impl PQCodebook {
         Ok(table)
     }
 
+    /// Fill a pre-allocated distance table in-place. Zero allocation.
+    ///
+    /// `output` must have length `>= n_sub * n_centroids`. Existing contents
+    /// are overwritten. This is the hot-path variant of [`build_distance_table`]
+    /// — avoids a per-query `Vec` allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PQError::CodebookDimensionMismatch`] if `query.len() != dimension`.
+    /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
+    pub fn fill_distance_table(&self, query: &[f32], output: &mut Vec<f32>) -> Result<(), PQError> {
+        if query.len() != self.dimension {
+            return Err(PQError::CodebookDimensionMismatch {
+                expected: self.dimension,
+                found: query.len(),
+            });
+        }
+
+        let sub_dim = self.config.sub_dim;
+        let n_centroids = self.config.n_centroids;
+        let centroid_stride = n_centroids * sub_dim;
+        let expected_centroids = self.config.n_sub * centroid_stride;
+
+        output.clear();
+        for (sub_idx, q_sub) in query.chunks_exact(sub_dim).enumerate() {
+            let centroid_block = self
+                .centroids
+                .get(sub_idx * centroid_stride..(sub_idx + 1) * centroid_stride)
+                .ok_or(PQError::InvalidCodebookLayout {
+                    expected: expected_centroids,
+                    found: self.centroids.len(),
+                })?;
+
+            for centroid in centroid_block.chunks_exact(sub_dim) {
+                output.push(squared_l2(q_sub, centroid));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Compute asymmetric distance from a pre-built table and a PQ code.
     ///
     /// This is the per-candidate hot-path operation: pure table lookups,
@@ -400,9 +441,14 @@ fn kmeans(
     }
 
     if !converged {
-        return Err(format!(
-            "k-means did not converge after {max_iters} iterations"
-        ));
+        // Non-convergence after max iterations is common with degenerate sub-vector
+        // distributions (many near-zero values). The centroids are still valid
+        // approximations — return them with a warning rather than failing the
+        // entire PQ training pipeline. This matches FAISS/ScaNN behavior.
+        tracing::warn!(
+            max_iters,
+            "k-means did not converge — using best approximation after {max_iters} iterations"
+        );
     }
 
     Ok(centroids)
