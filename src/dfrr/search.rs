@@ -269,6 +269,8 @@ pub enum ClusterRankingStrategy {
     LandmarkScore,
     /// Rank clusters by a deterministic EIG-style heuristic over cone, distance, and uncertainty.
     EigHeuristic,
+    /// Experimental banded inward traversal over the normalized routing scalar.
+    BandedInwardExperiment,
 }
 
 /// Search-time configuration for cluster ranking and budgeted routing.
@@ -296,6 +298,46 @@ impl Default for ClusterRankingConfig {
             strategy: ClusterRankingStrategy::Off,
             cluster_budget: None,
             exploration_floor: default_cluster_ranking_exploration_floor(),
+        }
+    }
+}
+
+const CLUSTER_ROUTING_BAND_COUNT: usize = 4;
+const CLUSTER_ROUTING_INITIAL_ACTIVE_BANDS: usize = 2;
+
+#[derive(Debug, Clone)]
+struct ClusterRoutingPlan {
+    remaining_bands: Vec<BTreeSet<ClusterId>>,
+    total_clusters: usize,
+}
+
+impl ClusterRoutingPlan {
+    const fn new(remaining_bands: Vec<BTreeSet<ClusterId>>, total_clusters: usize) -> Self {
+        Self {
+            remaining_bands,
+            total_clusters,
+        }
+    }
+
+    fn activate_next_band(&mut self, allowlist: &mut BTreeSet<ClusterId>) -> bool {
+        while let Some(next_band) = self.remaining_bands.first().cloned() {
+            self.remaining_bands.remove(0);
+            if next_band.is_empty() {
+                continue;
+            }
+            allowlist.extend(next_band);
+            return true;
+        }
+        false
+    }
+
+    fn selectivity(&self, allowlist: &BTreeSet<ClusterId>) -> f32 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "cluster counts are small; f32 precision is sufficient"
+        )]
+        {
+            allowlist.len() as f32 / self.total_clusters.max(1) as f32
         }
     }
 }
@@ -488,6 +530,8 @@ struct SearchState {
     landmark_use: LandmarkUsePolicy,
     /// Exact cluster allowlist derived from query-time routing and budgeting.
     cluster_routing_allowlist: Option<BTreeSet<ClusterId>>,
+    /// Remaining routing bands for experimental inward traversal.
+    cluster_routing_plan: Option<ClusterRoutingPlan>,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -531,6 +575,16 @@ struct InitialPivotRouting {
     landmark_cluster_selectivity: f32,
     cluster_routing_allowlist: Option<BTreeSet<ClusterId>>,
     cluster_routing_selectivity: f32,
+    cluster_routing_plan: Option<ClusterRoutingPlan>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScoredCluster {
+    cluster_id: ClusterId,
+    score: f32,
+    exact_dist: f32,
+    landmark_lb: f32,
+    normalized_score: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1578,6 +1632,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             landmark_cluster_selectivity,
             cluster_routing_allowlist,
             cluster_routing_selectivity,
+            cluster_routing_plan,
         } = prepare_initial_pivots(
             self.execution,
             self.rank_index,
@@ -1614,6 +1669,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             min_cone_admitted: min_admitted,
             landmark_use: self.config.landmark_use,
             cluster_routing_allowlist,
+            cluster_routing_plan,
             query_landmark_distances,
             cached_angular_threshold: None,
         };
@@ -1644,16 +1700,17 @@ fn prepare_initial_pivots<V: VectorStore>(
     let query_landmark_distances = execution
         .landmark_index
         .map(|li| li.query_distances(execution.query.values));
-    let (cluster_routing_allowlist, cluster_routing_selectivity) = build_cluster_routing_allowlist(
-        execution.query.values,
-        rank_index,
-        query_cluster,
-        rank_strategy,
-        &config.cluster_ranking,
-        cone_mask,
-        execution.landmark_index,
-        query_landmark_distances.as_ref(),
-    );
+    let (cluster_routing_allowlist, cluster_routing_selectivity, cluster_routing_plan) =
+        build_cluster_routing_allowlist(
+            execution.query.values,
+            rank_index,
+            query_cluster,
+            rank_strategy,
+            &config.cluster_ranking,
+            cone_mask,
+            execution.landmark_index,
+            query_landmark_distances.as_ref(),
+        );
     let pivot_routing_allowlist = build_pivot_routing_allowlist(
         query_cluster,
         rank_index,
@@ -1693,6 +1750,7 @@ fn prepare_initial_pivots<V: VectorStore>(
         landmark_cluster_selectivity,
         cluster_routing_allowlist,
         cluster_routing_selectivity,
+        cluster_routing_plan,
     })
 }
 
@@ -2013,12 +2071,12 @@ fn build_cluster_routing_allowlist(
     cone_mask: &ConeMask,
     landmark_index: Option<&LandmarkIndex>,
     query_landmark_distances: Option<&QueryLandmarkDistances>,
-) -> (Option<BTreeSet<ClusterId>>, f32) {
+) -> (Option<BTreeSet<ClusterId>>, f32, Option<ClusterRoutingPlan>) {
     if config.strategy == ClusterRankingStrategy::Off {
-        return (None, 1.0);
+        return (None, 1.0, None);
     }
 
-    let mut ranked = rank_clusters_for_query(
+    let ranked = rank_clusters_for_query(
         query,
         rank_index,
         query_cluster,
@@ -2028,26 +2086,32 @@ fn build_cluster_routing_allowlist(
         query_landmark_distances,
     );
     if ranked.is_empty() {
-        return (None, 1.0);
+        return (None, 1.0, None);
+    }
+
+    if config.strategy == ClusterRankingStrategy::BandedInwardExperiment {
+        let (allowlist, selectivity, plan) =
+            build_banded_cluster_routing_plan(&ranked, query_cluster, rank_index.cluster_count());
+        return (Some(allowlist), selectivity, Some(plan));
     }
 
     let cluster_count = rank_index.cluster_count().max(1);
     let effective_budget = effective_cluster_budget(ranked.len(), config, rank_strategy);
     if effective_budget >= ranked.len() {
-        return (None, 1.0);
+        return (None, 1.0, None);
     }
 
     let mut allowlist = BTreeSet::new();
     allowlist.insert(query_cluster);
-    for cluster_id in ranked.drain(..effective_budget) {
-        allowlist.insert(cluster_id);
+    for scored in ranked.iter().take(effective_budget) {
+        allowlist.insert(scored.cluster_id);
     }
     #[expect(
         clippy::cast_precision_loss,
         reason = "cluster counts are small; f32 precision is sufficient"
     )]
     let selectivity = allowlist.len() as f32 / cluster_count as f32;
-    (Some(allowlist), selectivity)
+    (Some(allowlist), selectivity, None)
 }
 
 fn build_pivot_routing_allowlist(
@@ -2094,9 +2158,9 @@ fn rank_clusters_for_query(
     cone_mask: &ConeMask,
     landmark_index: Option<&LandmarkIndex>,
     query_landmark_distances: Option<&QueryLandmarkDistances>,
-) -> Vec<ClusterId> {
+) -> Vec<ScoredCluster> {
     let query_norm_sq: f32 = query.iter().map(|x| x * x).sum();
-    let mut scored: Vec<(ClusterId, f32, f32, f32)> = rank_index
+    let mut scored: Vec<ScoredCluster> = rank_index
         .cluster_centroids()
         .iter()
         .filter_map(|(&cluster_id, centroid)| {
@@ -2133,7 +2197,8 @@ fn rank_clusters_for_query(
             let score = match strategy {
                 ClusterRankingStrategy::Off => unreachable!("handled by caller"),
                 ClusterRankingStrategy::LandmarkScore => attractiveness,
-                ClusterRankingStrategy::EigHeuristic => {
+                ClusterRankingStrategy::EigHeuristic
+                | ClusterRankingStrategy::BandedInwardExperiment => {
                     let query_boost = if cluster_id == query_cluster {
                         1.1
                     } else {
@@ -2143,21 +2208,78 @@ fn rank_clusters_for_query(
                 },
             };
 
-            Some((cluster_id, score, exact_dist, landmark_lb))
+            Some(ScoredCluster {
+                cluster_id,
+                score,
+                exact_dist,
+                landmark_lb,
+                normalized_score: 0.0,
+            })
         })
         .collect();
     scored.sort_by(|left, right| {
         right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.2.total_cmp(&right.2))
-            .then_with(|| left.3.total_cmp(&right.3))
-            .then_with(|| left.0.cmp(&right.0))
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.exact_dist.total_cmp(&right.exact_dist))
+            .then_with(|| left.landmark_lb.total_cmp(&right.landmark_lb))
+            .then_with(|| left.cluster_id.cmp(&right.cluster_id))
     });
+    normalize_cluster_scores(&mut scored);
     scored
-        .into_iter()
-        .map(|(cluster_id, _, _, _)| cluster_id)
-        .collect()
+}
+
+fn normalize_cluster_scores(scored: &mut [ScoredCluster]) {
+    let Some(max_score) = scored.first().map(|entry| entry.score) else {
+        return;
+    };
+    let min_score = scored
+        .iter()
+        .map(|entry| entry.score)
+        .fold(f32::INFINITY, f32::min);
+    let span = (max_score - min_score).max(f32::EPSILON);
+    for entry in scored {
+        entry.normalized_score = ((entry.score - min_score) / span).clamp(0.0, 1.0);
+    }
+}
+
+fn build_banded_cluster_routing_plan(
+    ranked: &[ScoredCluster],
+    query_cluster: ClusterId,
+    total_clusters: usize,
+) -> (BTreeSet<ClusterId>, f32, ClusterRoutingPlan) {
+    let mut bands = vec![BTreeSet::new(); CLUSTER_ROUTING_BAND_COUNT];
+    for entry in ranked {
+        let band_idx = band_index_from_normalized_score(entry.normalized_score);
+        if let Some(band) = bands.get_mut(band_idx) {
+            band.insert(entry.cluster_id);
+        }
+    }
+
+    let mut allowlist = BTreeSet::from([query_cluster]);
+    let initial_active = CLUSTER_ROUTING_INITIAL_ACTIVE_BANDS.min(bands.len());
+    for band in bands.iter().take(initial_active) {
+        allowlist.extend(band.iter().copied());
+    }
+    let remaining_bands = bands.into_iter().skip(initial_active).collect::<Vec<_>>();
+    let plan = ClusterRoutingPlan::new(remaining_bands, total_clusters.max(1));
+    let selectivity = plan.selectivity(&allowlist);
+    (allowlist, selectivity, plan)
+}
+
+fn band_index_from_normalized_score(score: f32) -> usize {
+    let clamped = score.clamp(0.0, 1.0);
+    for idx in 0..CLUSTER_ROUTING_BAND_COUNT.saturating_sub(1) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "band counts are small; f32 precision is sufficient"
+        )]
+        let lower_bound = 1.0 - ((idx + 1) as f32 / CLUSTER_ROUTING_BAND_COUNT as f32);
+        if clamped >= lower_bound {
+            return idx;
+        }
+    }
+    CLUSTER_ROUTING_BAND_COUNT.saturating_sub(1)
 }
 
 fn prioritize_pivots_by_landmark_clusters(
@@ -2252,6 +2374,20 @@ fn filter_pivots_for_routing(
         })
         .collect();
     filtered
+}
+
+fn try_activate_next_cluster_routing_band(state: &mut SearchState) -> bool {
+    let Some(plan) = state.cluster_routing_plan.as_mut() else {
+        return false;
+    };
+    let Some(allowlist) = state.cluster_routing_allowlist.as_mut() else {
+        return false;
+    };
+    let expanded = plan.activate_next_band(allowlist);
+    if expanded {
+        state.metrics.cluster_routing_selectivity = plan.selectivity(allowlist);
+    }
+    expanded
 }
 
 fn cluster_routing_decision(
@@ -2353,6 +2489,15 @@ fn search_level<V: VectorStore + Sync>(
 
     // Main expansion loop.
     expand_level(&mut frontier, execution, level, rank_context, config, state)?;
+    widen_cluster_routing_bands(
+        &mut frontier,
+        execution,
+        level,
+        pivots,
+        rank_context,
+        config,
+        state,
+    )?;
 
     // Select descent pivots for next level.
     // When the next level is base (level 0), use a wider pivot count.
@@ -2363,10 +2508,38 @@ fn search_level<V: VectorStore + Sync>(
         ..config.pivots
     };
 
+    let descent_entries = build_descent_entries(
+        &mut frontier,
+        execution,
+        rank_context,
+        config,
+        state,
+        descent_pivot_count,
+    )?;
+
+    let descent_pivots = select_descent_pivots(&descent_entries, execution.graph, descent_config);
+    trace!(
+        phase = "descent",
+        level,
+        next_level,
+        pivots = ?descent_pivots.iter().map(|node| node.as_u32()).collect::<Vec<_>>(),
+        "dfrr selected descent pivots"
+    );
+    Ok(descent_pivots)
+}
+
+fn build_descent_entries<V: VectorStore + Sync>(
+    frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+    descent_pivot_count: usize,
+) -> Result<Vec<FrontierEntry>, SearchError> {
     // Build descent entries for next-level pivot selection.
     //
     // In Immediate mode: frontier entries store true cosine in raw_distance
-    // (set by admit_neighbor_pq_immediate) — no metric mixing.
+    // (set by apply_evaluated_neighbor_pq_immediate) — no metric mixing.
     // In Deferred mode: frontier entries store PQ distance — re-rank via
     // best_results true distance to avoid metric mixing.
     // No PQ: frontier entries have cosine directly.
@@ -2375,8 +2548,6 @@ fn search_level<V: VectorStore + Sync>(
         Vec::with_capacity(remaining.len() + state.best_results.live_count);
     let pq_deferred = execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred;
     if pq_deferred {
-        // Deferred mode: frontier entries have PQ distances only.
-        // Use true distance from best_results if available; skip unscored.
         for entry in &remaining {
             if let Some(true_dist) = state.best_results.distance_for(entry.node) {
                 descent_entries.push(FrontierEntry {
@@ -2388,7 +2559,6 @@ fn search_level<V: VectorStore + Sync>(
             }
         }
     } else {
-        // Immediate or no PQ: frontier entries have true cosine distances.
         descent_entries.extend_from_slice(&remaining);
     }
     for candidate in state.best_results.candidate_views() {
@@ -2399,16 +2569,41 @@ fn search_level<V: VectorStore + Sync>(
             quality: FrontierQuality::Unclassified,
         });
     }
+    Ok(descent_entries)
+}
 
-    let descent_pivots = select_descent_pivots(&descent_entries, execution.graph, descent_config);
-    trace!(
-        phase = "descent",
-        level,
-        next_level,
-        pivots = ?descent_pivots.iter().map(|node| node.as_u32()).collect::<Vec<_>>(),
-        "dfrr selected descent pivots"
-    );
-    Ok(descent_pivots)
+fn widen_cluster_routing_bands<V: VectorStore + Sync>(
+    frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    pivots: &[NodeId],
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    while (frontier.is_empty() || state.best_results.live_count < config.ef_search.as_usize())
+        && try_activate_next_cluster_routing_band(state)
+    {
+        let widened_pivots = filter_pivots_for_routing(
+            pivots,
+            execution.node_cluster_map,
+            &state.cone_mask,
+            state.cluster_routing_allowlist.as_ref(),
+        );
+        if widened_pivots.is_empty() {
+            continue;
+        }
+        seed_from_pivots(
+            frontier,
+            widened_pivots.as_slice(),
+            execution,
+            rank_context,
+            level,
+            state,
+        )?;
+        expand_level(frontier, execution, level, rank_context, config, state)?;
+    }
+    Ok(())
 }
 
 /// Seed the frontier from the given pivot nodes.
@@ -4045,6 +4240,7 @@ mod tests {
             min_cone_admitted: 1,
             landmark_use: LandmarkUsePolicy::default(),
             cluster_routing_allowlist: None,
+            cluster_routing_plan: None,
             query_landmark_distances: None,
             cached_angular_threshold: None,
         }
@@ -4928,6 +5124,7 @@ mod tests {
             min_cone_admitted: 3,
             landmark_use: LandmarkUsePolicy::default(),
             cluster_routing_allowlist: None,
+            cluster_routing_plan: None,
             query_landmark_distances: None,
             cached_angular_threshold: None,
         };
@@ -5058,7 +5255,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("landmarks: {e}"));
         let query_dists = landmarks.query_distances(&[1.0, 0.0]);
 
-        let (allowlist, selectivity) = build_cluster_routing_allowlist(
+        let (allowlist, selectivity, _plan) = build_cluster_routing_allowlist(
             &[1.0, 0.0],
             &rank_index,
             c0,
@@ -5084,6 +5281,84 @@ mod tests {
             "budget=1 should keep only the best cluster here"
         );
         assert!((selectivity - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn banded_inward_experiment_builds_routing_plan() {
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c3 = ClusterId::new(3).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c2,
+                distance: 0.3,
+            },
+            ClusterAssignment {
+                node: NodeId::new(3).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c3,
+                distance: 0.4,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c2,
+                    vector: vec![-0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c3,
+                    vector: vec![-1.0, 0.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+
+        let (allowlist, selectivity, plan) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::BandedInwardExperiment,
+                cluster_budget: None,
+                exploration_floor: 1,
+            },
+            &ConeMask::admit_all(),
+            None,
+            None,
+        );
+
+        let allowlist = allowlist.unwrap_or_else(|| panic!("allowlist should be present"));
+        let plan = plan.unwrap_or_else(|| panic!("routing plan should be present"));
+        assert!(allowlist.contains(&c0), "query cluster must stay active");
+        assert!(
+            selectivity < 1.0,
+            "banded routing should not admit all clusters initially"
+        );
+        assert!(
+            !plan.remaining_bands.is_empty(),
+            "experiment plan should keep lower bands for later widening"
+        );
     }
 
     #[test]
