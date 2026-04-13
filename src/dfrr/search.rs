@@ -22,8 +22,10 @@
 //! 4. Return top-k results.
 
 use crate::config::EfSearch;
+use crate::dfrr::cone::{ConeConfig, ConeGate, ConeMask};
 use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
+use crate::dfrr::landmarks::{LandmarkIndex, QueryLandmarkDistances, cosine_to_angular_threshold};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
 use crate::dfrr::rank::{
     ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
@@ -193,6 +195,10 @@ pub struct DfrrLoopConfig {
     /// learning a query-local BQ1 cutoff (default: auto when BQ1 is active).
     #[serde(default)]
     pub bq1_percentile_assist_target_rank: Option<Bq1Threshold>,
+    /// Cone-based angular pruning configuration (Phase 09 M2).
+    /// Active only when PQ UB overlay is on. Disabled by default.
+    #[serde(default)]
+    pub cone: ConeConfig,
 }
 
 const fn default_exhaustion_guard() -> bool {
@@ -212,6 +218,7 @@ impl Default for DfrrLoopConfig {
             bq1_threshold_mode: Bq1ThresholdMode::default(),
             bq1_percentile_assist_sample_count: None,
             bq1_percentile_assist_target_rank: None,
+            cone: ConeConfig::default(),
         }
     }
 }
@@ -268,6 +275,10 @@ pub struct DfrrSearchMetrics {
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
+    /// Number of candidates pruned by cone angular gate.
+    pub cone_pruned: usize,
+    /// Number of candidates pruned by landmark triangle inequality lower bound.
+    pub landmark_pruned: usize,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -345,6 +356,29 @@ struct SearchState {
     metrics: DfrrSearchMetrics,
     bq1_policy: Bq1Policy,
     workspace: SearchWorkspace,
+    /// Optional cone gate for angular pruning (Phase 09 M2).
+    /// Active when PQ UB overlay is on and `ConeConfig::enabled`.
+    /// Consumed by frontier quality assignment and pivot selection (wired in B6).
+    #[expect(
+        dead_code,
+        reason = "wired into search dispatch in B6 config integration"
+    )]
+    cone_gate: Option<ConeGate>,
+    /// Cluster-level cone mask: which clusters are inside the query cone.
+    /// Produced once per query from `cone_gate.evaluate_centroids()`.
+    /// Consumed by pivot selection and frontier quality (wired in B6).
+    #[expect(
+        dead_code,
+        reason = "wired into search dispatch in B6 config integration"
+    )]
+    cone_mask: ConeMask,
+    /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
+    /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
+    query_landmark_distances: Option<QueryLandmarkDistances>,
+    /// Cached angular-space admission threshold for landmark LB comparison.
+    /// Updated once per pull batch (when `admission_threshold` changes).
+    /// `None` when no admission threshold exists yet (top-k not full).
+    cached_angular_threshold: Option<f32>,
 }
 
 enum Bq1Policy {
@@ -714,6 +748,7 @@ struct SearchExecutionContext<'a, V: VectorStore> {
     vectors: &'a V,
     binary_vectors: Option<&'a BinaryVectors>,
     pq_bound: Option<&'a PQBound>,
+    landmark_index: Option<&'a LandmarkIndex>,
     query: QueryContext<'a>,
 }
 
@@ -731,6 +766,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
         vectors: &'a V,
         binary_vectors: Option<&'a BinaryVectors>,
         pq_bound: Option<&'a PQBound>,
+        landmark_index: Option<&'a LandmarkIndex>,
         query: QueryContext<'a>,
     ) -> Self {
         Self {
@@ -738,6 +774,7 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
             vectors,
             binary_vectors,
             pq_bound,
+            landmark_index,
             query,
         }
     }
@@ -1209,6 +1246,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterUnset, BeamWidthUn
                 vectors,
                 binary_vectors,
                 pq_bound,
+                None, // landmark_index — wired in B6 config integration
                 query_context,
             ),
             top_k,
@@ -1317,12 +1355,34 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 })?;
         }
 
+        // Build cone gate when PQ UB is active and cone config is enabled.
+        // Evaluate all cluster centroids once → produce a ConeMask that
+        // determines which clusters are worth probing.
+        let cone_gate = if self.execution.pq_active() {
+            ConeGate::new(self.execution.query.values, &self.config.cone)
+        } else {
+            None
+        };
+        let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
+            gate.evaluate_centroids(self.rank_index.cluster_centroids())
+        });
+
+        // Build per-query landmark distances (once per query, O(k) dot products).
+        let query_landmark_distances = self
+            .execution
+            .landmark_index
+            .map(|li| li.query_distances(self.execution.query.values));
+
         let state = SearchState {
             visited: BitVec::new(self.execution.vectors.len()),
             best_results: BestCandidates::new(self.beam_state.0),
             metrics: DfrrSearchMetrics::default(),
             bq1_policy,
             workspace,
+            cone_gate,
+            cone_mask,
+            query_landmark_distances,
+            cached_angular_threshold: None,
         };
 
         Ok(DfrrSearchPlan {
@@ -1686,6 +1746,13 @@ fn expand_level<V: VectorStore>(
                 state.metrics.expansions += 1;
                 state.best_results.insert(entry.node, true_dist);
             }
+
+            // Cache angular threshold for landmark LB comparison. Updated once
+            // per pull batch — avoids per-candidate acos() in is_provably_worse().
+            state.cached_angular_threshold = state
+                .best_results
+                .admission_threshold()
+                .map(cosine_to_angular_threshold);
         }
 
         expand_batch_neighbors(
@@ -1853,6 +1920,26 @@ fn admit_neighbor_pq_deferred<V: VectorStore>(
             threshold,
             decision = "pq_ub_skip",
             "dfrr skipped candidate via PQ upper bound"
+        );
+        return Ok(false);
+    }
+
+    // Landmark triangle inequality LB: provably worse candidates are skipped.
+    // Uses cached angular threshold (updated once per pull batch, not per candidate).
+    if let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
+        execution.landmark_index,
+        &state.query_landmark_distances,
+        state.cached_angular_threshold,
+    ) && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
+    {
+        state.metrics.landmark_pruned += 1;
+        trace!(
+            phase = "candidate",
+            level,
+            source = source.as_u32(),
+            node = neighbor.as_u32(),
+            decision = "landmark_prune",
+            "dfrr pruned candidate via landmark triangle inequality"
         );
         return Ok(false);
     }
@@ -2960,6 +3047,10 @@ mod tests {
                 neighbor_buf: Vec::new(),
                 pq_table: None,
             },
+            cone_gate: None,
+            cone_mask: ConeMask::admit_all(),
+            query_landmark_distances: None,
+            cached_angular_threshold: None,
         }
     }
 
