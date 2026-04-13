@@ -25,7 +25,7 @@
 //! in-memory distance map.
 
 use crate::build_telemetry::StageTelemetry;
-use crate::dfrr::distance::cosine_distance_from_components;
+use crate::dfrr::distance::cosine_distance_precomputed;
 use crate::errors::RankIndexError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
@@ -202,6 +202,9 @@ pub struct RankIndex {
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
     centroids: BTreeMap<ClusterId, Vec<f32>>,
+    /// Pre-normalized per-cluster centroid vectors for query-time hot paths.
+    #[serde(skip)]
+    normalized_centroids: BTreeMap<ClusterId, Vec<f32>>,
     /// Reverse map: `NodeId → ClusterId`. Indexed by `node.as_u32() as usize`.
     /// Built at index time from cluster assignments. Enables O(1) cluster lookup
     /// per candidate during search (used by cone angular gate).
@@ -254,11 +257,13 @@ impl<'de> Deserialize<'de> for RankIndex {
         }
 
         let node_clusters = build_node_cluster_map(&raw.clusters);
+        let normalized_centroids = build_normalized_centroids(&raw.centroids);
         Ok(Self {
             clusters: raw.clusters,
             global_cdf: raw.global_cdf,
             cluster_transport: raw.cluster_transport,
             centroids: raw.centroids,
+            normalized_centroids,
             node_clusters,
         })
     }
@@ -488,6 +493,7 @@ impl RankIndex {
 
             self.centroids.insert(centroid.cluster_id, centroid.vector);
         }
+        self.normalized_centroids = build_normalized_centroids(&self.centroids);
 
         Ok(())
     }
@@ -568,8 +574,11 @@ impl RankIndex {
                     found: centroid.len(),
                 });
             }
-
-            let distance = cosine_distance_from_components(query, query_norm_sq, centroid);
+            let normalized = self
+                .normalized_centroids
+                .get(cluster_id)
+                .unwrap_or(centroid);
+            let distance = cosine_distance_precomputed(query, query_norm_sq, normalized, 1.0);
             if !distance.is_finite() {
                 return Err(RankIndexError::InvalidCentroidDistance {
                     cluster_id: *cluster_id,
@@ -756,6 +765,7 @@ impl RankIndex {
             global_cdf,
             cluster_transport,
             centroids: BTreeMap::new(),
+            normalized_centroids: BTreeMap::new(),
             node_clusters,
         };
         let cluster_count = rank_index.cluster_count();
@@ -975,6 +985,12 @@ impl RankIndex {
     #[must_use]
     pub const fn cluster_centroids(&self) -> &BTreeMap<ClusterId, Vec<f32>> {
         &self.centroids
+    }
+
+    /// Borrow the pre-normalized per-cluster centroid map for hot query paths.
+    #[must_use]
+    pub const fn normalized_cluster_centroids(&self) -> &BTreeMap<ClusterId, Vec<f32>> {
+        &self.normalized_centroids
     }
 
     /// Whether PQ-distance CDFs have been built for at least one cluster.
@@ -1262,6 +1278,31 @@ fn build_node_cluster_map(
     }
 
     map
+}
+
+fn build_normalized_centroids(
+    centroids: &BTreeMap<ClusterId, Vec<f32>>,
+) -> BTreeMap<ClusterId, Vec<f32>> {
+    centroids
+        .iter()
+        .map(|(&cluster_id, centroid)| {
+            let mut normalized = centroid.clone();
+            normalize_to_unit(&mut normalized);
+            (cluster_id, normalized)
+        })
+        .collect()
+}
+
+fn normalize_to_unit(v: &mut [f32]) -> bool {
+    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+    if norm_sq <= f32::EPSILON {
+        return false;
+    }
+    let inv_norm = 1.0 / norm_sq.sqrt();
+    for x in v.iter_mut() {
+        *x *= inv_norm;
+    }
+    true
 }
 
 fn build_global_cdf(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<CdfEntry> {
@@ -2209,6 +2250,43 @@ mod tests {
         assert!(
             (table_single.normalize(1.0) - 1.0).abs() < f32::EPSILON,
             "singleton normalize(1.0) should be 1.0"
+        );
+    }
+
+    #[test]
+    fn normalized_centroids_are_unit_length() {
+        let c0 = ClusterId::new(0).unwrap();
+        let mut index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap(),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap(),
+                cluster: c0,
+                distance: 0.2,
+            },
+        ])
+        .unwrap();
+        index
+            .set_cluster_centroids(vec![QueryCentroid {
+                cluster_id: c0,
+                vector: vec![3.0, 4.0],
+            }])
+            .unwrap();
+
+        let norm = index
+            .normalized_cluster_centroids()
+            .get(&c0)
+            .unwrap()
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-6,
+            "normalized centroid norm = {norm}"
         );
     }
 

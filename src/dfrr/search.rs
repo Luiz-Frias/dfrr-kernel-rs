@@ -24,7 +24,7 @@
 use crate::config::EfSearch;
 use crate::dfrr::cone::{ConeConfig, ConeGate, ConeMask};
 use crate::dfrr::distance::{
-    DistanceEvalError, cosine_distance_for_node, cosine_distance_from_components,
+    DistanceEvalError, cosine_distance_for_node, cosine_distance_precomputed,
 };
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::landmarks::{LandmarkIndex, QueryLandmarkDistances, cosine_to_angular_threshold};
@@ -1888,7 +1888,7 @@ fn adapt_cone_from_results(
     };
 
     // Collect the clusters that produced top-K candidates.
-    let centroids = rank_index.cluster_centroids();
+    let centroids = rank_index.normalized_cluster_centroids();
     let mut cos_angles: Vec<f32> = Vec::new();
 
     for candidate in state.best_results.candidate_views() {
@@ -1898,11 +1898,7 @@ fn adapt_cone_from_results(
         let Some(centroid) = centroids.get(&cluster) else {
             continue;
         };
-
-        // cos(angle) = dot(query_unit, centroid_unit)
-        // = dot(query, centroid) / (||query|| * ||centroid||)
-        let centroid_norm_sq: f32 = centroid.iter().map(|x| x * x).sum();
-        if centroid_norm_sq <= f32::EPSILON || query.norm_sq <= f32::EPSILON {
+        if query.norm_sq <= f32::EPSILON {
             continue;
         }
         let dot: f32 = query
@@ -1911,7 +1907,7 @@ fn adapt_cone_from_results(
             .zip(centroid.iter())
             .map(|(&q, &c)| q * c)
             .sum();
-        let cos_angle = dot / (query.norm_sq.sqrt() * centroid_norm_sq.sqrt());
+        let cos_angle = dot / query.norm_sq.sqrt();
         cos_angles.push(cos_angle);
     }
 
@@ -1924,7 +1920,7 @@ fn adapt_cone_from_results(
 
     // Re-evaluate centroids with the narrowed cone + per-query exploration floor.
     state.cone_mask = gate
-        .re_evaluate_centroids(centroids)
+        .re_evaluate_normalized_centroids(centroids)
         .with_minimum_admitted(state.min_cone_admitted);
 }
 
@@ -1962,7 +1958,7 @@ fn prepare_cone_routing_for_query(
     };
     let min_admitted = effective_min_cone_admitted(rank_index.cluster_count(), rank_strategy);
     let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
-        gate.evaluate_centroids(rank_index.cluster_centroids())
+        gate.evaluate_normalized_centroids(rank_index.normalized_cluster_centroids())
             .with_minimum_admitted(min_admitted)
     });
     let cone_pruned = cone_mask
@@ -2078,8 +2074,11 @@ fn rank_clusters_for_query(
             if cluster_id != query_cluster && !cone_mask.is_admitted(cluster_id) {
                 return None;
             }
-
-            let exact_dist = cosine_distance_from_components(query, query_norm_sq, centroid);
+            let normalized = rank_index
+                .normalized_cluster_centroids()
+                .get(&cluster_id)
+                .unwrap_or(centroid);
+            let exact_dist = cosine_distance_precomputed(query, query_norm_sq, normalized, 1.0);
             let landmark_lb = match (landmark_index, query_landmark_distances) {
                 (Some(landmarks), Some(qld)) => landmarks.lower_bound_for_vector(centroid, qld),
                 _ => exact_dist,
