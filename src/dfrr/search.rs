@@ -166,6 +166,9 @@ pub struct DfrrLoopConfig {
     /// Canonical frontier rank surface used for ordering and initial boundaries.
     #[serde(default)]
     pub frontier_rank_surface: FrontierRankSurface,
+    /// Calibration mode layered onto cluster-percentile frontier routing.
+    #[serde(default)]
+    pub percentile_transport_mode: PercentileTransportMode,
     /// Pivot selection configuration.
     pub pivots: PivotConfig,
     /// Maximum number of expansion iterations per level.
@@ -352,6 +355,7 @@ impl Default for DfrrLoopConfig {
         Self {
             frontier: FrontierConfig::default(),
             frontier_rank_surface: FrontierRankSurface::default(),
+            percentile_transport_mode: PercentileTransportMode::default(),
             pivots: PivotConfig::default(),
             max_iterations: MaxIterations::DEFAULT,
             ef_search: EfSearch::DEFAULT,
@@ -934,10 +938,25 @@ pub enum FrontierRankSurface {
     RawDistance,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+/// Calibration applied when `frontier_rank_surface=cluster_percentile`.
+pub enum PercentileTransportMode {
+    /// Use the cluster-local percentile surface directly.
+    #[default]
+    LocalPercentile,
+    /// Map the local percentile through the cluster's transport table.
+    TransportNormalized,
+    /// Optimistic transport variant layered on top of cluster-percentile routing.
+    OptimisticTransport,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SearchRankContext<'a> {
     cdf_handle: ClusterCdfHandle<'a>,
+    cluster_transport: Option<&'a QuantileTransportTable>,
     frontier_surface: FrontierRankSurface,
+    percentile_transport_mode: PercentileTransportMode,
     /// Whether the distance input to `frontier_rank` is from PQ approximation.
     /// When true and `ClusterPercentile` surface is active, dispatches to the
     /// PQ-distance CDF instead of the true-distance CDF.
@@ -1068,12 +1087,16 @@ fn prepare_search_workspace<V: VectorStore>(
 impl<'a> SearchRankContext<'a> {
     const fn new(
         cdf_handle: ClusterCdfHandle<'a>,
+        cluster_transport: Option<&'a QuantileTransportTable>,
         frontier_surface: FrontierRankSurface,
+        percentile_transport_mode: PercentileTransportMode,
         pq_active: bool,
     ) -> Self {
         Self {
             cdf_handle,
+            cluster_transport,
             frontier_surface,
+            percentile_transport_mode,
             pq_active,
         }
     }
@@ -1111,6 +1134,16 @@ impl<'a> SearchRankContext<'a> {
         }
     }
 
+    fn calibrate_cluster_percentile(self, local_rank: f32) -> f32 {
+        match self.percentile_transport_mode {
+            PercentileTransportMode::LocalPercentile => local_rank,
+            PercentileTransportMode::TransportNormalized
+            | PercentileTransportMode::OptimisticTransport => {
+                self.cluster_transport.map_or(local_rank, |_| local_rank)
+            },
+        }
+    }
+
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
         match self.frontier_surface {
             FrontierRankSurface::ClusterPercentile => {
@@ -1121,9 +1154,10 @@ impl<'a> SearchRankContext<'a> {
                 } else {
                     self.cdf_handle.percentile_rank(distance)
                 };
-                rank.ok_or(SearchError::InvalidQueryVector {
-                    reason: "non-finite distance in rank computation",
-                })
+                rank.map(|local_rank| self.calibrate_cluster_percentile(local_rank))
+                    .ok_or(SearchError::InvalidQueryVector {
+                        reason: "non-finite distance in rank computation",
+                    })
             },
             FrontierRankSurface::RawDistance => raw_distance_rank(distance),
         }
@@ -1143,6 +1177,7 @@ impl<'a> SearchRankContext<'a> {
             FrontierRankSurface::ClusterPercentile => self
                 .cdf_handle
                 .percentile_rank(distance)
+                .map(|local_rank| self.calibrate_cluster_percentile(local_rank))
                 .ok_or(SearchError::InvalidQueryVector {
                     reason: "non-finite distance in true-distance rank computation",
                 }),
@@ -2486,7 +2521,9 @@ fn search_level<V: VectorStore + Sync>(
         .map_err(rank_index_to_search_error)?;
     let rank_context = SearchRankContext::new(
         cdf_handle,
+        rank_index.cluster_transport_table(query_cluster).ok(),
         config.frontier_rank_surface,
+        config.percentile_transport_mode,
         execution.pq_active(),
     );
 
@@ -4435,7 +4472,9 @@ mod tests {
         let (_, _, _, rank_index, c0) = tiny_fixture();
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let mut state = make_bq1_assist_state();
@@ -4481,7 +4520,9 @@ mod tests {
         let (_, _, _, rank_index, c0) = tiny_fixture();
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let mut state = make_bq1_assist_state();
@@ -4566,12 +4607,16 @@ mod tests {
         let rank_index = RankIndex::build(&assignments).unwrap();
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
 
@@ -4792,12 +4837,16 @@ mod tests {
 
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
 
