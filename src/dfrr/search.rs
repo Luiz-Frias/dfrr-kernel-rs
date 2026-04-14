@@ -571,6 +571,7 @@ enum EvaluatedNeighbor {
 // Small pending batches are cheaper to evaluate serially than to hand to Rayon.
 // Keep the parallel path for heavier fan-out where the scheduling cost is amortized.
 const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 128;
+const PARALLEL_PENDING_EVAL_CHUNK_SIZE: usize = 64;
 
 thread_local! {
     static PARALLEL_PENDING_EVAL_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
@@ -3019,19 +3020,25 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
     }
 
     let collected = pending
-        .par_iter()
-        .map(|pending_neighbor| {
+        .par_chunks(PARALLEL_PENDING_EVAL_CHUNK_SIZE)
+        .map(|chunk| {
             PARALLEL_PENDING_EVAL_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 if scratch.len() != execution.vectors.dimension() {
                     scratch.resize(execution.vectors.dimension(), 0.0);
                 }
-                eval_one(&mut scratch, pending_neighbor)
+                let mut chunk_results = Vec::with_capacity(chunk.len());
+                for pending_neighbor in chunk {
+                    chunk_results.push(eval_one(&mut scratch, pending_neighbor)?);
+                }
+                Ok::<Vec<EvaluatedNeighbor>, SearchError>(chunk_results)
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    evaluated.reserve(collected.len());
-    evaluated.extend(collected);
+    evaluated.reserve(pending.len());
+    for chunk in collected {
+        evaluated.extend(chunk);
+    }
     Ok(())
 }
 
