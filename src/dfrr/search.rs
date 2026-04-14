@@ -1394,6 +1394,23 @@ impl<'a> SearchRankContext<'a> {
         }
     }
 
+    /// Routing-only calibrated percentile used by the statistical gate.
+    ///
+    /// This signal is intentionally kept separate from frontier insertion and
+    /// pruning so calibrated percentile can guide reversible routing decisions
+    /// without owning irreversible bucket assignment or completeness cuts.
+    fn routing_priority_rank(self, distance: f32) -> Result<f32, SearchError> {
+        let rank = if self.pq_active {
+            self.cdf_handle.percentile_rank_pq(distance)
+        } else {
+            self.cdf_handle.percentile_rank(distance)
+        };
+        rank.map(|local_rank| self.calibrate_cluster_percentile(local_rank))
+            .ok_or(SearchError::InvalidQueryVector {
+                reason: "non-finite distance in routing-priority computation",
+            })
+    }
+
     /// Rank a cosine-space distance for comparison against frontier entries.
     ///
     /// When PQ overlay is active with `RawDistance` surface, frontier entries
@@ -2873,6 +2890,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
                     node: entry.node,
                     rank: rank_context.frontier_rank_true_distance(true_dist)?,
                     raw_distance: true_dist,
+                    routing_rank: rank_context.routing_priority_rank(true_dist)?,
                     quality: entry.quality,
                 });
             }
@@ -2885,6 +2903,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
             node: candidate.node(),
             rank: rank_context.frontier_rank_true_distance(candidate.distance())?,
             raw_distance: candidate.distance(),
+            routing_rank: rank_context.routing_priority_rank(candidate.distance())?,
             quality: FrontierQuality::Unclassified,
         });
     }
@@ -2960,13 +2979,21 @@ fn seed_from_pivots<V: VectorStore>(
         };
 
         let rank = rank_context.frontier_rank(frontier_dist)?;
-        frontier.push_with_rank(pivot, frontier_dist, rank);
+        let routing_rank = rank_context.routing_priority_rank(frontier_dist)?;
+        frontier.push_with_rank_and_quality(
+            pivot,
+            frontier_dist,
+            rank,
+            routing_rank,
+            FrontierQuality::Unclassified,
+        );
         trace!(
             phase = "seed",
             level,
             node = pivot.as_u32(),
             distance,
             rank,
+            routing_rank,
             frontier_size = frontier.len(),
             "dfrr seeded pivot"
         );
@@ -3450,8 +3477,15 @@ fn apply_evaluated_neighbor_pq_immediate(
     if let Some(pq_dist) = pq_dist {
         state.metrics.pq_ub_evaluated += 1;
         let pq_rank = rank_context.frontier_rank(pq_dist)?;
+        let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
         let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-        frontier.push_with_rank_and_quality(pending.node, true_dist, pq_rank, quality);
+        frontier.push_with_rank_and_quality(
+            pending.node,
+            true_dist,
+            pq_rank,
+            routing_rank,
+            quality,
+        );
         state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
         trace!(
             phase = "candidate",
@@ -3463,6 +3497,7 @@ fn apply_evaluated_neighbor_pq_immediate(
             true_dist,
             pq_dist,
             pq_rank,
+            routing_rank,
             quality = ?quality,
             frontier_size = frontier.len(),
             "dfrr admitted candidate (PQ immediate)"
@@ -3471,8 +3506,9 @@ fn apply_evaluated_neighbor_pq_immediate(
     }
 
     let rank = rank_context.frontier_rank_true_distance(true_dist)?;
+    let routing_rank = rank_context.routing_priority_rank(true_dist)?;
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(pending.node, true_dist, rank, quality);
+    frontier.push_with_rank_and_quality(pending.node, true_dist, rank, routing_rank, quality);
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     Ok(())
 }
@@ -3487,8 +3523,9 @@ fn apply_evaluated_neighbor_pq_deferred(
 ) -> Result<(), SearchError> {
     state.metrics.pq_ub_evaluated += 1;
     let base_rank = rank_context.frontier_rank(pq_dist)?;
+    let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(pending.node, pq_dist, base_rank, quality);
+    frontier.push_with_rank_and_quality(pending.node, pq_dist, base_rank, routing_rank, quality);
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     trace!(
         phase = "candidate",
@@ -3497,6 +3534,7 @@ fn apply_evaluated_neighbor_pq_deferred(
         node = pending.node.as_u32(),
         pq_dist,
         base_rank,
+        routing_rank,
         quality = ?quality,
         frontier_size = frontier.len(),
         "dfrr admitted candidate (PQ UB deferred)"
@@ -3516,8 +3554,9 @@ fn apply_evaluated_neighbor_eager(
     record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
 
     let base_rank = rank_context.frontier_rank(true_dist)?;
+    let routing_rank = rank_context.routing_priority_rank(true_dist)?;
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(pending.node, true_dist, base_rank, quality);
+    frontier.push_with_rank_and_quality(pending.node, true_dist, base_rank, routing_rank, quality);
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     state.best_results.insert(pending.node, true_dist);
     trace!(
@@ -3529,6 +3568,7 @@ fn apply_evaluated_neighbor_eager(
         bq1 = ?pending.bq1_decision,
         distance = true_dist,
         base_rank,
+        routing_rank,
         alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
         quality = ?quality,
         rank = base_rank,
@@ -3605,8 +3645,15 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
             let base_rank = rank_context.frontier_rank(distance)?;
+            let routing_rank = rank_context.routing_priority_rank(distance)?;
             let quality = frontier_quality_from_bq1(bq1_hamming, state);
-            frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
+            frontier.push_with_rank_and_quality(
+                neighbor,
+                distance,
+                base_rank,
+                routing_rank,
+                quality,
+            );
             state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
             state.best_results.insert(neighbor, distance);
             seeded += 1;
@@ -3618,6 +3665,7 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 bq1 = ?bq1_decision,
                 distance,
                 base_rank,
+                routing_rank,
                 alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,

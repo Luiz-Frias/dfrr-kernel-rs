@@ -133,6 +133,8 @@ pub struct BucketStats {
     pub min_ub: f32,
     /// Best rank currently observed in this bucket.
     pub min_rank: f32,
+    /// Best routing-only calibrated percentile observed in this bucket.
+    pub min_routing_rank: f32,
     /// Running sum of UB distances (for mean computation).
     sum_ub: f64,
     /// Running sum of squared UB distances (for variance computation).
@@ -160,7 +162,13 @@ pub struct BucketStats {
 
 impl BucketStats {
     /// Update running statistics with a new PQ UB distance observation.
-    fn observe_entry(&mut self, ub_distance: f32, rank: f32, quality: FrontierQuality) {
+    fn observe_entry(
+        &mut self,
+        ub_distance: f32,
+        rank: f32,
+        routing_rank: f32,
+        quality: FrontierQuality,
+    ) {
         if !ub_distance.is_finite() {
             return;
         }
@@ -173,6 +181,9 @@ impl BucketStats {
         }
         if rank < self.min_rank || self.push_count == 1 {
             self.min_rank = rank;
+        }
+        if routing_rank < self.min_routing_rank || self.push_count == 1 {
+            self.min_routing_rank = routing_rank;
         }
         if quality == FrontierQuality::Alpha {
             self.live_alpha_count += 1;
@@ -189,6 +200,7 @@ impl BucketStats {
     const fn reset_observations(&mut self) {
         self.min_ub = 0.0;
         self.min_rank = 0.0;
+        self.min_routing_rank = 0.0;
         self.sum_ub = 0.0;
         self.sum_sq_ub = 0.0;
         self.push_count = 0;
@@ -292,12 +304,18 @@ impl BucketStats {
         )]
         let live_mass = live_count as f64;
         let rank_term = 1.0 / (f64::from(self.min_rank.max(1e-6_f32)));
+        let routing_bonus = 1.0 + (1.0 - f64::from(self.min_routing_rank)).clamp(0.0, 1.0);
         let variance_term = self.witness_rate().mul_add(0.25, self.variance()) + 1e-6;
         let recent_win_term = 0.5 + self.recent_win_rate();
         let filter_term = 0.5 + self.filter_pass_rate();
         let alpha_term = 0.5 + self.alpha_lane_rate(live_count);
-        let local_signal =
-            rank_term * variance_term * live_mass * recent_win_term * filter_term * alpha_term;
+        let local_signal = rank_term
+            * routing_bonus
+            * variance_term
+            * live_mass
+            * recent_win_term
+            * filter_term
+            * alpha_term;
         let conservative_rank = rank_term * live_mass;
         priors
             .confidence
@@ -354,6 +372,8 @@ pub struct FrontierEntry {
     pub rank: f32,
     /// Raw distance (preserved for tie-breaking and `best_true` tracking).
     pub raw_distance: f32,
+    /// Routing-only calibrated percentile used for soft bucket scoring.
+    pub routing_rank: f32,
     /// Within-bucket quality lane used to prioritize pulls.
     pub quality: FrontierQuality,
 }
@@ -411,6 +431,7 @@ impl FrontierBucket {
 struct FrontierHeapEntry {
     quality: FrontierQuality,
     rank: OrderedFloat<f32>,
+    routing_rank: OrderedFloat<f32>,
     node: NodeId,
     raw_distance: OrderedFloat<f32>,
     generation: u64,
@@ -420,6 +441,7 @@ impl FrontierHeapEntry {
     const fn new(
         node: NodeId,
         rank: f32,
+        routing_rank: f32,
         raw_distance: f32,
         quality: FrontierQuality,
         generation: u64,
@@ -427,6 +449,7 @@ impl FrontierHeapEntry {
         Self {
             quality,
             rank: OrderedFloat(rank),
+            routing_rank: OrderedFloat(routing_rank),
             node,
             raw_distance: OrderedFloat(raw_distance),
             generation,
@@ -438,6 +461,7 @@ impl FrontierHeapEntry {
             node: self.node,
             rank: self.rank.into_inner(),
             raw_distance: self.raw_distance.into_inner(),
+            routing_rank: self.routing_rank.into_inner(),
             quality: self.quality,
         }
     }
@@ -467,6 +491,7 @@ struct FrontierSlot {
     generation: u64,
     quality: FrontierQuality,
     rank: OrderedFloat<f32>,
+    routing_rank: OrderedFloat<f32>,
     raw_distance: OrderedFloat<f32>,
 }
 
@@ -533,7 +558,13 @@ impl BucketedFrontier {
     ///
     /// Useful when the rank has already been computed or when testing.
     pub fn push_with_rank(&mut self, node: NodeId, raw_distance: f32, rank: f32) {
-        self.push_with_rank_and_quality(node, raw_distance, rank, FrontierQuality::Unclassified);
+        self.push_with_rank_and_quality(
+            node,
+            raw_distance,
+            rank,
+            rank.clamp(0.0, 1.0),
+            FrontierQuality::Unclassified,
+        );
     }
 
     /// Push a candidate with a precomputed rank and quality lane.
@@ -542,6 +573,7 @@ impl BucketedFrontier {
         node: NodeId,
         raw_distance: f32,
         rank: f32,
+        routing_rank: f32,
         quality: FrontierQuality,
     ) {
         use std::collections::hash_map::Entry;
@@ -583,6 +615,7 @@ impl BucketedFrontier {
                     generation,
                     quality,
                     rank: rank_ord,
+                    routing_rank: OrderedFloat(routing_rank),
                     raw_distance: distance_ord,
                 };
 
@@ -590,12 +623,15 @@ impl BucketedFrontier {
                     bucket.push_heap_entry(FrontierHeapEntry::new(
                         node,
                         rank,
+                        routing_rank,
                         raw_distance,
                         quality,
                         generation,
                     ));
                     bucket.live_len += 1;
-                    bucket.stats.observe_entry(raw_distance, rank, quality);
+                    bucket
+                        .stats
+                        .observe_entry(raw_distance, rank, routing_rank, quality);
                 }
             },
             Entry::Vacant(vac) => {
@@ -610,6 +646,7 @@ impl BucketedFrontier {
                     generation,
                     quality,
                     rank: rank_ord,
+                    routing_rank: OrderedFloat(routing_rank),
                     raw_distance: distance_ord,
                 });
 
@@ -617,12 +654,15 @@ impl BucketedFrontier {
                     bucket.push_heap_entry(FrontierHeapEntry::new(
                         node,
                         rank,
+                        routing_rank,
                         raw_distance,
                         quality,
                         generation,
                     ));
                     bucket.live_len += 1;
-                    bucket.stats.observe_entry(raw_distance, rank, quality);
+                    bucket
+                        .stats
+                        .observe_entry(raw_distance, rank, routing_rank, quality);
                 }
             },
         }
@@ -779,6 +819,7 @@ impl BucketedFrontier {
                 bucket.stats.observe_entry(
                     entry.raw_distance.into_inner(),
                     entry.rank.into_inner(),
+                    entry.routing_rank.into_inner(),
                     entry.quality,
                 );
             }
@@ -799,6 +840,7 @@ impl BucketedFrontier {
         {
             slot.bucket_idx = bucket_idx;
             slot.quality = entry.quality;
+            slot.routing_rank = entry.routing_rank;
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             // Update EIG stats for the destination bucket so split-off buckets
@@ -808,6 +850,7 @@ impl BucketedFrontier {
             bucket.stats.observe_entry(
                 entry.raw_distance.into_inner(),
                 entry.rank.into_inner(),
+                entry.routing_rank.into_inner(),
                 entry.quality,
             );
         }
@@ -1276,7 +1319,7 @@ impl BucketedFrontier {
         }
 
         // Collect entries before mutating buckets (avoids borrow conflict).
-        let slot_snapshot: Vec<(NodeId, FrontierQuality, f32, f32, u64)> = self
+        let slot_snapshot: Vec<(NodeId, FrontierQuality, f32, f32, f32, u64)> = self
             .slots
             .iter()
             .map(|(&node, slot)| {
@@ -1284,13 +1327,14 @@ impl BucketedFrontier {
                     node,
                     slot.quality,
                     slot.rank.into_inner(),
+                    slot.routing_rank.into_inner(),
                     slot.raw_distance.into_inner(),
                     slot.generation,
                 )
             })
             .collect();
 
-        for (node, quality, rank, raw_distance, generation) in &slot_snapshot {
+        for (node, quality, rank, routing_rank, raw_distance, generation) in &slot_snapshot {
             let new_bucket_idx = self.rank_to_bucket_with_boundaries(*rank);
             if let Some(slot) = self.slots.get_mut(node) {
                 slot.bucket_idx = new_bucket_idx;
@@ -1299,12 +1343,15 @@ impl BucketedFrontier {
                 bucket.push_heap_entry(FrontierHeapEntry::new(
                     *node,
                     *rank,
+                    *routing_rank,
                     *raw_distance,
                     *quality,
                     *generation,
                 ));
                 bucket.live_len += 1;
-                bucket.stats.observe_entry(*raw_distance, *rank, *quality);
+                bucket
+                    .stats
+                    .observe_entry(*raw_distance, *rank, *routing_rank, *quality);
             }
         }
     }
@@ -1592,8 +1639,8 @@ mod tests {
     fn pull_small_prefers_alpha_inside_the_same_bucket() {
         let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
 
-        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, FrontierQuality::Beta);
-        frontier.push_with_rank_and_quality(make_node(2), 0.25, 0.11, FrontierQuality::Alpha);
+        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, 0.10, FrontierQuality::Beta);
+        frontier.push_with_rank_and_quality(make_node(2), 0.25, 0.11, 0.11, FrontierQuality::Alpha);
 
         let pulled = frontier.pull_small(2);
         let nodes: Vec<u32> = pulled.iter().map(|entry| entry.node.as_u32()).collect();
@@ -1610,10 +1657,11 @@ mod tests {
     fn pull_small_prefers_unclassified_before_beta_inside_the_same_bucket() {
         let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
 
-        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, FrontierQuality::Beta);
+        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, 0.10, FrontierQuality::Beta);
         frontier.push_with_rank_and_quality(
             make_node(2),
             0.25,
+            0.11,
             0.11,
             FrontierQuality::Unclassified,
         );
@@ -1805,8 +1853,8 @@ mod tests {
         .unwrap();
 
         frontier.push_with_rank(make_node(0), 0.1, 0.1);
-        frontier.push_with_rank_and_quality(make_node(1), 0.1, 0.6, FrontierQuality::Alpha);
-        frontier.push_with_rank_and_quality(make_node(2), 0.9, 0.7, FrontierQuality::Alpha);
+        frontier.push_with_rank_and_quality(make_node(1), 0.1, 0.6, 0.1, FrontierQuality::Alpha);
+        frontier.push_with_rank_and_quality(make_node(2), 0.9, 0.7, 0.7, FrontierQuality::Alpha);
 
         frontier.record_filter_result(1, true, 0.25);
         frontier.record_filter_result(1, true, 0.25);
@@ -2125,6 +2173,7 @@ mod tests {
     fn heap_entry(rank: f32, node_id: u32) -> FrontierHeapEntry {
         FrontierHeapEntry::new(
             make_node(node_id),
+            rank,
             rank,
             rank,
             FrontierQuality::Unclassified,
