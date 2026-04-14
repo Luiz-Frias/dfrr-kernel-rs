@@ -26,7 +26,6 @@ use crate::dfrr::rank::{ClusterId, RankIndex};
 /// Small enough (~1 billionth) to not shift scores for realistic distances
 /// (cosine distances in practice are >= ~1e-4).
 const EIG_MIN_UB_FLOOR: f64 = 1e-9;
-const ROUTING_EMA_ALPHA: f64 = 0.25;
 use crate::errors::FrontierError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
@@ -93,14 +92,15 @@ pub(crate) struct EmaStat {
 }
 
 impl EmaStat {
-    pub(crate) fn update(&mut self, sample: f64) {
+    pub(crate) fn update_with_alpha(&mut self, sample: f64, alpha: f64) {
         let clamped = sample.clamp(0.0, 1.0);
+        let alpha = alpha.clamp(0.0, 1.0);
         if !self.initialized {
             self.value = clamped;
             self.initialized = true;
             return;
         }
-        self.value = ROUTING_EMA_ALPHA.mul_add(clamped, (1.0 - ROUTING_EMA_ALPHA) * self.value);
+        self.value = alpha.mul_add(clamped, (1.0 - alpha) * self.value);
     }
 
     #[must_use]
@@ -257,31 +257,31 @@ impl BucketStats {
         self.witness_rate_ema.value_or(0.0)
     }
 
-    fn record_pull(&mut self, improved: bool) {
+    fn record_pull(&mut self, improved: bool, alpha: f64) {
         self.total_pulls += 1;
         if improved {
             self.recent_wins += 1;
         }
         self.recent_win_rate_ema
-            .update(if improved { 1.0 } else { 0.0 });
+            .update_with_alpha(if improved { 1.0 } else { 0.0 }, alpha);
     }
 
-    fn record_filter_result(&mut self, passed: bool) {
+    fn record_filter_result(&mut self, passed: bool, alpha: f64) {
         self.filter_checks += 1;
         if passed {
             self.filter_passes += 1;
         }
         self.filter_pass_rate_ema
-            .update(if passed { 1.0 } else { 0.0 });
+            .update_with_alpha(if passed { 1.0 } else { 0.0 }, alpha);
     }
 
-    fn record_witness(&mut self, positive: bool) {
+    fn record_witness(&mut self, positive: bool, alpha: f64) {
         self.witness_total += 1;
         if positive {
             self.witness_positive += 1;
         }
         self.witness_rate_ema
-            .update(if positive { 1.0 } else { 0.0 });
+            .update_with_alpha(if positive { 1.0 } else { 0.0 }, alpha);
     }
 
     #[must_use]
@@ -637,23 +637,23 @@ impl BucketedFrontier {
     }
 
     /// Record the outcome of a pull for a source bucket.
-    pub fn record_pull_result(&mut self, bucket_idx: usize, improved: bool) {
+    pub fn record_pull_result(&mut self, bucket_idx: usize, improved: bool, alpha: f64) {
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-            bucket.stats.record_pull(improved);
+            bucket.stats.record_pull(improved, alpha);
         }
     }
 
     /// Record whether a source bucket's candidate survived routing/filter checks.
-    pub fn record_filter_result(&mut self, bucket_idx: usize, passed: bool) {
+    pub fn record_filter_result(&mut self, bucket_idx: usize, passed: bool, alpha: f64) {
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-            bucket.stats.record_filter_result(passed);
+            bucket.stats.record_filter_result(passed, alpha);
         }
     }
 
     /// Record a probabilistic witness signal for a source bucket.
-    pub fn record_witness(&mut self, bucket_idx: usize, positive: bool) {
+    pub fn record_witness(&mut self, bucket_idx: usize, positive: bool, alpha: f64) {
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-            bucket.stats.record_witness(positive);
+            bucket.stats.record_witness(positive, alpha);
         }
     }
 
@@ -1808,20 +1808,37 @@ mod tests {
         frontier.push_with_rank_and_quality(make_node(1), 0.1, 0.6, FrontierQuality::Alpha);
         frontier.push_with_rank_and_quality(make_node(2), 0.9, 0.7, FrontierQuality::Alpha);
 
-        frontier.record_filter_result(1, true);
-        frontier.record_filter_result(1, true);
-        frontier.record_witness(1, true);
-        frontier.record_witness(1, true);
-        frontier.record_pull_result(1, true);
-        frontier.record_pull_result(1, true);
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
 
-        frontier.record_filter_result(0, false);
-        frontier.record_witness(0, false);
-        frontier.record_pull_result(0, false);
+        frontier.record_filter_result(0, false, 0.25);
+        frontier.record_witness(0, false, 0.25);
+        frontier.record_pull_result(0, false, 0.25);
 
         let pulled = frontier.pull_small_statistical(1, RoutingGatePriors { confidence: 1.0 });
         assert_eq!(pulled.len(), 1);
         assert_eq!(pulled[0].node, make_node(1));
+    }
+
+    #[test]
+    fn ema_stat_reacts_more_with_higher_alpha() {
+        let mut slow = EmaStat::default();
+        let mut fast = EmaStat::default();
+
+        slow.update_with_alpha(0.0, 0.1);
+        fast.update_with_alpha(0.0, 0.1);
+
+        slow.update_with_alpha(1.0, 0.1);
+        fast.update_with_alpha(1.0, 0.5);
+
+        assert!(
+            fast.value_or(0.0) > slow.value_or(0.0),
+            "higher alpha should react more strongly to new evidence"
+        );
     }
 
     // P05.M2.06 — accessors
