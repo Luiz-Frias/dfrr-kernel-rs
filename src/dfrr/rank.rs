@@ -248,7 +248,12 @@ impl<'de> Deserialize<'de> for RankIndex {
         }
 
         // Rebuild transport tables if absent (backward compat with old snapshots).
-        if raw.cluster_transport.len() != raw.clusters.len() {
+        if raw.cluster_transport.len() == raw.clusters.len() {
+            for table in raw.cluster_transport.values_mut() {
+                let resolution = resolution_for_entry_count(table.entries.len());
+                smooth_transport_entries(&mut table.entries, resolution);
+            }
+        } else {
             raw.cluster_transport = build_cluster_transport(
                 &raw.clusters,
                 &raw.global_cdf,
@@ -318,6 +323,15 @@ struct QuantileMapEntry {
     cluster_quantile: f32,
     /// Corresponding global quantile in `[0.0, 1.0]`.
     global_quantile: f32,
+    /// Gaussian-smoothed global quantile used for transport-regularized lookup.
+    #[serde(default)]
+    smoothed_global_quantile: f32,
+    /// Signed residual between exact OT and smoothed transport.
+    ///
+    /// Negative values mean the exact OT map is more optimistic (lower/better)
+    /// than the smoothed transport surface at this quantile.
+    #[serde(default)]
+    witness_residual: f32,
 }
 
 /// Pre-computed optimal transport map from cluster-local to global percentile space.
@@ -376,6 +390,68 @@ impl QuantileTransportTable {
         result.clamp(0.0, 1.0)
     }
 
+    /// Normalize a cluster-local rank using the smoothed transport surface.
+    #[must_use]
+    pub fn normalize_smoothed(&self, raw_rank: f32) -> f32 {
+        if self.entries.is_empty() {
+            return raw_rank;
+        }
+        let clamped = raw_rank.clamp(0.0, 1.0);
+        let pos = self
+            .entries
+            .partition_point(|e| e.cluster_quantile < clamped);
+        if pos == 0 {
+            return self
+                .entries
+                .first()
+                .map_or(clamped, |e| e.smoothed_global_quantile);
+        }
+        let Some(hi) = self.entries.get(pos) else {
+            return self
+                .entries
+                .last()
+                .map_or(clamped, |e| e.smoothed_global_quantile);
+        };
+        let Some(lo) = self.entries.get(pos - 1) else {
+            return hi.smoothed_global_quantile;
+        };
+        let span = hi.cluster_quantile - lo.cluster_quantile;
+        if span < f32::EPSILON {
+            return hi.smoothed_global_quantile;
+        }
+        let t = (clamped - lo.cluster_quantile) / span;
+        let result = lo.smoothed_global_quantile
+            + t * (hi.smoothed_global_quantile - lo.smoothed_global_quantile);
+        result.clamp(0.0, 1.0)
+    }
+
+    /// Interpolate the witness residual at a cluster-local rank.
+    #[must_use]
+    pub fn witness_residual(&self, raw_rank: f32) -> f32 {
+        if self.entries.is_empty() {
+            return 0.0;
+        }
+        let clamped = raw_rank.clamp(0.0, 1.0);
+        let pos = self
+            .entries
+            .partition_point(|e| e.cluster_quantile < clamped);
+        if pos == 0 {
+            return self.entries.first().map_or(0.0, |e| e.witness_residual);
+        }
+        let Some(hi) = self.entries.get(pos) else {
+            return self.entries.last().map_or(0.0, |e| e.witness_residual);
+        };
+        let Some(lo) = self.entries.get(pos - 1) else {
+            return hi.witness_residual;
+        };
+        let span = hi.cluster_quantile - lo.cluster_quantile;
+        if span < f32::EPSILON {
+            return hi.witness_residual;
+        }
+        let t = (clamped - lo.cluster_quantile) / span;
+        lo.witness_residual + t * (hi.witness_residual - lo.witness_residual)
+    }
+
     /// Returns `true` if the table has no entries.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -386,6 +462,62 @@ impl QuantileTransportTable {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+const fn smoothing_sigma_for_resolution(resolution: TransportResolution) -> f32 {
+    match resolution {
+        TransportResolution::Fine => 0.015,
+        TransportResolution::Balanced => 0.03,
+        TransportResolution::Coarse => 0.06,
+    }
+}
+
+const fn resolution_for_entry_count(entry_count: usize) -> TransportResolution {
+    match entry_count {
+        201 => TransportResolution::Fine,
+        51 => TransportResolution::Coarse,
+        _ => TransportResolution::Balanced,
+    }
+}
+
+fn smooth_transport_entries(entries: &mut [QuantileMapEntry], resolution: TransportResolution) {
+    if entries.is_empty() {
+        return;
+    }
+    let sigma = smoothing_sigma_for_resolution(resolution);
+    let two_sigma_sq = 2.0 * sigma * sigma;
+
+    let cluster_quantiles = entries
+        .iter()
+        .map(|entry| entry.cluster_quantile)
+        .collect::<Vec<_>>();
+    let raw_quantiles = entries
+        .iter()
+        .map(|entry| entry.global_quantile)
+        .collect::<Vec<_>>();
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        let q_i = entry.cluster_quantile;
+        let mut weighted_sum = 0.0_f32;
+        let mut total_weight = 0.0_f32;
+        for (cluster_quantile, raw) in cluster_quantiles.iter().zip(raw_quantiles.iter()) {
+            let delta = q_i - *cluster_quantile;
+            let weight = (-(delta * delta) / two_sigma_sq).exp();
+            weighted_sum += weight * *raw;
+            total_weight += weight;
+        }
+        let smoothed = if total_weight > f32::EPSILON {
+            weighted_sum / total_weight
+        } else {
+            entry.global_quantile
+        };
+        entry.smoothed_global_quantile = smoothed.clamp(0.0, 1.0);
+        entry.witness_residual = entry.global_quantile - entry.smoothed_global_quantile;
+        // preserve exact endpoints
+        if idx == 0 || idx + 1 == raw_quantiles.len() {
+            entry.smoothed_global_quantile = entry.global_quantile;
+            entry.witness_residual = 0.0;
+        }
     }
 }
 
@@ -1384,8 +1516,12 @@ fn build_cluster_transport(
             entries.push(QuantileMapEntry {
                 cluster_quantile,
                 global_quantile,
+                smoothed_global_quantile: global_quantile,
+                witness_residual: 0.0,
             });
         }
+
+        smooth_transport_entries(&mut entries, resolution);
 
         tables.insert(*cluster_id, QuantileTransportTable { entries });
     }

@@ -1046,6 +1046,8 @@ pub enum PercentileTransportMode {
     /// Map the local percentile through the cluster's transport table.
     #[default]
     TransportNormalized,
+    /// Use the Gaussian-smoothed transport surface derived from the OT table.
+    TransportSmoothed,
     /// Optimistic transport variant layered on top of cluster-percentile routing.
     OptimisticTransport,
 }
@@ -1239,6 +1241,11 @@ impl<'a> SearchRankContext<'a> {
             PercentileTransportMode::TransportNormalized => self
                 .cluster_transport
                 .map_or(local_rank, |transport| transport.normalize(local_rank)),
+            PercentileTransportMode::TransportSmoothed => {
+                self.cluster_transport.map_or(local_rank, |transport| {
+                    transport.normalize_smoothed(local_rank)
+                })
+            },
             PercentileTransportMode::OptimisticTransport => {
                 self.optimistic_transport_rank(local_rank)
             },
@@ -1246,10 +1253,16 @@ impl<'a> SearchRankContext<'a> {
     }
 
     fn optimistic_transport_rank(self, local_rank: f32) -> f32 {
-        let normalized = self
+        let smoothed = self.cluster_transport.map_or(local_rank, |transport| {
+            transport.normalize_smoothed(local_rank)
+        });
+        let witness = self
             .cluster_transport
-            .map_or(local_rank, |transport| transport.normalize(local_rank));
-        normalized.min(local_rank)
+            .map_or(0.0, |transport| transport.witness_residual(local_rank));
+        witness
+            .min(0.0)
+            .mul_add(0.5, smoothed)
+            .clamp(0.0, local_rank.min(1.0))
     }
 
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
@@ -5049,6 +5062,78 @@ mod tests {
 
         assert!(optimistic_rank_c0 <= local_rank_c0);
         assert!(optimistic_rank_c1 <= local_rank_c1);
+    }
+
+    #[test]
+    fn smoothed_transport_frontier_rank_remains_bounded_and_deterministic() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let smoothed_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportSmoothed,
+            false,
+        );
+        let smoothed_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportSmoothed,
+            false,
+        );
+
+        let rank_a = smoothed_c0.frontier_rank_true_distance(0.3).unwrap();
+        let rank_b = smoothed_c0.frontier_rank_true_distance(0.3).unwrap();
+        let rank_c = smoothed_c1.frontier_rank_true_distance(1.0).unwrap();
+
+        assert!((0.0..=1.0).contains(&rank_a));
+        assert!((0.0..=1.0).contains(&rank_c));
+        assert!((rank_a - rank_b).abs() < 1e-6);
     }
 
     #[test]
