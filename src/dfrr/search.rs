@@ -3019,9 +3019,10 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
         return Ok(());
     }
 
-    let collected = pending
+    let mut collected = pending
         .par_chunks(PARALLEL_PENDING_EVAL_CHUNK_SIZE)
-        .map(|chunk| {
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
             PARALLEL_PENDING_EVAL_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 if scratch.len() != execution.vectors.dimension() {
@@ -3031,12 +3032,13 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
                 for pending_neighbor in chunk {
                     chunk_results.push(eval_one(&mut scratch, pending_neighbor)?);
                 }
-                Ok::<Vec<EvaluatedNeighbor>, SearchError>(chunk_results)
+                Ok::<(usize, Vec<EvaluatedNeighbor>), SearchError>((chunk_idx, chunk_results))
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    collected.sort_by_key(|(chunk_idx, _)| *chunk_idx);
     evaluated.reserve(pending.len());
-    for chunk in collected {
+    for (_, chunk) in collected {
         evaluated.extend(chunk);
     }
     Ok(())
