@@ -1141,13 +1141,16 @@ impl<'a> SearchRankContext<'a> {
                 .cluster_transport
                 .map_or(local_rank, |transport| transport.normalize(local_rank)),
             PercentileTransportMode::OptimisticTransport => {
-                Self::optimistic_transport_rank(local_rank)
+                self.optimistic_transport_rank(local_rank)
             },
         }
     }
 
-    const fn optimistic_transport_rank(local_rank: f32) -> f32 {
-        local_rank
+    fn optimistic_transport_rank(self, local_rank: f32) -> f32 {
+        let normalized = self
+            .cluster_transport
+            .map_or(local_rank, |transport| transport.normalize(local_rank));
+        normalized.min(local_rank)
     }
 
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
@@ -4783,6 +4786,92 @@ mod tests {
             (transport_rank_c0 - transport_rank_c1).abs() > 1e-6,
             "transport normalization should distinguish equal local ranks across different cluster shapes"
         );
+    }
+
+    #[test]
+    fn optimistic_transport_frontier_rank_is_never_worse_than_local() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let local_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let optimistic_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::OptimisticTransport,
+            false,
+        );
+        let local_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let optimistic_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::OptimisticTransport,
+            false,
+        );
+
+        let local_rank_c0 = local_c0.frontier_rank_true_distance(0.3).unwrap();
+        let optimistic_rank_c0 = optimistic_c0.frontier_rank_true_distance(0.3).unwrap();
+        let local_rank_c1 = local_c1.frontier_rank_true_distance(1.0).unwrap();
+        let optimistic_rank_c1 = optimistic_c1.frontier_rank_true_distance(1.0).unwrap();
+
+        assert!(optimistic_rank_c0 <= local_rank_c0);
+        assert!(optimistic_rank_c1 <= local_rank_c1);
     }
 
     #[test]
