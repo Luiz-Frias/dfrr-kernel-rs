@@ -1137,11 +1137,17 @@ impl<'a> SearchRankContext<'a> {
     fn calibrate_cluster_percentile(self, local_rank: f32) -> f32 {
         match self.percentile_transport_mode {
             PercentileTransportMode::LocalPercentile => local_rank,
-            PercentileTransportMode::TransportNormalized
-            | PercentileTransportMode::OptimisticTransport => {
-                self.cluster_transport.map_or(local_rank, |_| local_rank)
+            PercentileTransportMode::TransportNormalized => self
+                .cluster_transport
+                .map_or(local_rank, |transport| transport.normalize(local_rank)),
+            PercentileTransportMode::OptimisticTransport => {
+                Self::optimistic_transport_rank(local_rank)
             },
         }
+    }
+
+    const fn optimistic_transport_rank(local_rank: f32) -> f32 {
+        local_rank
     }
 
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
@@ -4686,6 +4692,96 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
                 .max_weighted,
             Some(1.0)
+        );
+    }
+
+    #[test]
+    fn transport_normalized_frontier_rank_distinguishes_cluster_shapes() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let local_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let local_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let transport_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportNormalized,
+            false,
+        );
+        let transport_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportNormalized,
+            false,
+        );
+
+        let local_rank_c0 = local_c0.frontier_rank_true_distance(0.3).unwrap();
+        let local_rank_c1 = local_c1.frontier_rank_true_distance(1.0).unwrap();
+        let transport_rank_c0 = transport_c0.frontier_rank_true_distance(0.3).unwrap();
+        let transport_rank_c1 = transport_c1.frontier_rank_true_distance(1.0).unwrap();
+
+        assert!((local_rank_c0 - 0.5).abs() < 1e-6);
+        assert!((local_rank_c1 - 0.5).abs() < 1e-6);
+        assert!(
+            (transport_rank_c0 - transport_rank_c1).abs() > 1e-6,
+            "transport normalization should distinguish equal local ranks across different cluster shapes"
         );
     }
 
