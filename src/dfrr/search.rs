@@ -781,10 +781,38 @@ enum EvaluatedNeighbor {
     },
 }
 
+#[derive(Debug)]
+struct CollectedPendingBatch {
+    source_bucket_idx: usize,
+    pending: Vec<PendingNeighbor>,
+    filter_passes: usize,
+    filter_failures: usize,
+    witness_positive: usize,
+    witness_negative: usize,
+    cone_pruned: usize,
+    cluster_routing_pruned: usize,
+    landmark_pruned: usize,
+}
+
+enum CandidateCollectionAction {
+    VisitedSkip,
+    FilterRejected(FilterRejected),
+    Accepted(PendingNeighbor),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FilterRejected {
+    Cone,
+    Allowlist,
+    Bq1 { witness_positive: Option<bool> },
+    Landmark { witness_positive: Option<bool> },
+}
+
 // Small pending batches are cheaper to evaluate serially than to hand to Rayon.
 // Keep the parallel path for heavier fan-out where the scheduling cost is amortized.
 const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 128;
 const PARALLEL_PENDING_EVAL_CHUNK_SIZE: usize = 64;
+const STATISTICAL_MULTIBUCKET_FANOUT: usize = 2;
 
 thread_local! {
     static PARALLEL_PENDING_EVAL_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
@@ -3031,15 +3059,8 @@ fn expand_level<V: VectorStore + Sync>(
             refined = true;
         }
 
-        let batch = match config.frontier.pull_policy {
-            PullPolicy::StatisticalGate if statistical_gate_ready(frontier, config, state) => {
-                frontier.pull_small_statistical(
-                    config.frontier.pull_size,
-                    state.global_routing_stats.priors(),
-                )
-            },
-            _ => frontier.pull_small(config.frontier.pull_size),
-        };
+        let (multi_bucket_batches, batch) =
+            pull_expansion_batches(frontier, config, state.global_routing_stats.priors(), state);
         if batch.is_empty() {
             break;
         }
@@ -3065,47 +3086,44 @@ fn expand_level<V: VectorStore + Sync>(
         // only. Score them now with true cosine before expanding neighbors.
         // In Immediate mode, this block is skipped — scoring already
         // happened at push time in admit_neighbor_pq_immediate.
-        if execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred {
-            for entry in &batch {
-                let true_dist = cosine_distance(
-                    execution.query,
-                    entry.node,
-                    execution.vectors,
-                    &mut state.workspace.scratch,
-                )?;
-                state.metrics.deferred_scores += 1;
-                state.metrics.expansions += 1;
-                state.best_results.insert(entry.node, true_dist);
-            }
-
-            let threshold_after = state.best_results.admission_threshold();
-
-            // Cache angular threshold for landmark LB comparison. Updated once
-            // per pull batch — avoids per-candidate acos() in is_provably_worse().
-            state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
-        }
+        prime_deferred_batch(&batch, execution, config, state)?;
 
         let threshold_before_expand = state.best_results.admission_threshold();
-        expand_batch_neighbors(
-            frontier,
-            layer,
-            execution,
-            level,
-            &batch,
-            rank_context,
-            config,
-            config.pq_scoring_mode,
-            state,
-        )?;
+        if multi_bucket_batches.len() > 1 {
+            expand_bucket_batches(
+                frontier,
+                layer,
+                execution,
+                level,
+                &multi_bucket_batches,
+                rank_context,
+                config,
+                config.pq_scoring_mode,
+                state,
+            )?;
+        } else {
+            expand_batch_neighbors(
+                frontier,
+                layer,
+                execution,
+                level,
+                &batch,
+                rank_context,
+                config,
+                config.pq_scoring_mode,
+                state,
+            )?;
+        }
         let threshold_after_expand = state.best_results.admission_threshold();
         let improved = threshold_improved(threshold_before_expand, threshold_after_expand);
-        let mut source_buckets = BTreeSet::new();
-        for entry in &batch {
-            source_buckets.insert(frontier.rank_to_bucket_idx(entry.rank));
-        }
-        for bucket_idx in source_buckets {
-            state.record_pull_result(frontier, config, bucket_idx, improved);
-        }
+        record_iteration_pull_results(
+            frontier,
+            config,
+            state,
+            &multi_bucket_batches,
+            &batch,
+            improved,
+        );
 
         if frontier.too_big() {
             frontier.median_split();
@@ -3132,6 +3150,85 @@ fn expand_level<V: VectorStore + Sync>(
     )?;
 
     Ok(())
+}
+
+fn pull_expansion_batches(
+    frontier: &mut BucketedFrontier,
+    config: &DfrrLoopConfig,
+    priors: RoutingGatePriors,
+    state: &SearchState,
+) -> (
+    Vec<crate::dfrr::frontier::BucketPullBatch>,
+    Vec<FrontierEntry>,
+) {
+    let multi_bucket_batches = match config.frontier.pull_policy {
+        PullPolicy::StatisticalGate if statistical_gate_ready(frontier, config, state) => frontier
+            .pull_small_statistical_bands(
+                config.frontier.pull_size,
+                STATISTICAL_MULTIBUCKET_FANOUT,
+                priors,
+            ),
+        _ => Vec::new(),
+    };
+    let batch = if multi_bucket_batches.is_empty() {
+        frontier.pull_small_rank_merge(config.frontier.pull_size)
+    } else {
+        multi_bucket_batches
+            .iter()
+            .flat_map(|bucket_batch| bucket_batch.entries.iter().copied())
+            .collect()
+    };
+    (multi_bucket_batches, batch)
+}
+
+fn prime_deferred_batch<V: VectorStore + Sync>(
+    batch: &[FrontierEntry],
+    execution: SearchExecutionContext<'_, V>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    if !(execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred) {
+        return Ok(());
+    }
+
+    for entry in batch {
+        let true_dist = cosine_distance(
+            execution.query,
+            entry.node,
+            execution.vectors,
+            &mut state.workspace.scratch,
+        )?;
+        state.metrics.deferred_scores += 1;
+        state.metrics.expansions += 1;
+        state.best_results.insert(entry.node, true_dist);
+    }
+
+    let threshold_after = state.best_results.admission_threshold();
+    state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
+    Ok(())
+}
+
+fn record_iteration_pull_results(
+    frontier: &mut BucketedFrontier,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+    multi_bucket_batches: &[crate::dfrr::frontier::BucketPullBatch],
+    batch: &[FrontierEntry],
+    improved: bool,
+) {
+    let mut source_buckets = BTreeSet::new();
+    if multi_bucket_batches.is_empty() {
+        for entry in batch {
+            source_buckets.insert(frontier.rank_to_bucket_idx(entry.rank));
+        }
+    } else {
+        for bucket_batch in multi_bucket_batches {
+            source_buckets.insert(bucket_batch.bucket_idx);
+        }
+    }
+    for bucket_idx in source_buckets {
+        state.record_pull_result(frontier, config, bucket_idx, improved);
+    }
 }
 
 fn expand_batch_neighbors<V: VectorStore + Sync>(
@@ -3170,6 +3267,77 @@ fn expand_batch_neighbors<V: VectorStore + Sync>(
     evaluated.clear();
     state.workspace.pending_neighbors = pending;
     state.workspace.evaluated_neighbors = evaluated;
+
+    Ok(())
+}
+
+fn expand_bucket_batches<V: VectorStore + Sync>(
+    frontier: &mut BucketedFrontier,
+    layer: &LevelGraph,
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    bucket_batches: &[crate::dfrr::frontier::BucketPullBatch],
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    let mut collected_batches = Vec::with_capacity(bucket_batches.len());
+    for bucket_batch in bucket_batches {
+        let mut pending = Vec::new();
+        let mut neighbor_buf = std::mem::take(&mut state.workspace.neighbor_buf);
+        let collected = collect_pending_neighbors_for_bucket_batch(
+            layer,
+            frontier,
+            execution,
+            level,
+            bucket_batch.bucket_idx,
+            &bucket_batch.entries,
+            config,
+            pq_scoring_mode,
+            state,
+            &mut neighbor_buf,
+            &mut pending,
+        )?;
+        state.workspace.neighbor_buf = neighbor_buf;
+        collected_batches.push(collected);
+    }
+
+    let evaluated_batches = collected_batches
+        .into_par_iter()
+        .map(|collected| {
+            let mut evaluated = Vec::new();
+            evaluate_pending_neighbors(
+                execution,
+                state.workspace.pq_table.as_ref(),
+                pq_scoring_mode,
+                &collected.pending,
+                &mut evaluated,
+            )?;
+            Ok::<_, SearchError>((collected, evaluated))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (collected, evaluated) in evaluated_batches {
+        state.metrics.cone_pruned += collected.cone_pruned;
+        state.metrics.cluster_routing_pruned += collected.cluster_routing_pruned;
+        state.metrics.landmark_pruned += collected.landmark_pruned;
+
+        for _ in 0..collected.witness_positive {
+            state.record_witness(frontier, config, collected.source_bucket_idx, true);
+        }
+        for _ in 0..collected.witness_negative {
+            state.record_witness(frontier, config, collected.source_bucket_idx, false);
+        }
+        for _ in 0..collected.filter_failures {
+            state.record_filter_result(frontier, config, collected.source_bucket_idx, false);
+        }
+        for _ in 0..collected.filter_passes {
+            state.record_filter_result(frontier, config, collected.source_bucket_idx, true);
+        }
+
+        apply_evaluated_neighbors(frontier, rank_context, config, state, &evaluated)?;
+    }
 
     Ok(())
 }
@@ -3301,6 +3469,205 @@ fn collect_pending_neighbors<V: VectorStore>(
     }
 
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bucket-batch collection mirrors the single-batch path for now"
+)]
+fn collect_pending_neighbors_for_bucket_batch<V: VectorStore>(
+    layer: &LevelGraph,
+    frontier: &BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    source_bucket_idx: usize,
+    batch: &[FrontierEntry],
+    _config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
+    state: &mut SearchState,
+    neighbor_buf: &mut Vec<NodeId>,
+    pending: &mut Vec<PendingNeighbor>,
+) -> Result<CollectedPendingBatch, SearchError> {
+    use crate::dfrr::prefetch::PREFETCH_AHEAD;
+
+    let mut collected = CollectedPendingBatch {
+        source_bucket_idx,
+        pending: Vec::new(),
+        filter_passes: 0,
+        filter_failures: 0,
+        witness_positive: 0,
+        witness_negative: 0,
+        cone_pruned: 0,
+        cluster_routing_pruned: 0,
+        landmark_pruned: 0,
+    };
+
+    pending.clear();
+    for entry in batch {
+        debug_assert_eq!(frontier.rank_to_bucket_idx(entry.rank), source_bucket_idx);
+        layer.active_neighbors_into(entry.node, neighbor_buf)?;
+        let neighbors = std::mem::take(neighbor_buf);
+        for (i, neighbor) in neighbors.iter().copied().enumerate() {
+            if let Some(&future_neighbor) = neighbors.get(i + PREFETCH_AHEAD) {
+                execution.vectors.prefetch_node(future_neighbor);
+                if let Some(pq) = execution.pq_bound {
+                    pq.prefetch_code(future_neighbor);
+                }
+            }
+
+            match classify_bucket_candidate(
+                execution,
+                level,
+                entry.node,
+                neighbor,
+                pq_scoring_mode,
+                state,
+            )? {
+                CandidateCollectionAction::VisitedSkip => {},
+                CandidateCollectionAction::FilterRejected(rejected) => match rejected {
+                    FilterRejected::Cone => {
+                        collected.cone_pruned += 1;
+                        collected.filter_failures += 1;
+                    },
+                    FilterRejected::Allowlist => {
+                        collected.cluster_routing_pruned += 1;
+                        collected.filter_failures += 1;
+                    },
+                    FilterRejected::Bq1 { witness_positive } => {
+                        if let Some(witness_positive) = witness_positive {
+                            if witness_positive {
+                                collected.witness_positive += 1;
+                            } else {
+                                collected.witness_negative += 1;
+                            }
+                        }
+                        collected.filter_failures += 1;
+                    },
+                    FilterRejected::Landmark { witness_positive } => {
+                        if let Some(witness_positive) = witness_positive {
+                            if witness_positive {
+                                collected.witness_positive += 1;
+                            } else {
+                                collected.witness_negative += 1;
+                            }
+                        }
+                        collected.landmark_pruned += 1;
+                        collected.filter_failures += 1;
+                    },
+                },
+                CandidateCollectionAction::Accepted(pending_neighbor) => {
+                    if let Some(witness_positive) = bq1_witness_signal(
+                        pending_neighbor.bq1_hamming,
+                        pending_neighbor.bq1_decision,
+                        state,
+                    ) {
+                        if witness_positive {
+                            collected.witness_positive += 1;
+                        } else {
+                            collected.witness_negative += 1;
+                        }
+                    }
+                    collected.filter_passes += 1;
+                    pending.push(pending_neighbor);
+                },
+            }
+        }
+        *neighbor_buf = neighbors;
+        neighbor_buf.clear();
+    }
+
+    collected.pending = std::mem::take(pending);
+    Ok(collected)
+}
+
+fn classify_bucket_candidate<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    source: NodeId,
+    neighbor: NodeId,
+    pq_scoring_mode: PqScoringMode,
+    state: &mut SearchState,
+) -> Result<CandidateCollectionAction, SearchError> {
+    let neighbor_idx = neighbor.try_to_usize().map_err(GraphError::from)?;
+    if state.visited.test_and_set(neighbor_idx) {
+        trace!(
+            phase = "candidate",
+            level,
+            source = source.as_u32(),
+            node = neighbor.as_u32(),
+            decision = "visited_skip",
+            "dfrr skipped already-visited candidate"
+        );
+        return Ok(CandidateCollectionAction::VisitedSkip);
+    }
+
+    match cluster_routing_decision(
+        neighbor,
+        execution.node_cluster_map,
+        &state.cone_mask,
+        state.cluster_routing_allowlist.as_ref(),
+    ) {
+        ClusterRoutingDecision::Admitted(_) => {},
+        ClusterRoutingDecision::RejectedByCone => {
+            return Ok(CandidateCollectionAction::FilterRejected(
+                FilterRejected::Cone,
+            ));
+        },
+        ClusterRoutingDecision::RejectedByAllowlist => {
+            return Ok(CandidateCollectionAction::FilterRejected(
+                FilterRejected::Allowlist,
+            ));
+        },
+    }
+
+    let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
+    let bq1_decision = apply_bq1_decision(bq1_hamming, state);
+    let witness_positive = bq1_witness_signal(bq1_hamming, bq1_decision, state);
+    if bq1_decision == Bq1Decision::Skipped {
+        trace!(
+            phase = "candidate",
+            level,
+            source = source.as_u32(),
+            node = neighbor.as_u32(),
+            hamming = bq1_hamming.map_or(0, |distance| distance.raw),
+            decision = "bq1_skip",
+            "dfrr skipped candidate via bq1"
+        );
+        return Ok(CandidateCollectionAction::FilterRejected(
+            FilterRejected::Bq1 { witness_positive },
+        ));
+    }
+
+    if execution.pq_active()
+        && pq_scoring_mode == PqScoringMode::Deferred
+        && state.landmark_use.uses_candidate_lower_bound()
+        && let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
+            execution.landmark_index,
+            &state.query_landmark_distances,
+            state.cached_angular_threshold,
+        )
+        && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
+    {
+        trace!(
+            phase = "candidate",
+            level,
+            source = source.as_u32(),
+            node = neighbor.as_u32(),
+            decision = "landmark_prune",
+            "dfrr pruned candidate via landmark triangle inequality"
+        );
+        return Ok(CandidateCollectionAction::FilterRejected(
+            FilterRejected::Landmark { witness_positive },
+        ));
+    }
+
+    Ok(CandidateCollectionAction::Accepted(PendingNeighbor {
+        node: neighbor,
+        source,
+        level,
+        bq1_hamming,
+        bq1_decision,
+    }))
 }
 
 fn evaluate_pending_neighbors<V: VectorStore + Sync>(
