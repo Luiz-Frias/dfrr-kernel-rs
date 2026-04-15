@@ -476,6 +476,8 @@ pub struct DfrrSearchMetrics {
     /// Number of candidates skipped by PQ upper bound pre-filter
     /// (`pq_dist > admission_threshold`).
     pub pq_ub_skipped: usize,
+    /// Number of candidates skipped by exact PQ lower-bound pruning.
+    pub pq_exact_lb_skipped: usize,
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
@@ -2213,6 +2215,7 @@ pub fn dfrr_search(
         dfrr.hamming_skipped = tracing::field::Empty,
         dfrr.pq_ub_evaluated = tracing::field::Empty,
         dfrr.pq_ub_skipped = tracing::field::Empty,
+        dfrr.pq_exact_lb_skipped = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
         dfrr.cone_pruned = tracing::field::Empty,
         dfrr.landmark_pruned = tracing::field::Empty,
@@ -2274,6 +2277,10 @@ pub fn dfrr_search_with_strategy(
     span.record("dfrr.hamming_skipped", result.metrics.hamming_skipped);
     span.record("dfrr.pq_ub_evaluated", result.metrics.pq_ub_evaluated);
     span.record("dfrr.pq_ub_skipped", result.metrics.pq_ub_skipped);
+    span.record(
+        "dfrr.pq_exact_lb_skipped",
+        result.metrics.pq_exact_lb_skipped,
+    );
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
     span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
     span.record("dfrr.landmark_pruned", result.metrics.landmark_pruned);
@@ -3947,6 +3954,26 @@ fn apply_evaluated_neighbor_pq_deferred(
     pq_dist: f32,
 ) -> Result<(), SearchError> {
     state.metrics.pq_ub_evaluated += 1;
+    if let (Some(threshold), Some(pq)) =
+        (state.best_results.admission_threshold(), execution.pq_bound)
+        && let Some(lower_bound) =
+            pq.certified_cosine_distance_lower_bound_from_approx_distance(pending.node, pq_dist)
+        && lower_bound >= threshold
+    {
+        state.metrics.pq_exact_lb_skipped += 1;
+        trace!(
+            phase = "candidate",
+            level = pending.level,
+            source = pending.source.as_u32(),
+            node = pending.node.as_u32(),
+            pq_dist,
+            pq_lower_bound = lower_bound,
+            threshold_distance = threshold,
+            decision = "pq_exact_lb_skip",
+            "dfrr skipped candidate via exact PQ lower bound"
+        );
+        return Ok(());
+    }
     let base_rank = rank_context.frontier_rank(pq_dist)?;
     let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
     let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
@@ -6296,6 +6323,91 @@ mod tests {
         assert_eq!(
             result.metrics.deferred_scores, 0,
             "no deferred scoring when PQ is absent"
+        );
+    }
+
+    #[test]
+    fn pq_deferred_exact_lower_bound_skip_is_applied_before_frontier_insert() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+        let query_context = QueryContext::new(&query).unwrap_or_else(|e| panic!("query: {e}"));
+        let execution = SearchExecutionContext::new(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            rank_index.node_cluster_map(),
+            query_context,
+        );
+
+        let cdf_handle = rank_index
+            .cluster_cdf(c0)
+            .unwrap_or_else(|e| panic!("cdf: {e}"));
+        let rank_context = SearchRankContext::new(
+            cdf_handle,
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::RawDistance,
+            PercentileTransportMode::OptimisticTransport,
+            execution.pq_active(),
+        );
+
+        let config = DfrrLoopConfig {
+            pq_scoring_mode: PqScoringMode::Deferred,
+            ..DfrrLoopConfig::default()
+        };
+        let mut frontier =
+            BucketedFrontier::new(config.frontier).unwrap_or_else(|e| panic!("frontier: {e}"));
+        let mut state = SearchState {
+            visited: BitVec::new(vectors.len()),
+            best_results: BestCandidates::new(1),
+            metrics: DfrrSearchMetrics::default(),
+            bq1_policy: Bq1Policy::Disabled,
+            workspace: SearchWorkspace::new(&graph, &vectors, Some(&pq_bound)),
+            cone_gate: None,
+            cone_mask: ConeMask::admit_all(),
+            min_cone_admitted: 1,
+            landmark_use: LandmarkUsePolicy::CandidateLowerBound,
+            cluster_routing_allowlist: None,
+            cluster_routing_plan: None,
+            query_landmark_distances: Some(landmark_index.query_distances(&query)),
+            cached_angular_threshold: Some(0.0),
+            global_routing_stats: GlobalRoutingStats::default(),
+        };
+        state
+            .best_results
+            .insert(NodeId::try_from_usize(0).expect("node"), 0.0);
+
+        let pending = PendingNeighbor {
+            node: NodeId::try_from_usize(1).expect("node"),
+            source: NodeId::try_from_usize(0).expect("node"),
+            level: 0,
+            bq1_hamming: None,
+            bq1_decision: Bq1Decision::Disabled,
+        };
+        let mut pq_table =
+            PQDistanceTable::with_capacity(pq_bound.n_sub(), pq_bound.codebook().n_centroids());
+        pq_bound
+            .fill_query_table(&mut pq_table, &query)
+            .unwrap_or_else(|e| panic!("pq table: {e}"));
+        let pq_dist = pq_bound.approximate_distance(&pq_table, pending.node);
+
+        apply_evaluated_neighbor_pq_deferred(
+            execution,
+            &mut frontier,
+            rank_context,
+            &config,
+            &mut state,
+            pending,
+            pq_dist,
+        )
+        .unwrap_or_else(|e| panic!("deferred apply: {e}"));
+
+        assert_eq!(state.metrics.pq_ub_evaluated, 1);
+        assert_eq!(state.metrics.pq_exact_lb_skipped, 1);
+        assert!(
+            frontier.is_empty(),
+            "skipped candidates must not enter the frontier"
         );
     }
 

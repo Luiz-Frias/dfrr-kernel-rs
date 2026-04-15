@@ -1403,6 +1403,7 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("conePruned".into(), m.cone_pruned as f64);
     map.insert("coneSelectivity".into(), f64::from(m.cone_selectivity));
     map.insert("landmarkPruned".into(), m.landmark_pruned as f64);
+    map.insert("pqExactLbSkipped".into(), m.pq_exact_lb_skipped as f64);
     map.insert(
         "landmarkBucketPruned".into(),
         m.landmark_bucket_pruned as f64,

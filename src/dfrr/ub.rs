@@ -308,14 +308,8 @@ impl PQBound {
         table: &PQDistanceTable,
         node: NodeId,
     ) -> Option<f32> {
-        let residual = self.residual_norm(node)?;
         let approx_sq_l2 = self.approximate_distance(table, node);
-        if !approx_sq_l2.is_finite() {
-            return None;
-        }
-        let approx_l2 = approx_sq_l2.sqrt();
-        let lower_l2 = (approx_l2 - residual).max(0.0);
-        Some(0.5 * lower_l2 * lower_l2)
+        self.certified_cosine_distance_lower_bound_from_approx_distance(node, approx_sq_l2)
     }
 
     /// Certified upper bound on the true cosine similarity for a node.
@@ -332,7 +326,37 @@ impl PQBound {
         table: &PQDistanceTable,
         node: NodeId,
     ) -> Option<f32> {
-        self.certified_cosine_distance_lower_bound(table, node)
+        let approx_sq_l2 = self.approximate_distance(table, node);
+        self.certified_similarity_upper_bound_from_approx_distance(node, approx_sq_l2)
+    }
+
+    /// Certified lower bound on true cosine distance from a precomputed ADC score.
+    ///
+    /// This avoids re-looking up the ADC table when the approximate PQ score has
+    /// already been computed in the search loop.
+    #[must_use]
+    pub fn certified_cosine_distance_lower_bound_from_approx_distance(
+        &self,
+        node: NodeId,
+        approx_sq_l2: f32,
+    ) -> Option<f32> {
+        let residual = self.residual_norm(node)?;
+        if !approx_sq_l2.is_finite() {
+            return None;
+        }
+        let approx_l2 = approx_sq_l2.sqrt();
+        let lower_l2 = (approx_l2 - residual).max(0.0);
+        Some(0.5 * lower_l2 * lower_l2)
+    }
+
+    /// Certified upper bound on true cosine similarity from a precomputed ADC score.
+    #[must_use]
+    pub fn certified_similarity_upper_bound_from_approx_distance(
+        &self,
+        node: NodeId,
+        approx_sq_l2: f32,
+    ) -> Option<f32> {
+        self.certified_cosine_distance_lower_bound_from_approx_distance(node, approx_sq_l2)
             .map(|lower_bound| (1.0 - lower_bound).clamp(-1.0, 1.0))
     }
 
