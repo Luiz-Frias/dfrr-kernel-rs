@@ -642,6 +642,9 @@ const NODE_MAPPING_FILE_NAME: &str = "node_to_id.json";
 /// Binary file for PQ codes (raw u8 centroid indices).
 const PQ_CODES_FILE_NAME: &str = "pq_codes.bin";
 
+/// Binary file for PQ residual norms (LE f32).
+const PQ_RESIDUALS_FILE_NAME: &str = "pq_residuals.bin";
+
 /// JSON file for the PQ codebook (trained centroids).
 const PQ_CODEBOOK_FILE_NAME: &str = "pq_codebook.json";
 
@@ -708,6 +711,9 @@ pub(crate) struct DfrrStateMetadata {
     /// CRC32 of `pq_codebook.json` (`None` when PQ bound was not active).
     #[serde(default)]
     pub pq_codebook_crc32: Option<u32>,
+    /// CRC32 of `pq_residuals.bin` (`None` when PQ residual metadata was not active).
+    #[serde(default)]
+    pub pq_residuals_crc32: Option<u32>,
     /// Number of PQ sub-vectors (needed for `PQBound` reconstruction).
     #[serde(default)]
     pub pq_n_sub: Option<u32>,
@@ -757,6 +763,7 @@ struct DfrrStatePaths {
     rank_index: PathBuf,
     node_mapping: PathBuf,
     pq_codes: PathBuf,
+    pq_residuals: PathBuf,
     pq_codebook: PathBuf,
     landmark_distances: PathBuf,
     landmark_vectors: PathBuf,
@@ -774,6 +781,7 @@ impl DfrrStatePaths {
             rank_index: root.join(RANK_INDEX_FILE_NAME),
             node_mapping: root.join(NODE_MAPPING_FILE_NAME),
             pq_codes: root.join(PQ_CODES_FILE_NAME),
+            pq_residuals: root.join(PQ_RESIDUALS_FILE_NAME),
             pq_codebook: root.join(PQ_CODEBOOK_FILE_NAME),
             landmark_distances: root.join(LANDMARK_DISTANCES_FILE_NAME),
             landmark_vectors: root.join(LANDMARK_VECTORS_FILE_NAME),
@@ -894,6 +902,7 @@ pub(crate) fn write_dfrr_state(
         node_to_id_crc32: nm_crc32,
         pq_codes_crc32: pq_crcs.codes,
         pq_codebook_crc32: pq_crcs.codebook,
+        pq_residuals_crc32: pq_crcs.residuals,
         pq_n_sub: pq_crcs.n_sub,
         pq_n_vectors: pq_crcs.n_vectors,
         landmark_distances_crc32: lm_crcs.distances,
@@ -923,6 +932,7 @@ pub(crate) fn write_dfrr_state(
 struct PqCompanionCrcs {
     codes: Option<u32>,
     codebook: Option<u32>,
+    residuals: Option<u32>,
     n_sub: Option<u32>,
     n_vectors: Option<u32>,
 }
@@ -943,6 +953,7 @@ fn write_pq_bound_companion(
         return Ok(PqCompanionCrcs {
             codes: None,
             codebook: None,
+            residuals: None,
             n_sub: None,
             n_vectors: None,
         });
@@ -960,6 +971,14 @@ fn write_pq_bound_companion(
     let codebook_crc = crc32(&codebook_payload);
     write_file(&paths.pq_codebook, &codebook_payload)?;
 
+    let residuals_payload: Vec<u8> = pq
+        .residual_norms()
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let residuals_crc = crc32(&residuals_payload);
+    write_file(&paths.pq_residuals, &residuals_payload)?;
+
     let n_sub = u32::try_from(pq.n_sub()).map_err(|_| SnapshotError::InvalidManifestLayout {
         reason: "PQ n_sub overflows u32".to_string(),
     })?;
@@ -971,6 +990,7 @@ fn write_pq_bound_companion(
     Ok(PqCompanionCrcs {
         codes: Some(codes_crc),
         codebook: Some(codebook_crc),
+        residuals: Some(residuals_crc),
         n_sub: Some(n_sub),
         n_vectors: Some(n_vectors),
     })
@@ -1268,9 +1288,46 @@ fn load_pq_bound(
             source,
         })?;
 
-    let pq_bound = crate::dfrr::ub::PQBound::new(
+    let residual_norms = if let Some(residuals_crc) = meta.pq_residuals_crc32 {
+        if !paths.pq_residuals.exists() {
+            return Ok(None);
+        }
+        check_restore_cancelled(cancellation, "restore-pq-residuals")?;
+        let residual_bytes =
+            fs::read(&paths.pq_residuals).map_err(|source| SnapshotError::OpenFile {
+                path: paths.pq_residuals.clone(),
+                source,
+            })?;
+        validate_crc(&paths.pq_residuals, residuals_crc, &residual_bytes)?;
+        if residual_bytes.len() != (n_vectors as usize) * size_of::<f32>() {
+            return Err(SnapshotError::InvalidManifestLayout {
+                reason: format!(
+                    "pq residual byte length mismatch: expected {} bytes, found {}",
+                    (n_vectors as usize) * size_of::<f32>(),
+                    residual_bytes.len()
+                ),
+            });
+        }
+        residual_bytes
+            .chunks_exact(size_of::<f32>())
+            .map(|chunk| {
+                let bytes: [u8; size_of::<f32>()] =
+                    chunk
+                        .try_into()
+                        .map_err(|_| SnapshotError::InvalidManifestLayout {
+                            reason: "failed to decode pq residual bytes".to_string(),
+                        })?;
+                Ok::<f32, SnapshotError>(f32::from_le_bytes(bytes))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![0.0_f32; n_vectors as usize]
+    };
+
+    let pq_bound = crate::dfrr::ub::PQBound::new_with_residual_norms(
         std::sync::Arc::new(codebook),
         codes_bytes,
+        residual_norms,
         n_vectors as usize,
     )
     .map_err(|error| SnapshotError::InvalidManifestLayout {

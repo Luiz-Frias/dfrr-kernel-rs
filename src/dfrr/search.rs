@@ -6206,9 +6206,14 @@ mod tests {
         };
         let collector = ShadowPQCollector::build(&vectors, shadow_config)
             .unwrap_or_else(|e| panic!("shadow PQ: {e}"));
-        let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-        let pq_bound = PQBound::new(Arc::new(codebook.as_ref().clone()), codes, n_vectors)
-            .unwrap_or_else(|e| panic!("PQ bound: {e}"));
+        let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+        let pq_bound = PQBound::new_with_residual_norms(
+            Arc::new(codebook.as_ref().clone()),
+            codes,
+            residual_norms,
+            n_vectors,
+        )
+        .unwrap_or_else(|e| panic!("PQ bound: {e}"));
 
         // Build PQ CDF.
         let mut rank_index = clustered.rank_index;

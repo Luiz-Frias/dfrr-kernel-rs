@@ -177,6 +177,8 @@ pub struct PQBound {
     /// Pre-encoded PQ codes: `[n_vectors * n_sub]` flat.
     /// **Moved** from `ShadowPQCollector` — sole owner.
     codes: Vec<u8>,
+    /// Exact per-node PQ reconstruction residual norms.
+    residual_norms: Vec<f32>,
     /// Sub-vector count (cached from codebook for hot-path access).
     n_sub: usize,
     /// Number of indexed vectors.
@@ -198,6 +200,25 @@ impl PQBound {
         codes: Vec<u8>,
         n_vectors: usize,
     ) -> Result<Self, PQError> {
+        Self::new_with_residual_norms(codebook, codes, vec![0.0_f32; n_vectors], n_vectors)
+    }
+
+    /// Construct from a codebook, pre-encoded codes, and per-node residual norms.
+    ///
+    /// Residual norms must have one entry per vector and represent the exact L2
+    /// reconstruction error of that vector under the PQ codebook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PQError::CodeLengthMismatch`] if `codes.len()` does not equal
+    /// `n_vectors * codebook.n_sub()`. Returns [`PQError::InvalidConfig`] if the
+    /// residual metadata length does not match `n_vectors`.
+    pub fn new_with_residual_norms(
+        codebook: Arc<PQCodebook>,
+        codes: Vec<u8>,
+        residual_norms: Vec<f32>,
+        n_vectors: usize,
+    ) -> Result<Self, PQError> {
         let n_sub = codebook.n_sub();
         let expected_len = n_vectors.checked_mul(n_sub).ok_or(PQError::InvalidConfig {
             reason: "n_vectors * n_sub overflow",
@@ -209,10 +230,16 @@ impl PQBound {
                 found: codes.len(),
             });
         }
+        if residual_norms.len() != n_vectors {
+            return Err(PQError::InvalidConfig {
+                reason: "residual_norms length must equal n_vectors",
+            });
+        }
 
         Ok(Self {
             codebook,
             codes,
+            residual_norms,
             n_sub,
             n_vectors,
         })
@@ -247,6 +274,18 @@ impl PQBound {
     #[must_use]
     pub fn codes(&self) -> &[u8] {
         &self.codes
+    }
+
+    /// Borrow the exact per-node PQ reconstruction residual norms.
+    #[must_use]
+    pub fn residual_norms(&self) -> &[f32] {
+        &self.residual_norms
+    }
+
+    /// Residual norm for a single node, if in range.
+    #[must_use]
+    pub fn residual_norm(&self, node: NodeId) -> Option<f32> {
+        self.residual_norms.get(node.as_u32() as usize).copied()
     }
 
     /// Prefetch the PQ code bytes for a future candidate node.
@@ -345,6 +384,14 @@ mod tests {
         let bad_codes = vec![0_u8; 9 * 4]; // 9 * 4 != 10 * 4
         let err = PQBound::new(codebook, bad_codes, 10);
         assert!(matches!(err, Err(PQError::CodeLengthMismatch { .. })));
+    }
+
+    #[test]
+    fn pq_bound_residual_metadata_validates_length() {
+        let codebook = Arc::new(make_test_codebook(4, 8, 2));
+        let codes = vec![0_u8; 10 * 4];
+        let err = PQBound::new_with_residual_norms(codebook, codes, vec![0.0; 9], 10);
+        assert!(matches!(err, Err(PQError::InvalidConfig { .. })));
     }
 
     #[test]

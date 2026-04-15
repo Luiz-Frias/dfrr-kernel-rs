@@ -1655,8 +1655,14 @@ fn build_pq_bound_if_eligible(
     }
 
     // 3. Consume collector → PQBound (codes MOVED, observation buffer freed).
-    let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-    let pq_bound = crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors).map_err(|error| {
+    let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+    let pq_bound = crate::dfrr::ub::PQBound::new_with_residual_norms(
+        codebook,
+        codes,
+        residual_norms,
+        n_vectors,
+    )
+    .map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_pq_bound_build"),
             format!("PQ bound construction failed: {error}"),
