@@ -655,6 +655,7 @@ mod tests {
                 rank: 0.8,
                 raw_distance: 0.5,
                 routing_rank: 0.8,
+                candidate_lower_bound: 0.0,
                 quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
@@ -662,6 +663,7 @@ mod tests {
                 rank: 0.2,
                 raw_distance: 0.1,
                 routing_rank: 0.2,
+                candidate_lower_bound: 0.0,
                 quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
@@ -669,6 +671,7 @@ mod tests {
                 rank: 0.1,
                 raw_distance: 0.05,
                 routing_rank: 0.1,
+                candidate_lower_bound: 0.0,
                 quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
         ];
@@ -694,6 +697,7 @@ mod tests {
                 rank: 0.1,
                 raw_distance: 0.05,
                 routing_rank: 0.1,
+                candidate_lower_bound: 0.0,
                 quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
@@ -701,6 +705,7 @@ mod tests {
                 rank: 0.2,
                 raw_distance: 0.06,
                 routing_rank: 0.2,
+                candidate_lower_bound: 0.0,
                 quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
             crate::dfrr::frontier::FrontierEntry {
@@ -708,6 +713,7 @@ mod tests {
                 rank: 0.3,
                 raw_distance: 0.2,
                 routing_rank: 0.3,
+                candidate_lower_bound: 0.0,
                 quality: crate::dfrr::frontier::FrontierQuality::Unclassified,
             },
         ];
