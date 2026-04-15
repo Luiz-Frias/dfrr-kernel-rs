@@ -1918,7 +1918,7 @@ impl<'a, V: VectorStore, ClusterState: sealed_phase::ClusterState>
     }
 }
 
-impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
+impl<'a, V: VectorStore + Sync> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet> {
     /// Build a fully configured search plan.
     pub fn build(self) -> Result<DfrrSearchPlan<'a, V, ReadyToSearch>, SearchError> {
         let level_count = self.execution.graph.effective_level_count();
@@ -2016,7 +2016,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
     }
 }
 
-fn prepare_initial_pivots<V: VectorStore>(
+fn prepare_initial_pivots<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
     rank_index: &RankIndex,
     query_cluster: ClusterId,
