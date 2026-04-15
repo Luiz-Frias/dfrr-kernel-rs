@@ -689,6 +689,7 @@ fn statistical_gate_ready(
 
 impl SearchState {
     const WITNESS_RESIDUAL_ALPHA_SCALE: f64 = 0.10;
+    const IMPROVEMENT_DELTA_ALPHA_SCALE: f64 = 0.05;
 
     const fn stable_alpha(config: &DfrrLoopConfig) -> f64 {
         config.routing_stable_alpha
@@ -740,16 +741,12 @@ impl SearchState {
         frontier: &mut BucketedFrontier,
         config: &DfrrLoopConfig,
         bucket_idx: usize,
-        improved: bool,
+        signal: PullResultSignal,
     ) {
-        let alpha = if improved {
-            Self::high_info_alpha(config)
-        } else {
-            Self::stable_alpha(config)
-        };
-        frontier.record_pull_result(bucket_idx, improved, alpha);
+        let alpha = Self::alpha_from_pull_result_signal(config, signal);
+        frontier.record_pull_result(bucket_idx, signal.improved, alpha);
         self.global_routing_stats
-            .record_pull_result(improved, alpha);
+            .record_pull_result(signal.improved, alpha);
         self.metrics.global_recent_win_rate =
             unit_f64_to_f32(self.global_routing_stats.recent_win.value_or(0.0));
     }
@@ -764,6 +761,19 @@ impl SearchState {
             .record_alpha_quality(is_alpha, alpha);
         self.metrics.global_alpha_rate =
             unit_f64_to_f32(self.global_routing_stats.alpha.value_or(0.0));
+    }
+
+    fn alpha_from_pull_result_signal(config: &DfrrLoopConfig, signal: PullResultSignal) -> f64 {
+        if !signal.improved {
+            return Self::stable_alpha(config);
+        }
+        let strength = if signal.threshold_initialized {
+            1.0
+        } else {
+            (f64::from(signal.delta.max(0.0)) / Self::IMPROVEMENT_DELTA_ALPHA_SCALE).clamp(0.0, 1.0)
+        };
+        Self::stable_alpha(config)
+            + strength * (Self::high_info_alpha(config) - Self::stable_alpha(config))
     }
 }
 
@@ -809,6 +819,13 @@ struct CollectedPendingBatch {
 struct WitnessSignal {
     positive: bool,
     residual: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PullResultSignal {
+    improved: bool,
+    delta: f32,
+    threshold_initialized: bool,
 }
 
 enum CandidateCollectionAction {
@@ -3171,14 +3188,15 @@ fn expand_level<V: VectorStore + Sync>(
             )?;
         }
         let threshold_after_expand = state.best_results.admission_threshold();
-        let improved = threshold_improved(threshold_before_expand, threshold_after_expand);
+        let pull_signal =
+            threshold_improvement_signal(threshold_before_expand, threshold_after_expand);
         record_iteration_pull_results(
             frontier,
             config,
             state,
             &multi_bucket_batches,
             &batch,
-            improved,
+            pull_signal,
         );
 
         if frontier.too_big() {
@@ -3306,7 +3324,7 @@ fn record_iteration_pull_results(
     state: &mut SearchState,
     multi_bucket_batches: &[crate::dfrr::frontier::BucketPullBatch],
     batch: &[FrontierEntry],
-    improved: bool,
+    pull_signal: PullResultSignal,
 ) {
     let mut source_buckets = BTreeSet::new();
     if multi_bucket_batches.is_empty() {
@@ -3319,7 +3337,7 @@ fn record_iteration_pull_results(
         }
     }
     for bucket_idx in source_buckets {
-        state.record_pull_result(frontier, config, bucket_idx, improved);
+        state.record_pull_result(frontier, config, bucket_idx, pull_signal);
     }
 }
 
@@ -4548,11 +4566,23 @@ fn bq1_witness_signal(
     }
 }
 
-const fn threshold_improved(before: Option<f32>, after: Option<f32>) -> bool {
+const fn threshold_improvement_signal(before: Option<f32>, after: Option<f32>) -> PullResultSignal {
     match (before, after) {
-        (None, Some(_)) => true,
-        (Some(prev), Some(next)) => next < prev,
-        _ => false,
+        (None, Some(_)) => PullResultSignal {
+            improved: true,
+            delta: 0.0,
+            threshold_initialized: true,
+        },
+        (Some(prev), Some(next)) if next < prev => PullResultSignal {
+            improved: true,
+            delta: prev - next,
+            threshold_initialized: false,
+        },
+        _ => PullResultSignal {
+            improved: false,
+            delta: 0.0,
+            threshold_initialized: false,
+        },
     }
 }
 
@@ -5447,11 +5477,100 @@ mod tests {
                 residual: 0.1,
             },
         );
-        state.record_pull_result(&mut frontier, &config, 0, true);
+        state.record_pull_result(
+            &mut frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.1,
+                threshold_initialized: false,
+            },
+        );
 
         assert!(
             statistical_gate_ready(&frontier, &config, &state),
             "gate should activate once warmup and local evidence thresholds are satisfied"
+        );
+    }
+
+    #[test]
+    fn pull_result_alpha_scales_with_threshold_delta() {
+        let mut small_frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 1,
+            pull_size: 1,
+            split_threshold: 16,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        let mut large_frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 1,
+            pull_size: 1,
+            split_threshold: 16,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        small_frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        large_frontier.push_with_rank(make_node(0), 0.1, 0.1);
+
+        let config = DfrrLoopConfig {
+            routing_stable_alpha: 0.1,
+            routing_high_info_alpha: 0.5,
+            ..DfrrLoopConfig::default()
+        };
+
+        let mut small_state = make_bq1_assist_state();
+        let mut large_state = make_bq1_assist_state();
+
+        small_state.record_pull_result(
+            &mut small_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: false,
+                delta: 0.0,
+                threshold_initialized: false,
+            },
+        );
+        large_state.record_pull_result(
+            &mut large_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: false,
+                delta: 0.0,
+                threshold_initialized: false,
+            },
+        );
+
+        small_state.record_pull_result(
+            &mut small_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.005,
+                threshold_initialized: false,
+            },
+        );
+        large_state.record_pull_result(
+            &mut large_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.2,
+                threshold_initialized: false,
+            },
+        );
+
+        assert!(
+            large_state.metrics.global_recent_win_rate > small_state.metrics.global_recent_win_rate,
+            "larger admission-threshold movement should drive a stronger EMA update"
+        );
+        assert!(
+            small_state.metrics.global_recent_win_rate > 0.0,
+            "even small positive threshold movement should still register as productive"
         );
     }
 
