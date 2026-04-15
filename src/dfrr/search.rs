@@ -688,6 +688,8 @@ fn statistical_gate_ready(
 }
 
 impl SearchState {
+    const WITNESS_RESIDUAL_ALPHA_SCALE: f64 = 0.10;
+
     const fn stable_alpha(config: &DfrrLoopConfig) -> f64 {
         config.routing_stable_alpha
     }
@@ -711,20 +713,24 @@ impl SearchState {
             unit_f64_to_f32(self.global_routing_stats.filter_pass.value_or(1.0));
     }
 
+    fn alpha_from_witness_residual(config: &DfrrLoopConfig, residual: f32) -> f64 {
+        let strength =
+            (f64::from(residual.abs()) / Self::WITNESS_RESIDUAL_ALPHA_SCALE).clamp(0.0, 1.0);
+        Self::stable_alpha(config)
+            + strength * (Self::high_info_alpha(config) - Self::stable_alpha(config))
+    }
+
     fn record_witness(
         &mut self,
         frontier: &mut BucketedFrontier,
         config: &DfrrLoopConfig,
         bucket_idx: usize,
-        positive: bool,
+        signal: WitnessSignal,
     ) {
-        let alpha = if positive {
-            Self::high_info_alpha(config)
-        } else {
-            Self::stable_alpha(config)
-        };
-        frontier.record_witness(bucket_idx, positive, alpha);
-        self.global_routing_stats.record_witness(positive, alpha);
+        let alpha = Self::alpha_from_witness_residual(config, signal.residual);
+        frontier.record_witness(bucket_idx, signal.positive, alpha);
+        self.global_routing_stats
+            .record_witness(signal.positive, alpha);
         self.metrics.global_witness_rate =
             unit_f64_to_f32(self.global_routing_stats.witness.value_or(0.0));
     }
@@ -793,11 +799,16 @@ struct CollectedPendingBatch {
     pending: Vec<PendingNeighbor>,
     filter_passes: usize,
     filter_failures: usize,
-    witness_positive: usize,
-    witness_negative: usize,
+    witness_events: Vec<WitnessSignal>,
     cone_pruned: usize,
     cluster_routing_pruned: usize,
     landmark_pruned: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WitnessSignal {
+    positive: bool,
+    residual: f32,
 }
 
 enum CandidateCollectionAction {
@@ -810,8 +821,12 @@ enum CandidateCollectionAction {
 enum FilterRejected {
     Cone,
     Allowlist,
-    Bq1 { witness_positive: Option<bool> },
-    Landmark { witness_positive: Option<bool> },
+    Bq1 {
+        witness_signal: Option<WitnessSignal>,
+    },
+    Landmark {
+        witness_signal: Option<WitnessSignal>,
+    },
 }
 
 // Small pending batches are cheaper to evaluate serially than to hand to Rayon.
@@ -1047,6 +1062,18 @@ impl Bq1Policy {
         } else {
             FrontierQuality::Beta
         }
+    }
+
+    fn witness_residual(&self, hamming: Bq1Distance) -> Option<f32> {
+        let Self::Enabled(state) = self else {
+            return None;
+        };
+        let scale = state.max_weighted.or(state.base_max_weighted)?;
+        if scale <= f32::EPSILON {
+            return None;
+        }
+        let proxy_rank = (hamming.weighted / scale).clamp(0.0, 1.0);
+        Some(state.transport_table.witness_residual(proxy_rank))
     }
 
     fn record_percentile_observation(
@@ -3388,11 +3415,8 @@ fn expand_bucket_batches<V: VectorStore + Sync>(
         state.metrics.cluster_routing_pruned += collected.cluster_routing_pruned;
         state.metrics.landmark_pruned += collected.landmark_pruned;
 
-        for _ in 0..collected.witness_positive {
-            state.record_witness(frontier, config, collected.source_bucket_idx, true);
-        }
-        for _ in 0..collected.witness_negative {
-            state.record_witness(frontier, config, collected.source_bucket_idx, false);
+        for signal in collected.witness_events {
+            state.record_witness(frontier, config, collected.source_bucket_idx, signal);
         }
         for _ in 0..collected.filter_failures {
             state.record_filter_result(frontier, config, collected.source_bucket_idx, false);
@@ -3479,8 +3503,8 @@ fn collect_pending_neighbors<V: VectorStore>(
 
             let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
-            if let Some(witness_positive) = bq1_witness_signal(bq1_hamming, bq1_decision, state) {
-                state.record_witness(frontier, config, source_bucket_idx, witness_positive);
+            if let Some(signal) = bq1_witness_signal(bq1_hamming, bq1_decision, state) {
+                state.record_witness(frontier, config, source_bucket_idx, signal);
             }
             if bq1_decision == Bq1Decision::Skipped {
                 trace!(
@@ -3560,8 +3584,7 @@ fn collect_pending_neighbors_for_bucket_batch<V: VectorStore>(
         pending: Vec::new(),
         filter_passes: 0,
         filter_failures: 0,
-        witness_positive: 0,
-        witness_negative: 0,
+        witness_events: Vec::new(),
         cone_pruned: 0,
         cluster_routing_pruned: 0,
         landmark_pruned: 0,
@@ -3598,39 +3621,27 @@ fn collect_pending_neighbors_for_bucket_batch<V: VectorStore>(
                         collected.cluster_routing_pruned += 1;
                         collected.filter_failures += 1;
                     },
-                    FilterRejected::Bq1 { witness_positive } => {
-                        if let Some(witness_positive) = witness_positive {
-                            if witness_positive {
-                                collected.witness_positive += 1;
-                            } else {
-                                collected.witness_negative += 1;
-                            }
+                    FilterRejected::Bq1 { witness_signal } => {
+                        if let Some(signal) = witness_signal {
+                            collected.witness_events.push(signal);
                         }
                         collected.filter_failures += 1;
                     },
-                    FilterRejected::Landmark { witness_positive } => {
-                        if let Some(witness_positive) = witness_positive {
-                            if witness_positive {
-                                collected.witness_positive += 1;
-                            } else {
-                                collected.witness_negative += 1;
-                            }
+                    FilterRejected::Landmark { witness_signal } => {
+                        if let Some(signal) = witness_signal {
+                            collected.witness_events.push(signal);
                         }
                         collected.landmark_pruned += 1;
                         collected.filter_failures += 1;
                     },
                 },
                 CandidateCollectionAction::Accepted(pending_neighbor) => {
-                    if let Some(witness_positive) = bq1_witness_signal(
+                    if let Some(signal) = bq1_witness_signal(
                         pending_neighbor.bq1_hamming,
                         pending_neighbor.bq1_decision,
                         state,
                     ) {
-                        if witness_positive {
-                            collected.witness_positive += 1;
-                        } else {
-                            collected.witness_negative += 1;
-                        }
+                        collected.witness_events.push(signal);
                     }
                     collected.filter_passes += 1;
                     pending.push(pending_neighbor);
@@ -3687,7 +3698,7 @@ fn classify_bucket_candidate<V: VectorStore>(
 
     let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
     let bq1_decision = apply_bq1_decision(bq1_hamming, state);
-    let witness_positive = bq1_witness_signal(bq1_hamming, bq1_decision, state);
+    let witness_signal = bq1_witness_signal(bq1_hamming, bq1_decision, state);
     if bq1_decision == Bq1Decision::Skipped {
         trace!(
             phase = "candidate",
@@ -3699,7 +3710,7 @@ fn classify_bucket_candidate<V: VectorStore>(
             "dfrr skipped candidate via bq1"
         );
         return Ok(CandidateCollectionAction::FilterRejected(
-            FilterRejected::Bq1 { witness_positive },
+            FilterRejected::Bq1 { witness_signal },
         ));
     }
 
@@ -3722,7 +3733,7 @@ fn classify_bucket_candidate<V: VectorStore>(
             "dfrr pruned candidate via landmark triangle inequality"
         );
         return Ok(CandidateCollectionAction::FilterRejected(
-            FilterRejected::Landmark { witness_positive },
+            FilterRejected::Landmark { witness_signal },
         ));
     }
 
@@ -4521,13 +4532,18 @@ fn bq1_witness_signal(
     hamming: Option<Bq1Distance>,
     decision: Bq1Decision,
     state: &SearchState,
-) -> Option<bool> {
-    let _ = hamming?;
+) -> Option<WitnessSignal> {
+    let hamming = hamming?;
+    let residual = state.bq1_policy.witness_residual(hamming)?;
     match decision {
-        Bq1Decision::Skipped => Some(false),
-        Bq1Decision::Kept => {
-            Some(frontier_quality_from_bq1(hamming, state) == FrontierQuality::Alpha)
-        },
+        Bq1Decision::Skipped => Some(WitnessSignal {
+            positive: false,
+            residual,
+        }),
+        Bq1Decision::Kept => Some(WitnessSignal {
+            positive: frontier_quality_from_bq1(Some(hamming), state) == FrontierQuality::Alpha,
+            residual,
+        }),
         Bq1Decision::Disabled | Bq1Decision::NotApplicable | Bq1Decision::SamplingBypass => None,
     }
 }
@@ -5352,7 +5368,13 @@ mod tests {
             Bq1Decision::Kept,
             &alpha_state,
         );
-        assert_eq!(positive, Some(true));
+        assert!(matches!(
+            positive,
+            Some(WitnessSignal {
+                positive: true,
+                residual,
+            }) if residual.is_finite()
+        ));
 
         let skipped_state = make_bq1_penalty_state();
         let skipped = bq1_witness_signal(
@@ -5363,7 +5385,13 @@ mod tests {
             Bq1Decision::Skipped,
             &skipped_state,
         );
-        assert_eq!(skipped, Some(false));
+        assert!(matches!(
+            skipped,
+            Some(WitnessSignal {
+                positive: false,
+                residual,
+            }) if residual.is_finite()
+        ));
 
         let sampling = bq1_witness_signal(
             Some(Bq1Distance {
@@ -5410,7 +5438,15 @@ mod tests {
         state.metrics.pulls = 2;
         state.record_filter_result(&mut frontier, &config, 0, true);
         state.record_filter_result(&mut frontier, &config, 0, true);
-        state.record_witness(&mut frontier, &config, 0, true);
+        state.record_witness(
+            &mut frontier,
+            &config,
+            0,
+            WitnessSignal {
+                positive: true,
+                residual: 0.1,
+            },
+        );
         state.record_pull_result(&mut frontier, &config, 0, true);
 
         assert!(
