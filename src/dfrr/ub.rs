@@ -288,6 +288,54 @@ impl PQBound {
         self.residual_norms.get(node.as_u32() as usize).copied()
     }
 
+    /// Certified lower bound on the true cosine distance for a node.
+    ///
+    /// The bound is derived from the PQ reconstruction residual norm `r` and
+    /// the query-to-reconstruction L2 distance `d_hat`:
+    ///
+    /// `||q - x|| >= max(0, ||q - x_hat|| - ||x - x_hat||)`
+    ///
+    /// For L2-normalized `q` and `x`, cosine distance is
+    /// `0.5 * ||q - x||²`, so:
+    ///
+    /// `LB_cos_dist = 0.5 * max(0, d_hat - r)²`
+    ///
+    /// Returns `None` when the node is out of range or the ADC score is not
+    /// finite.
+    #[must_use]
+    pub fn certified_cosine_distance_lower_bound(
+        &self,
+        table: &PQDistanceTable,
+        node: NodeId,
+    ) -> Option<f32> {
+        let residual = self.residual_norm(node)?;
+        let approx_sq_l2 = self.approximate_distance(table, node);
+        if !approx_sq_l2.is_finite() {
+            return None;
+        }
+        let approx_l2 = approx_sq_l2.sqrt();
+        let lower_l2 = (approx_l2 - residual).max(0.0);
+        Some(0.5 * lower_l2 * lower_l2)
+    }
+
+    /// Certified upper bound on the true cosine similarity for a node.
+    ///
+    /// Derived directly from [`certified_cosine_distance_lower_bound`]:
+    ///
+    /// `UB_sim = 1 - LB_cos_dist`
+    ///
+    /// Returns `None` when the node is out of range or the ADC score is not
+    /// finite.
+    #[must_use]
+    pub fn certified_similarity_upper_bound(
+        &self,
+        table: &PQDistanceTable,
+        node: NodeId,
+    ) -> Option<f32> {
+        self.certified_cosine_distance_lower_bound(table, node)
+            .map(|lower_bound| (1.0 - lower_bound).clamp(-1.0, 1.0))
+    }
+
     /// Prefetch the PQ code bytes for a future candidate node.
     ///
     /// Issues a software prefetch hint for the code slice at
@@ -341,6 +389,9 @@ impl UpperBound for PQBound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pq::config::ShadowPQConfig;
+    use crate::pq::shadow::ShadowPQCollector;
+    use crate::vectors::{Float32Vectors, VectorStore};
 
     /// Helper: create a minimal PQCodebook for testing.
     ///
@@ -373,6 +424,45 @@ mod tests {
         PQCodebook::from_parts(config, dimension, centroids)
     }
 
+    fn fixture_vectors() -> Float32Vectors {
+        let data: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                let base = i as f32 / 16.0;
+                (0..8).map(|d| base + d as f32 * 0.1).collect()
+            })
+            .collect();
+        Float32Vectors::from_f32(&data).unwrap_or_else(|e| panic!("test vectors: {e}"))
+    }
+
+    fn tiny_shadow_config() -> ShadowPQConfig {
+        ShadowPQConfig {
+            enabled: true,
+            sample_rate: 1.0,
+            codebook: crate::pq::config::PQConfig {
+                n_sub: 2,
+                n_centroids: 2,
+                min_training_vectors: 4,
+                sub_dim: 4,
+            },
+            seed: 42,
+        }
+    }
+
+    fn normalize(values: &[f32]) -> Vec<f32> {
+        let norm_sq: f32 = values.iter().map(|x| x * x).sum();
+        if norm_sq <= f32::EPSILON {
+            return values.to_vec();
+        }
+        let inv_norm = norm_sq.sqrt().recip();
+        values.iter().map(|x| x * inv_norm).collect()
+    }
+
+    fn exact_cosine_similarity(query: &[f32], vector: &[f32]) -> f32 {
+        let nq = normalize(query);
+        let nv = normalize(vector);
+        nq.iter().zip(nv.iter()).map(|(a, b)| a * b).sum()
+    }
+
     #[test]
     fn pq_bound_construction_validates_codes_length() {
         let codebook = Arc::new(make_test_codebook(4, 8, 2));
@@ -392,6 +482,96 @@ mod tests {
         let codes = vec![0_u8; 10 * 4];
         let err = PQBound::new_with_residual_norms(codebook, codes, vec![0.0; 9], 10);
         assert!(matches!(err, Err(PQError::InvalidConfig { .. })));
+    }
+
+    #[test]
+    fn certified_similarity_upper_bound_is_sound() {
+        let vectors = fixture_vectors();
+        let collector = ShadowPQCollector::build(&vectors, tiny_shadow_config()).unwrap();
+        let query = vec![0.5_f32; 8];
+        let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+        let bound =
+            PQBound::new_with_residual_norms(codebook, codes, residual_norms, n_vectors).unwrap();
+        let mut table =
+            PQDistanceTable::with_capacity(bound.n_sub(), bound.codebook().n_centroids());
+        bound.fill_query_table(&mut table, &query).unwrap();
+
+        let mut scratch = vec![0.0_f32; vectors.dimension()];
+        for i in 0..n_vectors {
+            let node = NodeId::try_from_usize(i).expect("valid node");
+            vectors
+                .dequantize_into(node, &mut scratch)
+                .unwrap_or_else(|e| panic!("dequantize: {e}"));
+            let exact_sim = exact_cosine_similarity(&query, &scratch);
+            let upper_bound = bound
+                .certified_similarity_upper_bound(&table, node)
+                .expect("bound");
+            assert!(
+                upper_bound + 1e-5 >= exact_sim,
+                "upper bound {upper_bound} must dominate exact similarity {exact_sim}"
+            );
+        }
+    }
+
+    #[test]
+    fn certified_distance_lower_bound_is_sound() {
+        let vectors = fixture_vectors();
+        let collector = ShadowPQCollector::build(&vectors, tiny_shadow_config()).unwrap();
+        let query = vec![0.5_f32; 8];
+        let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+        let bound =
+            PQBound::new_with_residual_norms(codebook, codes, residual_norms, n_vectors).unwrap();
+        let mut table =
+            PQDistanceTable::with_capacity(bound.n_sub(), bound.codebook().n_centroids());
+        bound.fill_query_table(&mut table, &query).unwrap();
+
+        let mut scratch = vec![0.0_f32; vectors.dimension()];
+        for i in 0..n_vectors {
+            let node = NodeId::try_from_usize(i).expect("valid node");
+            vectors
+                .dequantize_into(node, &mut scratch)
+                .unwrap_or_else(|e| panic!("dequantize: {e}"));
+            let exact_sim = exact_cosine_similarity(&query, &scratch);
+            let exact_dist = 1.0 - exact_sim;
+            let lower_bound = bound
+                .certified_cosine_distance_lower_bound(&table, node)
+                .expect("bound");
+            assert!(
+                lower_bound <= exact_dist + 1e-5,
+                "lower bound {lower_bound} must stay below exact cosine distance {exact_dist}"
+            );
+        }
+    }
+
+    #[test]
+    fn larger_residuals_loosen_certified_bounds() {
+        let codebook = Arc::new(make_test_codebook(4, 8, 2));
+        let codes = vec![0_u8; 4];
+        let tight =
+            PQBound::new_with_residual_norms(codebook.clone(), codes.clone(), vec![0.0_f32], 1)
+                .unwrap();
+        let loose = PQBound::new_with_residual_norms(codebook, codes, vec![0.5_f32], 1).unwrap();
+
+        let mut table = PQDistanceTable::with_capacity(4, 8);
+        let query = vec![1.0_f32; 8];
+        tight.fill_query_table(&mut table, &query).unwrap();
+        let node = NodeId::try_from_usize(0).expect("node");
+
+        let tight_ub = tight
+            .certified_similarity_upper_bound(&table, node)
+            .expect("tight upper bound");
+        let loose_ub = loose
+            .certified_similarity_upper_bound(&table, node)
+            .expect("loose upper bound");
+        let tight_lb = tight
+            .certified_cosine_distance_lower_bound(&table, node)
+            .expect("tight lower bound");
+        let loose_lb = loose
+            .certified_cosine_distance_lower_bound(&table, node)
+            .expect("loose lower bound");
+
+        assert!(loose_ub >= tight_ub);
+        assert!(loose_lb <= tight_lb);
     }
 
     #[test]
