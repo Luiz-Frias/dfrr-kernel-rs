@@ -1405,6 +1405,10 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("landmarkPruned".into(), m.landmark_pruned as f64);
     map.insert("pqExactLbSkipped".into(), m.pq_exact_lb_skipped as f64);
     map.insert(
+        "pqExactBucketPruned".into(),
+        m.pq_exact_bucket_pruned as f64,
+    );
+    map.insert(
         "landmarkBucketPruned".into(),
         m.landmark_bucket_pruned as f64,
     );

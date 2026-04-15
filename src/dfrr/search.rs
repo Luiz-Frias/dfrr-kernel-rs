@@ -478,6 +478,8 @@ pub struct DfrrSearchMetrics {
     pub pq_ub_skipped: usize,
     /// Number of candidates skipped by exact PQ lower-bound pruning.
     pub pq_exact_lb_skipped: usize,
+    /// Number of buckets pruned by exact PQ lower-bound completion.
+    pub pq_exact_bucket_pruned: usize,
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
@@ -2216,6 +2218,7 @@ pub fn dfrr_search(
         dfrr.pq_ub_evaluated = tracing::field::Empty,
         dfrr.pq_ub_skipped = tracing::field::Empty,
         dfrr.pq_exact_lb_skipped = tracing::field::Empty,
+        dfrr.pq_exact_bucket_pruned = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
         dfrr.cone_pruned = tracing::field::Empty,
         dfrr.landmark_pruned = tracing::field::Empty,
@@ -2280,6 +2283,10 @@ pub fn dfrr_search_with_strategy(
     span.record(
         "dfrr.pq_exact_lb_skipped",
         result.metrics.pq_exact_lb_skipped,
+    );
+    span.record(
+        "dfrr.pq_exact_bucket_pruned",
+        result.metrics.pq_exact_bucket_pruned,
     );
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
     span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
@@ -2934,6 +2941,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
                     raw_distance: true_dist,
                     routing_rank: rank_context.routing_priority_rank(true_dist)?,
                     candidate_lower_bound: entry.candidate_lower_bound,
+                    candidate_pq_lower_bound: entry.candidate_pq_lower_bound,
                     quality: entry.quality,
                 });
             }
@@ -2948,6 +2956,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
             raw_distance: candidate.distance(),
             routing_rank: rank_context.routing_priority_rank(candidate.distance())?,
             candidate_lower_bound: 0.0,
+            candidate_pq_lower_bound: 0.0,
             quality: FrontierQuality::Unclassified,
         });
     }
@@ -3031,6 +3040,7 @@ fn seed_from_pivots<V: VectorStore>(
             rank,
             routing_rank,
             candidate_lower_bound,
+            0.0,
             FrontierQuality::Unclassified,
         );
         trace!(
@@ -3254,6 +3264,13 @@ fn exact_landmark_bucket_completion_active<V: VectorStore>(
         && execution.landmark_index.is_some()
         && state.query_landmark_distances.is_some()
         && state.cached_angular_threshold.is_some()
+}
+
+fn exact_pq_bucket_completion_active<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    config: &DfrrLoopConfig,
+) -> bool {
+    execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred
 }
 
 fn record_iteration_pull_results(
@@ -3906,6 +3923,7 @@ fn apply_evaluated_neighbor_pq_immediate(
             pq_rank,
             routing_rank,
             candidate_lower_bound,
+            0.0,
             quality,
         );
         state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -3938,6 +3956,7 @@ fn apply_evaluated_neighbor_pq_immediate(
         rank,
         routing_rank,
         candidate_lower_bound,
+        0.0,
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -3977,6 +3996,12 @@ fn apply_evaluated_neighbor_pq_deferred(
     let base_rank = rank_context.frontier_rank(pq_dist)?;
     let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
     let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
+    let candidate_pq_lower_bound = execution
+        .pq_bound
+        .and_then(|pq| {
+            pq.certified_cosine_distance_lower_bound_from_approx_distance(pending.node, pq_dist)
+        })
+        .unwrap_or(0.0);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
     frontier.push_with_rank_and_quality(
         pending.node,
@@ -3984,6 +4009,7 @@ fn apply_evaluated_neighbor_pq_deferred(
         base_rank,
         routing_rank,
         candidate_lower_bound,
+        candidate_pq_lower_bound,
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -3996,6 +4022,7 @@ fn apply_evaluated_neighbor_pq_deferred(
         base_rank,
         routing_rank,
         candidate_lower_bound,
+        candidate_pq_lower_bound,
         quality = ?quality,
         frontier_size = frontier.len(),
         "dfrr admitted candidate (PQ UB deferred)"
@@ -4025,6 +4052,7 @@ fn apply_evaluated_neighbor_eager(
         base_rank,
         routing_rank,
         candidate_lower_bound,
+        0.0,
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -4095,6 +4123,21 @@ fn prune_with_best_rank<V: VectorStore>(
                 );
             }
         }
+
+        if exact_pq_bucket_completion_active(execution, config) {
+            let pq_bucket_pruned = frontier.prune_complete_by_pq_lower_bound_counted(threshold);
+            state.metrics.pq_exact_bucket_pruned += pq_bucket_pruned;
+            if pq_bucket_pruned > 0 {
+                trace!(
+                    phase = "prune",
+                    level,
+                    threshold_distance = threshold,
+                    pq_bucket_pruned,
+                    frontier_size = frontier.len(),
+                    "dfrr pruned complete buckets via exact PQ lower bound"
+                );
+            }
+        }
     }
 
     Ok(())
@@ -4145,6 +4188,7 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 base_rank,
                 routing_rank,
                 candidate_lower_bound,
+                0.0,
                 quality,
             );
             state.record_alpha_quality(config, quality == FrontierQuality::Alpha);

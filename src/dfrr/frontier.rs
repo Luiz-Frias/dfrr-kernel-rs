@@ -137,6 +137,8 @@ pub struct BucketStats {
     pub min_routing_rank: f32,
     /// Best candidate-level landmark lower bound observed in this bucket.
     pub min_candidate_lower_bound: f32,
+    /// Best candidate-level exact PQ lower bound observed in this bucket.
+    pub min_candidate_pq_lower_bound: f32,
     /// Running sum of UB distances (for mean computation).
     sum_ub: f64,
     /// Running sum of squared UB distances (for variance computation).
@@ -170,6 +172,7 @@ impl BucketStats {
         rank: f32,
         routing_rank: f32,
         candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
         quality: FrontierQuality,
     ) {
         if !ub_distance.is_finite() {
@@ -191,6 +194,9 @@ impl BucketStats {
         if candidate_lower_bound < self.min_candidate_lower_bound || self.push_count == 1 {
             self.min_candidate_lower_bound = candidate_lower_bound;
         }
+        if candidate_pq_lower_bound < self.min_candidate_pq_lower_bound || self.push_count == 1 {
+            self.min_candidate_pq_lower_bound = candidate_pq_lower_bound;
+        }
         if quality == FrontierQuality::Alpha {
             self.live_alpha_count += 1;
         }
@@ -208,6 +214,7 @@ impl BucketStats {
         self.min_rank = 0.0;
         self.min_routing_rank = 0.0;
         self.min_candidate_lower_bound = 0.0;
+        self.min_candidate_pq_lower_bound = 0.0;
         self.sum_ub = 0.0;
         self.sum_sq_ub = 0.0;
         self.push_count = 0;
@@ -383,6 +390,8 @@ pub struct FrontierEntry {
     pub routing_rank: f32,
     /// Candidate-level landmark lower bound in angular distance space.
     pub candidate_lower_bound: f32,
+    /// Candidate-level exact PQ lower bound in cosine distance space.
+    pub candidate_pq_lower_bound: f32,
     /// Within-bucket quality lane used to prioritize pulls.
     pub quality: FrontierQuality,
 }
@@ -442,6 +451,7 @@ struct FrontierHeapEntry {
     rank: OrderedFloat<f32>,
     routing_rank: OrderedFloat<f32>,
     candidate_lower_bound: OrderedFloat<f32>,
+    candidate_pq_lower_bound: OrderedFloat<f32>,
     node: NodeId,
     raw_distance: OrderedFloat<f32>,
     generation: u64,
@@ -453,6 +463,7 @@ impl FrontierHeapEntry {
         rank: f32,
         routing_rank: f32,
         candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
         raw_distance: f32,
         quality: FrontierQuality,
         generation: u64,
@@ -462,6 +473,7 @@ impl FrontierHeapEntry {
             rank: OrderedFloat(rank),
             routing_rank: OrderedFloat(routing_rank),
             candidate_lower_bound: OrderedFloat(candidate_lower_bound),
+            candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
             node,
             raw_distance: OrderedFloat(raw_distance),
             generation,
@@ -475,6 +487,7 @@ impl FrontierHeapEntry {
             raw_distance: self.raw_distance.into_inner(),
             routing_rank: self.routing_rank.into_inner(),
             candidate_lower_bound: self.candidate_lower_bound.into_inner(),
+            candidate_pq_lower_bound: self.candidate_pq_lower_bound.into_inner(),
             quality: self.quality,
         }
     }
@@ -506,8 +519,11 @@ struct FrontierSlot {
     rank: OrderedFloat<f32>,
     routing_rank: OrderedFloat<f32>,
     candidate_lower_bound: OrderedFloat<f32>,
+    candidate_pq_lower_bound: OrderedFloat<f32>,
     raw_distance: OrderedFloat<f32>,
 }
+
+type SlotSnapshotEntry = (NodeId, FrontierQuality, f32, f32, f32, f32, f32, u64);
 
 /// Bucketed frontier for DFRR search with rank-percentile bands.
 #[derive(Debug)]
@@ -587,6 +603,7 @@ impl BucketedFrontier {
             rank,
             rank.clamp(0.0, 1.0),
             0.0,
+            0.0,
             FrontierQuality::Unclassified,
         );
     }
@@ -599,6 +616,7 @@ impl BucketedFrontier {
         rank: f32,
         routing_rank: f32,
         candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
         quality: FrontierQuality,
     ) {
         use std::collections::hash_map::Entry;
@@ -642,6 +660,7 @@ impl BucketedFrontier {
                     rank: rank_ord,
                     routing_rank: OrderedFloat(routing_rank),
                     candidate_lower_bound: OrderedFloat(candidate_lower_bound),
+                    candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
                     raw_distance: distance_ord,
                 };
 
@@ -651,6 +670,7 @@ impl BucketedFrontier {
                         rank,
                         routing_rank,
                         candidate_lower_bound,
+                        candidate_pq_lower_bound,
                         raw_distance,
                         quality,
                         generation,
@@ -661,6 +681,7 @@ impl BucketedFrontier {
                         rank,
                         routing_rank,
                         candidate_lower_bound,
+                        candidate_pq_lower_bound,
                         quality,
                     );
                 }
@@ -679,6 +700,7 @@ impl BucketedFrontier {
                     rank: rank_ord,
                     routing_rank: OrderedFloat(routing_rank),
                     candidate_lower_bound: OrderedFloat(candidate_lower_bound),
+                    candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
                     raw_distance: distance_ord,
                 });
 
@@ -688,6 +710,7 @@ impl BucketedFrontier {
                         rank,
                         routing_rank,
                         candidate_lower_bound,
+                        candidate_pq_lower_bound,
                         raw_distance,
                         quality,
                         generation,
@@ -698,6 +721,7 @@ impl BucketedFrontier {
                         rank,
                         routing_rank,
                         candidate_lower_bound,
+                        candidate_pq_lower_bound,
                         quality,
                     );
                 }
@@ -858,6 +882,7 @@ impl BucketedFrontier {
                     entry.rank.into_inner(),
                     entry.routing_rank.into_inner(),
                     entry.candidate_lower_bound.into_inner(),
+                    entry.candidate_pq_lower_bound.into_inner(),
                     entry.quality,
                 );
             }
@@ -880,6 +905,7 @@ impl BucketedFrontier {
             slot.quality = entry.quality;
             slot.routing_rank = entry.routing_rank;
             slot.candidate_lower_bound = entry.candidate_lower_bound;
+            slot.candidate_pq_lower_bound = entry.candidate_pq_lower_bound;
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             // Update EIG stats for the destination bucket so split-off buckets
@@ -891,6 +917,7 @@ impl BucketedFrontier {
                 entry.rank.into_inner(),
                 entry.routing_rank.into_inner(),
                 entry.candidate_lower_bound.into_inner(),
+                entry.candidate_pq_lower_bound.into_inner(),
                 entry.quality,
             );
         }
@@ -1355,6 +1382,29 @@ impl BucketedFrontier {
         pruned
     }
 
+    /// Like [`prune_complete_counted`](Self::prune_complete_counted), but uses
+    /// an exact candidate PQ lower bound in cosine-distance space.
+    pub fn prune_complete_by_pq_lower_bound_counted(&mut self, threshold_distance: f32) -> usize {
+        let mut pruned = 0;
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+
+            let should_complete = self.buckets.get(idx).is_some_and(|bucket| {
+                bucket.live_len > 0
+                    && bucket.stats.min_candidate_pq_lower_bound > threshold_distance
+            });
+
+            if should_complete {
+                self.mark_complete(idx);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
     /// Ratio of non-empty, non-complete buckets to total buckets.
     ///
     /// Returns `0.0` when there are no buckets.
@@ -1464,7 +1514,7 @@ impl BucketedFrontier {
         }
 
         // Collect entries before mutating buckets (avoids borrow conflict).
-        let slot_snapshot: Vec<(NodeId, FrontierQuality, f32, f32, f32, f32, u64)> = self
+        let slot_snapshot: Vec<SlotSnapshotEntry> = self
             .slots
             .iter()
             .map(|(&node, slot)| {
@@ -1474,14 +1524,23 @@ impl BucketedFrontier {
                     slot.rank.into_inner(),
                     slot.routing_rank.into_inner(),
                     slot.candidate_lower_bound.into_inner(),
+                    slot.candidate_pq_lower_bound.into_inner(),
                     slot.raw_distance.into_inner(),
                     slot.generation,
                 )
             })
             .collect();
 
-        for (node, quality, rank, routing_rank, candidate_lower_bound, raw_distance, generation) in
-            &slot_snapshot
+        for (
+            node,
+            quality,
+            rank,
+            routing_rank,
+            candidate_lower_bound,
+            candidate_pq_lower_bound,
+            raw_distance,
+            generation,
+        ) in &slot_snapshot
         {
             let new_bucket_idx = self.rank_to_bucket_with_boundaries(*rank);
             if let Some(slot) = self.slots.get_mut(node) {
@@ -1493,6 +1552,7 @@ impl BucketedFrontier {
                     *rank,
                     *routing_rank,
                     *candidate_lower_bound,
+                    *candidate_pq_lower_bound,
                     *raw_distance,
                     *quality,
                     *generation,
@@ -1503,6 +1563,7 @@ impl BucketedFrontier {
                     *rank,
                     *routing_rank,
                     *candidate_lower_bound,
+                    *candidate_pq_lower_bound,
                     *quality,
                 );
             }
@@ -1798,6 +1859,7 @@ mod tests {
             0.10,
             0.10,
             0.0,
+            0.0,
             FrontierQuality::Beta,
         );
         frontier.push_with_rank_and_quality(
@@ -1805,6 +1867,7 @@ mod tests {
             0.25,
             0.11,
             0.11,
+            0.0,
             0.0,
             FrontierQuality::Alpha,
         );
@@ -1830,6 +1893,7 @@ mod tests {
             0.10,
             0.10,
             0.0,
+            0.0,
             FrontierQuality::Beta,
         );
         frontier.push_with_rank_and_quality(
@@ -1837,6 +1901,7 @@ mod tests {
             0.25,
             0.11,
             0.11,
+            0.0,
             0.0,
             FrontierQuality::Unclassified,
         );
@@ -2034,6 +2099,7 @@ mod tests {
             0.6,
             0.1,
             0.0,
+            0.0,
             FrontierQuality::Alpha,
         );
         frontier.push_with_rank_and_quality(
@@ -2041,6 +2107,7 @@ mod tests {
             0.9,
             0.7,
             0.7,
+            0.0,
             0.0,
             FrontierQuality::Alpha,
         );
@@ -2328,6 +2395,7 @@ mod tests {
             0.05,
             0.05,
             0.10,
+            0.0,
             FrontierQuality::Unclassified,
         );
         frontier.push_with_rank_and_quality(
@@ -2336,6 +2404,7 @@ mod tests {
             0.50,
             0.50,
             0.80,
+            0.0,
             FrontierQuality::Unclassified,
         );
         frontier.push_with_rank_and_quality(
@@ -2344,10 +2413,51 @@ mod tests {
             0.95,
             0.95,
             1.10,
+            0.0,
             FrontierQuality::Unclassified,
         );
 
         let pruned = frontier.prune_complete_by_lower_bound_counted(0.80);
+
+        assert_eq!(pruned, 1);
+        assert!(!frontier.is_bucket_complete(0));
+        assert!(!frontier.is_bucket_complete(4));
+        assert!(frontier.is_bucket_complete(7));
+    }
+
+    #[test]
+    fn prune_complete_by_pq_lower_bound_marks_high_bound_buckets() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank_and_quality(
+            make_node(0),
+            0.1,
+            0.05,
+            0.05,
+            0.10,
+            0.10,
+            FrontierQuality::Unclassified,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(1),
+            0.5,
+            0.50,
+            0.50,
+            0.80,
+            0.80,
+            FrontierQuality::Unclassified,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(2),
+            0.9,
+            0.95,
+            0.95,
+            0.20,
+            1.10,
+            FrontierQuality::Unclassified,
+        );
+
+        let pruned = frontier.prune_complete_by_pq_lower_bound_counted(0.80);
 
         assert_eq!(pruned, 1);
         assert!(!frontier.is_bucket_complete(0));
@@ -2477,6 +2587,7 @@ mod tests {
             make_node(node_id),
             rank,
             rank,
+            0.0,
             0.0,
             rank,
             FrontierQuality::Unclassified,
