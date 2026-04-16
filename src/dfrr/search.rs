@@ -242,6 +242,16 @@ pub struct DfrrLoopConfig {
     /// Higher EMA alpha used when new evidence is especially informative.
     #[serde(default = "default_routing_high_info_alpha")]
     pub routing_high_info_alpha: f64,
+    /// Signed bias for recent-win influence inside the statistical gate.
+    /// `+1.0` reproduces the original "favor recent winners" behavior,
+    /// `0.0` neutralizes the term, and `-1.0` flips the preference to favor
+    /// buckets with the weakest recent win history.
+    #[serde(default = "default_routing_recent_win_bias")]
+    pub routing_recent_win_bias: f64,
+    /// Controls whether candidate evaluation uses the inner Rayon path.
+    /// This is independent from multi-bucket / multi-pivot parallelism.
+    #[serde(default)]
+    pub candidate_eval_parallelism: CandidateEvalParallelism,
 }
 
 /// Controls when true cosine distance is computed in the PQ UB search path.
@@ -256,6 +266,19 @@ pub enum PqScoringMode {
     /// computations for candidates pruned by completeness before pulling.
     /// Only beneficial at large N (400K+) where bucket pruning is aggressive.
     Deferred,
+}
+
+/// Controls the inner candidate-evaluation Rayon path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateEvalParallelism {
+    /// Evaluate candidates serially.
+    #[default]
+    Off,
+    /// Evaluate candidates in parallel once the batch reaches the kernel threshold.
+    Auto,
+    /// Always use the candidate-level Rayon path.
+    Always,
 }
 
 /// Controls how landmark geometry participates in search.
@@ -395,6 +418,8 @@ impl Default for DfrrLoopConfig {
             routing_min_bucket_pull_samples: default_routing_min_bucket_pull_samples(),
             routing_stable_alpha: default_routing_stable_alpha(),
             routing_high_info_alpha: default_routing_high_info_alpha(),
+            routing_recent_win_bias: default_routing_recent_win_bias(),
+            candidate_eval_parallelism: CandidateEvalParallelism::default(),
         }
     }
 }
@@ -423,6 +448,10 @@ const fn default_routing_high_info_alpha() -> f64 {
     0.35
 }
 
+const fn default_routing_recent_win_bias() -> f64 {
+    -1.0
+}
+
 /// Result of a DFRR search, including diagnostic info.
 #[derive(Debug, Clone)]
 pub struct DfrrSearchResult {
@@ -432,6 +461,17 @@ pub struct DfrrSearchResult {
     pub expansions: usize,
     /// Detailed search metrics for observability.
     pub metrics: DfrrSearchMetrics,
+}
+
+const fn should_parallelize_candidate_eval(
+    mode: CandidateEvalParallelism,
+    pending_len: usize,
+) -> bool {
+    match mode {
+        CandidateEvalParallelism::Off => false,
+        CandidateEvalParallelism::Auto => pending_len >= PARALLEL_PENDING_EVAL_THRESHOLD,
+        CandidateEvalParallelism::Always => true,
+    }
 }
 
 const MIN_CONE_ADMITTED_FRACTION_NUMERATOR: usize = 1;
@@ -641,13 +681,16 @@ impl GlobalRoutingStats {
             .update_with_alpha(if is_alpha { 1.0 } else { 0.0 }, alpha);
     }
 
-    fn priors(self) -> RoutingGatePriors {
+    fn priors(self, config: &DfrrLoopConfig) -> RoutingGatePriors {
         let confidence = (self.filter_pass.value_or(1.0)
             + self.witness.value_or(0.0)
             + self.recent_win.value_or(0.0)
             + self.alpha.value_or(0.0))
             / 4.0;
-        RoutingGatePriors { confidence }
+        RoutingGatePriors {
+            confidence,
+            recent_win_bias: config.routing_recent_win_bias,
+        }
     }
 }
 
@@ -3132,8 +3175,12 @@ fn expand_level<V: VectorStore + Sync>(
             refined = true;
         }
 
-        let (multi_bucket_batches, batch) =
-            pull_expansion_batches(frontier, config, state.global_routing_stats.priors(), state);
+        let (multi_bucket_batches, batch) = pull_expansion_batches(
+            frontier,
+            config,
+            state.global_routing_stats.priors(config),
+            state,
+        );
         if batch.is_empty() {
             break;
         }
@@ -3369,6 +3416,7 @@ fn expand_batch_neighbors<V: VectorStore + Sync>(
         execution,
         state.workspace.pq_table.as_ref(),
         pq_scoring_mode,
+        config.candidate_eval_parallelism,
         &pending,
         &mut evaluated,
     )?;
@@ -3421,6 +3469,7 @@ fn expand_bucket_batches<V: VectorStore + Sync>(
                 execution,
                 state.workspace.pq_table.as_ref(),
                 pq_scoring_mode,
+                config.candidate_eval_parallelism,
                 &collected.pending,
                 &mut evaluated,
             )?;
@@ -3768,6 +3817,7 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
     pq_table: Option<&PQDistanceTable>,
     pq_scoring_mode: PqScoringMode,
+    candidate_eval_parallelism: CandidateEvalParallelism,
     pending: &[PendingNeighbor],
     evaluated: &mut Vec<EvaluatedNeighbor>,
 ) -> Result<(), SearchError> {
@@ -3786,7 +3836,7 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
         )
     };
 
-    if pending.len() < PARALLEL_PENDING_EVAL_THRESHOLD {
+    if !should_parallelize_candidate_eval(candidate_eval_parallelism, pending.len()) {
         let mut scratch = vec![0.0_f32; execution.vectors.dimension()];
         evaluated.reserve(pending.len());
         for pending_neighbor in pending {
@@ -5572,6 +5622,26 @@ mod tests {
             small_state.metrics.global_recent_win_rate > 0.0,
             "even small positive threshold movement should still register as productive"
         );
+    }
+
+    #[test]
+    fn candidate_eval_parallelism_mode_controls_inner_rayon_path() {
+        assert!(!should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Off,
+            10
+        ));
+        assert!(!should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Auto,
+            PARALLEL_PENDING_EVAL_THRESHOLD - 1
+        ));
+        assert!(should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Auto,
+            PARALLEL_PENDING_EVAL_THRESHOLD
+        ));
+        assert!(should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Always,
+            1
+        ));
     }
 
     #[test]
