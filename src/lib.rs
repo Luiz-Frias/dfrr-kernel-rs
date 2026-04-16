@@ -48,7 +48,7 @@ pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::{
-    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch,
+    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig,
     QueryRankStrategyKind,
 };
 pub use dfrr::batch::{
@@ -59,7 +59,12 @@ pub use dfrr::clustering::{
     ClusteredRankResult, assign_to_nearest_centroid, build_clustered_rank_index,
     build_clustered_rank_index_with_resolution, build_stride_centroids,
 };
+pub use dfrr::cone::{ConeConfig, ConeGate, ConeMask};
 pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
+pub use dfrr::landmarks::{
+    LANDMARKS_FILE_NAME, LandmarkConfig, LandmarkIndex, QueryLandmarkDistances,
+    cosine_to_angular_threshold,
+};
 pub use dfrr::pivots::{PivotConfig, choose_pivots, seed_frontier, select_descent_pivots};
 pub use dfrr::rank::{
     ClusterAssignment, ClusterId, QuantileTransportTable, QueryCentroid, QueryRankStrategy,
@@ -70,6 +75,7 @@ pub use dfrr::search::{
     DfrrLoopConfig, DfrrSearchMetrics, DfrrSearchResult, FrontierRankSurface, MaxIterations,
     c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
+pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,
     PivotError, RankIndexError, SearchError, SnapshotError, VectorStoreError,

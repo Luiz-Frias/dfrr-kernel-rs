@@ -202,6 +202,12 @@ pub struct RankIndex {
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
     centroids: BTreeMap<ClusterId, Vec<f32>>,
+    /// Reverse map: `NodeId → ClusterId`. Indexed by `node.as_u32() as usize`.
+    /// Built at index time from cluster assignments. Enables O(1) cluster lookup
+    /// per candidate during search (used by cone angular gate).
+    /// `None` entries represent node IDs with no cluster assignment (gaps).
+    #[serde(skip)]
+    node_clusters: Vec<Option<ClusterId>>,
 }
 
 // Custom Deserialize: rebuild precomputed CDFs from the BTreeMap distances
@@ -247,11 +253,13 @@ impl<'de> Deserialize<'de> for RankIndex {
             );
         }
 
+        let node_clusters = build_node_cluster_map(&raw.clusters);
         Ok(Self {
             clusters: raw.clusters,
             global_cdf: raw.global_cdf,
             cluster_transport: raw.cluster_transport,
             centroids: raw.centroids,
+            node_clusters,
         })
     }
 }
@@ -390,6 +398,18 @@ struct ClusterDistribution {
     /// time and after deserialization — never serialized.
     #[serde(skip)]
     cdf: Vec<CdfEntry>,
+    /// Parallel PQ-distance CDF for percentile lookups when PQ UB overlay is active.
+    ///
+    /// Built via [`RankIndex::build_pq_cdf`] after PQ codebook training. Uses the
+    /// same binary-search structure as `cdf` but populated from PQ approximate
+    /// distances instead of true cosine distances. This enables
+    /// `ClusterPercentile` ranking to compose with the PQ UB overlay — PQ distances
+    /// are percentile-ranked against their own distribution, not the true-distance
+    /// distribution.
+    ///
+    /// `None` when PQ data is not available.
+    #[serde(skip)]
+    pq_cdf: Option<Vec<CdfEntry>>,
 }
 
 impl ClusterDistribution {
@@ -700,6 +720,7 @@ impl RankIndex {
                     distances: BTreeMap::new(),
                     total_nodes: 0,
                     cdf: Vec::new(),
+                    pq_cdf: None,
                 });
 
             dist.distances
@@ -727,6 +748,7 @@ impl RankIndex {
             dist.rebuild_cdf();
         }
 
+        let node_clusters = build_node_cluster_map(&clusters);
         let global_cdf = build_global_cdf(&clusters);
         let cluster_transport = build_cluster_transport(&clusters, &global_cdf, resolution);
         let rank_index = Self {
@@ -734,6 +756,7 @@ impl RankIndex {
             global_cdf,
             cluster_transport,
             centroids: BTreeMap::new(),
+            node_clusters,
         };
         let cluster_count = rank_index.cluster_count();
         tracing::Span::current().record("cluster_count", cluster_count);
@@ -887,6 +910,79 @@ impl RankIndex {
         Ok(ClusterCdfHandle { dist })
     }
 
+    /// Build parallel PQ-distance CDFs for all clusters.
+    ///
+    /// For each cluster, computes PQ approximate distances for every member node
+    /// using the provided `PQBound`, then builds a CDF from those distances.
+    /// This enables `ClusterPercentile` ranking to compose with the PQ UB overlay:
+    /// PQ distances are percentile-ranked against their own distribution.
+    ///
+    /// Cost: O(N × `n_sub`) where N is total node count — same order as PQ encoding.
+    /// Called once at index time after PQ codebook training.
+    pub fn build_pq_cdf(&mut self, pq_bound: &crate::dfrr::ub::PQBound) {
+        use crate::dfrr::ub::UpperBound as _;
+
+        // Build a query-independent distance table isn't possible since ADC needs
+        // a query. Instead, compute PQ distances from each node to its cluster
+        // centroid (or a representative). We use the centroid if available,
+        // otherwise skip PQ CDF for clusters without centroids.
+        for (&cluster_id, dist) in &mut self.clusters {
+            let centroid = self.centroids.get(&cluster_id);
+            let Some(centroid_vec) = centroid else {
+                dist.pq_cdf = None;
+                continue;
+            };
+
+            // Build distance table for centroid-as-query.
+            let mut table = crate::dfrr::ub::PQDistanceTable::with_capacity(
+                pq_bound.n_sub(),
+                pq_bound.codebook().n_centroids(),
+            );
+            if table
+                .fill_from_query(pq_bound.codebook(), centroid_vec)
+                .is_err()
+            {
+                dist.pq_cdf = None;
+                continue;
+            }
+
+            // Collect PQ distances for all nodes in this cluster.
+            let mut pq_entries: BTreeMap<OrderedFloat<f32>, usize> = BTreeMap::new();
+            for nodes in dist.distances.values() {
+                for &node in nodes {
+                    let pq_dist = pq_bound.approximate_distance(&table, node);
+                    if pq_dist.is_finite() {
+                        *pq_entries.entry(OrderedFloat(pq_dist)).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            // Build CDF from PQ distances.
+            let mut cdf = Vec::with_capacity(pq_entries.len());
+            let mut running = 0_usize;
+            for (pq_dist, count) in &pq_entries {
+                running = running.saturating_add(*count);
+                cdf.push(CdfEntry {
+                    distance: pq_dist.into_inner(),
+                    cumulative_count: running,
+                });
+            }
+            dist.pq_cdf = Some(cdf);
+        }
+    }
+
+    /// Borrow the per-cluster centroid map for cone-based angular pruning.
+    #[must_use]
+    pub const fn cluster_centroids(&self) -> &BTreeMap<ClusterId, Vec<f32>> {
+        &self.centroids
+    }
+
+    /// Whether PQ-distance CDFs have been built for at least one cluster.
+    #[must_use]
+    pub fn has_pq_cdf(&self) -> bool {
+        self.clusters.values().any(|d| d.pq_cdf.is_some())
+    }
+
     /// Number of distinct clusters in the index.
     #[must_use]
     pub fn cluster_count(&self) -> usize {
@@ -918,6 +1014,24 @@ impl RankIndex {
                 (cluster_id, nodes)
             })
             .collect()
+    }
+
+    /// Look up which cluster a node belongs to. O(1) index lookup.
+    ///
+    /// Returns `None` if the node id is out of range (e.g., empty index).
+    #[inline]
+    #[must_use]
+    pub fn cluster_for_node(&self, node: NodeId) -> Option<ClusterId> {
+        self.node_clusters
+            .get(node.as_u32() as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// Borrow the node→cluster reverse map for threading into search contexts.
+    #[must_use]
+    pub fn node_cluster_map(&self) -> &[Option<ClusterId>] {
+        &self.node_clusters
     }
 
     /// Returns `true` if the index contains no clusters.
@@ -984,6 +1098,46 @@ impl ClusterCdfHandle<'_> {
         boundaries
     }
 
+    /// Compute quantile boundary distances from the PQ-distance CDF.
+    ///
+    /// Returns `None` if no PQ CDF is available for this cluster.
+    /// Same algorithm as [`quantile_boundaries`](Self::quantile_boundaries)
+    /// but over the PQ-distance distribution instead of true-distance.
+    #[must_use]
+    pub fn quantile_boundaries_pq(&self, bucket_count: usize) -> Option<Vec<f32>> {
+        let pq_cdf = self.dist.pq_cdf.as_ref()?;
+        if bucket_count <= 1 || pq_cdf.is_empty() || self.dist.total_nodes < 2 {
+            return Some(Vec::new());
+        }
+
+        let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
+        for i in 1..bucket_count {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "bucket counts are small; f32 precision is sufficient"
+            )]
+            let target_fraction = i as f32 / bucket_count as f32;
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "total_nodes is small; product fits in usize"
+            )]
+            let target_count = (target_fraction * self.dist.total_nodes as f32) as usize;
+
+            let boundary = pq_cdf
+                .iter()
+                .find(|entry| entry.cumulative_count >= target_count)
+                .map_or_else(
+                    || pq_cdf.last().map_or(1.0, |entry| entry.distance),
+                    |entry| entry.distance,
+                );
+            boundaries.push(boundary);
+        }
+
+        Some(boundaries)
+    }
+
     /// Compute percentile rank via binary search on the pre-resolved CDF.
     ///
     /// Equivalent to [`RankIndex::percentile_rank`] but skips the cluster
@@ -1021,6 +1175,35 @@ impl ClusterCdfHandle<'_> {
 
         Some(percentile.clamp(0.0, 1.0))
     }
+
+    /// Compute percentile rank from the PQ-distance CDF.
+    ///
+    /// Same binary-search algorithm as [`percentile_rank`](Self::percentile_rank)
+    /// but over the parallel PQ-distance distribution built by
+    /// [`RankIndex::build_pq_cdf`]. Falls back to the true-distance CDF if the
+    /// PQ CDF is not available for this cluster.
+    #[must_use]
+    pub fn percentile_rank_pq(&self, pq_distance: f32) -> Option<f32> {
+        if !pq_distance.is_finite() {
+            return None;
+        }
+
+        match &self.dist.pq_cdf {
+            Some(pq_cdf) if !pq_cdf.is_empty() => {
+                Some(percentile_rank_from_cdf(pq_cdf, pq_distance))
+            },
+            _ => {
+                // Fallback: use true-distance CDF when PQ CDF unavailable.
+                self.percentile_rank(pq_distance)
+            },
+        }
+    }
+
+    /// Whether this cluster has a PQ-distance CDF available.
+    #[must_use]
+    pub fn has_pq_cdf(&self) -> bool {
+        self.dist.pq_cdf.as_ref().is_some_and(|c| !c.is_empty())
+    }
 }
 
 fn percentile_rank_from_cdf(cdf: &[CdfEntry], raw_distance: f32) -> f32 {
@@ -1048,6 +1231,37 @@ fn percentile_rank_from_cdf(cdf: &[CdfEntry], raw_distance: f32) -> f32 {
     let percentile = count_below as f32 / total_nodes as f32;
 
     percentile.clamp(0.0, 1.0)
+}
+
+/// Build reverse map from `NodeId → ClusterId`.
+///
+/// Iterates all cluster distributions and maps each node back to its cluster.
+/// The result is indexed by `node.as_u32() as usize` for O(1) lookup.
+fn build_node_cluster_map(
+    clusters: &BTreeMap<ClusterId, ClusterDistribution>,
+) -> Vec<Option<ClusterId>> {
+    // Size by max node ID + 1 to handle sparse/gapped IDs correctly.
+    // Nodes without assignments get `None` instead of a false ClusterId(0).
+    let max_id = clusters
+        .values()
+        .flat_map(|d| d.distances.values().flatten())
+        .map(|node| node.as_u32() as usize)
+        .max()
+        .map_or(0, |m| m + 1);
+
+    let mut map = vec![None; max_id];
+
+    for (&cluster_id, dist) in clusters {
+        for nodes in dist.distances.values() {
+            for &node in nodes {
+                if let Some(slot) = map.get_mut(node.as_u32() as usize) {
+                    *slot = Some(cluster_id);
+                }
+            }
+        }
+    }
+
+    map
 }
 
 fn build_global_cdf(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<CdfEntry> {

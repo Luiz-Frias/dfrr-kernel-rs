@@ -51,6 +51,14 @@ pub(crate) struct DfrrReadyState {
     pub(crate) query_strategy: QueryRankStrategy,
     /// Maps DFRR `NodeId(i)` → original string ID from `VectorIndex`.
     pub(crate) node_to_id: Vec<Box<str>>,
+    /// PQ upper bound for search-time frontier ordering (Phase 09).
+    /// Constructed from `ShadowPQCollector` at build/promotion time.
+    /// `None` when PQ data is unavailable or `PQDecision` is `Skip`.
+    pub(crate) pq_bound: Option<crate::dfrr::ub::PQBound>,
+    /// Landmark index for triangle-inequality lower bounds.
+    /// Built at index time from farthest-point sampling.
+    /// `None` when `PQBoundConfig.landmark.enabled` is false or vectors are empty.
+    pub(crate) landmark_index: Option<crate::dfrr::landmarks::LandmarkIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -1008,6 +1016,8 @@ impl DfrrKernel {
             &state.graph,
             &vector_store,
             Some(&state.binary_vectors),
+            state.pq_bound.as_ref(),
+            state.landmark_index.as_ref(),
             query,
             limit,
             &state.rank_index,
@@ -1518,14 +1528,30 @@ fn build_dfrr_state_from_vector_slices(
     .map_err(map_dfrr_clustering_error)?;
 
     let query_strategy = resolve_query_strategy(&config.clustering, clustered.default_cluster);
-    let vectors =
-        build_runtime_vectors(config.vector_runtime_path, vectors, &clustered.rank_index)?;
+
+    // PQ UB construction: gated by pq_bound config + shadow PQ tightness report.
+    // Must run BEFORE build_runtime_vectors() which moves `vectors`.
+    let (pq_bound, rank_index) =
+        build_pq_bound_if_eligible(&vectors, &config, clustered.rank_index)?;
+
+    // Landmark construction: only when PQ overlay is active (landmarks are
+    // used in admit_neighbor_pq_deferred which only runs when pq_active()).
+    // Building landmarks without PQ wastes build time and memory.
+    let landmark_index = if pq_bound.is_some() {
+        build_landmark_index_if_enabled(&vectors, &config)?
+    } else {
+        None
+    };
+
+    let vectors = build_runtime_vectors(config.vector_runtime_path, vectors, &rank_index)?;
     let resolved_vector_runtime_path = vectors.resolved_path();
 
     tracing::info!(
         nodes = node_to_id.len(),
         graph_levels = graph.level_count(),
         clusters = clustered.effective_cluster_count,
+        pq_bound_active = pq_bound.is_some(),
+        landmark_count = landmark_index.as_ref().map_or(0, crate::dfrr::landmarks::LandmarkIndex::n_landmarks),
         configured_vector_runtime_path = ?config.vector_runtime_path,
         resolved_vector_runtime_path = ?resolved_vector_runtime_path,
         "DFRR kernel state initialized with clustering"
@@ -1537,10 +1563,121 @@ fn build_dfrr_state_from_vector_slices(
         configured_vector_runtime_path: config.vector_runtime_path,
         resolved_vector_runtime_path,
         binary_vectors,
-        rank_index: clustered.rank_index,
+        rank_index,
         query_strategy,
         node_to_id,
+        pq_bound,
+        landmark_index,
     })
+}
+
+/// Attempt to build a `PQBound` from a shadow PQ collector, gated by config and
+/// tightness decision.
+///
+/// Returns `(Some(pq_bound), rank_index)` when PQ is activated (decision is
+/// `Integrate` or `Partial`), with PQ CDFs built into the rank index.
+/// Returns `(None, rank_index)` when PQ is unavailable or decision is `Skip`.
+///
+/// Ownership: the `ShadowPQCollector` is consumed via `extract_for_pq_bound(self)`,
+/// which moves the PQ codes (~29MB at 600K) with zero copying. The collector's
+/// observation ring buffer is freed immediately.
+fn build_pq_bound_if_eligible(
+    vectors: &Float32Vectors,
+    config: &DfrrKernelConfig,
+    rank_index: RankIndex,
+) -> Result<(Option<crate::dfrr::ub::PQBound>, RankIndex), ErrorEnvelope> {
+    use crate::pq::report::PQDecision;
+    use crate::pq::shadow::ShadowPQCollector;
+
+    let pq_config = match config.pq_bound {
+        Some(ref c) if c.enabled => c,
+        _ => return Ok((None, rank_index)),
+    };
+    let shadow_config = match config.shadow_pq {
+        Some(c) if c.enabled => c,
+        _ => {
+            tracing::debug!("PQ UB enabled but shadow PQ disabled — skipping PQ bound");
+            return Ok((None, rank_index));
+        },
+    };
+
+    // 1. Build shadow PQ collector (trains codebook + encodes all vectors).
+    let collector = ShadowPQCollector::build(vectors, shadow_config).map_err(|error| {
+        ErrorEnvelope::unexpected(
+            ErrorCode::new("vector", "dfrr_pq_build"),
+            format!("shadow PQ collector build failed: {error}"),
+            ErrorClass::NonRetriable,
+        )
+    })?;
+
+    // 2. Extract report (borrow) → evaluate decision gate.
+    let report = collector.report();
+    let decision = report.decision();
+    tracing::info!(
+        ?decision,
+        sample_count = report.sample_count,
+        median_ratio = report.overall.median,
+        "PQ tightness decision evaluated"
+    );
+
+    // Only block on explicit Skip (500+ observations prove PQ is too loose).
+    // Insufficient (no observations on warm path) → optimistically activate
+    // so PQ UB is available from the first query.
+    if decision == PQDecision::Skip {
+        tracing::info!(
+            "PQ bounds explicitly skipped — tightness report indicates bounds are too loose"
+        );
+        return Ok((None, rank_index));
+    }
+
+    // 3. Consume collector → PQBound (codes MOVED, observation buffer freed).
+    let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+    let pq_bound = crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors).map_err(|error| {
+        ErrorEnvelope::invariant(
+            ErrorCode::new("vector", "dfrr_pq_bound_build"),
+            format!("PQ bound construction failed: {error}"),
+        )
+    })?;
+
+    // 4. Build PQ-distance CDFs in the rank index for ClusterPercentile composition.
+    let mut rank_index = rank_index;
+    rank_index.build_pq_cdf(&pq_bound);
+    tracing::info!(
+        ?decision,
+        n_vectors,
+        safety_margin = pq_config.safety_margin,
+        "PQ bound constructed and PQ CDFs built"
+    );
+
+    Ok((Some(pq_bound), rank_index))
+}
+
+/// Build a `LandmarkIndex` if the PQ bound config has landmarks enabled.
+fn build_landmark_index_if_enabled(
+    vectors: &Float32Vectors,
+    config: &DfrrKernelConfig,
+) -> Result<Option<crate::dfrr::landmarks::LandmarkIndex>, ErrorEnvelope> {
+    let pq_config = match config.pq_bound {
+        Some(ref c) if c.landmark.enabled => c,
+        _ => return Ok(None),
+    };
+
+    let landmark_index = crate::dfrr::landmarks::LandmarkIndex::build(vectors, pq_config.landmark)
+        .map_err(|error| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_landmark_build"),
+                format!("landmark index build failed: {error}"),
+                ErrorClass::NonRetriable,
+            )
+        })?;
+
+    tracing::info!(
+        n_landmarks = landmark_index.n_landmarks(),
+        n_vectors = vectors.len(),
+        "landmark index built"
+    );
+
+    Ok(Some(landmark_index))
 }
 
 /// Create an empty DFRR state for an empty index.
@@ -1588,6 +1725,8 @@ fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnv
         rank_index,
         query_strategy,
         node_to_id: Vec::new(),
+        pq_bound: None,
+        landmark_index: None,
     })
 }
 

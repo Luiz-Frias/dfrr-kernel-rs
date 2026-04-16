@@ -116,7 +116,8 @@ impl ShadowPQCollector {
         let n_vectors = vectors.len();
         let dimension = vectors.dimension();
 
-        // Pre-encode all vectors.
+        // Pre-encode all vectors. Each vector is L2-normalized before encoding
+        // to match the normalized codebook (trained on normalized vectors).
         let mut codes = Vec::with_capacity(n_vectors * n_sub);
         let mut scratch = vec![0.0_f32; dimension];
         for i in 0..n_vectors {
@@ -128,6 +129,14 @@ impl ShadowPQCollector {
                     reason: format!("dequantize node {i}: {e}"),
                 }
             })?;
+            // L2-normalize to match the normalized codebook.
+            let norm_sq: f32 = scratch.iter().map(|x| x * x).sum();
+            if norm_sq > f32::EPSILON {
+                let inv_norm = 1.0 / norm_sq.sqrt();
+                for x in &mut scratch {
+                    *x *= inv_norm;
+                }
+            }
             let code = codebook.encode(&scratch)?;
             codes.extend_from_slice(&code);
         }
@@ -150,7 +159,10 @@ impl ShadowPQCollector {
     ///
     /// Returns [`PQError`] if the query dimension doesn't match the codebook.
     pub fn build_query_table(&self, query: &[f32]) -> Result<Vec<f32>, PQError> {
-        self.codebook.build_distance_table(query)
+        let mut table = Vec::with_capacity(self.n_sub * self.codebook.n_centroids());
+        self.codebook
+            .fill_distance_table_normalized_query(query, &mut table)?;
+        Ok(table)
     }
 
     /// Recommend an upfront reservation for a query batch.
@@ -294,6 +306,32 @@ impl ShadowPQCollector {
     pub const fn is_enabled(&self) -> bool {
         self.config.enabled
     }
+
+    /// Extract the codebook and pre-encoded codes for [`PQBound`](crate::dfrr::ub::PQBound)
+    /// construction.
+    ///
+    /// **Consumes** the collector (by value). The `codes: Vec<u8>` is moved
+    /// (zero-copy ownership transfer). The observation ring buffer is dropped,
+    /// freeing ~260KB.
+    ///
+    /// Returns `(codebook, codes, n_vectors)`.
+    ///
+    /// # Usage
+    ///
+    /// Call at promotion time after [`report`](Self::report) has been extracted:
+    ///
+    /// ```ignore
+    /// let report = collector.report();
+    /// let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
+    /// let pq_bound = PQBound::new(codebook, codes, n_vectors)?;
+    /// ```
+    #[must_use]
+    pub fn extract_for_pq_bound(self) -> (Arc<PQCodebook>, Vec<u8>, usize) {
+        let n_vectors = self.codes.len().checked_div(self.n_sub).unwrap_or(0);
+        // `self.observations` (Mutex<ObservationBuffer>) is dropped here,
+        // freeing the ring buffer allocation.
+        (self.codebook, self.codes, n_vectors)
+    }
 }
 
 /// Create a shadow observation from true and PQ distances.
@@ -393,6 +431,31 @@ mod tests {
         let dist = collector.shadow_distance(&table, node);
         assert!(dist.is_some());
         assert!(dist.unwrap() >= 0.0);
+    }
+
+    #[test]
+    fn build_query_table_normalizes_non_unit_queries() {
+        let vectors = fixture_vectors();
+        let config = tiny_shadow_config();
+        let collector = ShadowPQCollector::build(&vectors, config).unwrap();
+
+        let query = vec![0.5_f32; 8];
+        let table = collector.build_query_table(&query).unwrap();
+
+        let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let normalized_query: Vec<f32> = query.iter().map(|x| x / norm).collect();
+        let expected = collector
+            .codebook
+            .build_distance_table(&normalized_query)
+            .unwrap();
+
+        assert_eq!(table.len(), expected.len());
+        for (actual, expected) in table.iter().zip(expected.iter()) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "expected normalized table entry {expected}, got {actual}"
+            );
+        }
     }
 
     #[test]

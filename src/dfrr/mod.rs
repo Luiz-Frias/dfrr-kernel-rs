@@ -11,10 +11,14 @@
 pub mod batch;
 /// Clustering for real distance-based rank initialization.
 pub mod clustering;
+/// Cone-based angular pruning for DFRR search (Phase 09 M2).
+pub mod cone;
 /// Shared cosine-distance helpers.
 pub(crate) mod distance;
 /// Bucketed frontier with rank-percentile bands.
 pub mod frontier;
+/// Landmark-based triangle inequality bounds for per-candidate lower bounds.
+pub mod landmarks;
 /// Pivot selection for DFRR search descent.
 pub mod pivots;
 /// Software prefetch hints for graph traversal cache optimization.
@@ -23,3 +27,5 @@ pub(crate) mod prefetch;
 pub mod rank;
 /// Core DFRR search loop with rank-based frontier.
 pub mod search;
+/// PQ upper bound types for frontier ordering (Phase 09).
+pub mod ub;

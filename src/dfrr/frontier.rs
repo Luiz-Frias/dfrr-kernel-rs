@@ -20,6 +20,12 @@
 //! their raw distance scale.
 
 use crate::dfrr::rank::{ClusterId, RankIndex};
+
+/// Floor for `min_ub` in EIG score denominator. Prevents division by zero
+/// when a candidate is PQ-identical to the query (`min_ub = 0.0`).
+/// Small enough (~1 billionth) to not shift scores for realistic distances
+/// (cosine distances in practice are >= ~1e-4).
+const EIG_MIN_UB_FLOOR: f64 = 1e-9;
 use crate::errors::FrontierError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
@@ -29,7 +35,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 /// Configuration for the bucketed frontier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FrontierConfig {
     /// Number of rank-percentile buckets.
     pub bucket_count: usize,
@@ -43,6 +49,116 @@ pub struct FrontierConfig {
     /// Whether to refine boundaries after first expansion pull (default: true).
     #[serde(default = "default_true")]
     pub refine_after_first_pull: bool,
+    /// Pull selection policy (default: `RankMerge` — current behavior).
+    #[serde(default)]
+    pub pull_policy: PullPolicy,
+    /// Hot-region boost factor for EIG-guided pull (default: 1.5).
+    ///
+    /// Buckets with high `recent_wins / total_pulls` ratio (= they're producing
+    /// candidates that improve top-k) receive a multiplicative priority boost.
+    /// A bucket with 50% win rate and boost=1.5 gets 1.75x pull priority.
+    ///
+    /// Set to 1.0 to disable hot-region boosting. Only effective when
+    /// `pull_policy` is `EigGuided`.
+    #[serde(default = "default_hot_region_boost")]
+    pub hot_region_boost: f32,
+}
+
+const fn default_hot_region_boost() -> f32 {
+    1.5
+}
+
+/// Policy for selecting which bucket to pull from in `pull_small`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullPolicy {
+    /// K-way merge: always pull the globally best-ranked candidate across all
+    /// buckets. Current default behavior.
+    #[default]
+    RankMerge,
+    /// EIG-guided: select the bucket with the highest Expected Information Gain
+    /// score, then pull from that bucket. Concentrates compute where uncertainty
+    /// is highest. Requires PQ UB overlay to be active for meaningful variance.
+    EigGuided,
+}
+
+/// Per-bucket statistics for EIG-guided pull selection.
+///
+/// Tracks running variance of PQ UB distances, live candidate count, and
+/// win/pull ratios. Updated incrementally on push — no recomputation needed.
+///
+/// `Copy` — these are 40 bytes of scalars, trivially copyable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BucketStats {
+    /// Minimum PQ UB distance in this bucket.
+    pub min_ub: f32,
+    /// Running sum of UB distances (for mean computation).
+    sum_ub: f64,
+    /// Running sum of squared UB distances (for variance computation).
+    sum_sq_ub: f64,
+    /// Number of push operations that contributed to running stats.
+    push_count: usize,
+    /// Number of candidates pulled from this bucket.
+    pub total_pulls: u32,
+    /// Number of recent pulls that improved `best_true` (hot-region signal).
+    pub recent_wins: u32,
+}
+
+impl BucketStats {
+    /// Update running statistics with a new PQ UB distance observation.
+    fn observe(&mut self, ub_distance: f32) {
+        if !ub_distance.is_finite() {
+            return;
+        }
+        let d = f64::from(ub_distance);
+        self.sum_ub += d;
+        self.sum_sq_ub = d.mul_add(d, self.sum_sq_ub);
+        self.push_count += 1;
+        if ub_distance < self.min_ub || self.push_count == 1 {
+            self.min_ub = ub_distance;
+        }
+    }
+
+    /// Reset observation-derived UB statistics while preserving pull history.
+    const fn reset_observations(&mut self) {
+        self.min_ub = 0.0;
+        self.sum_ub = 0.0;
+        self.sum_sq_ub = 0.0;
+        self.push_count = 0;
+    }
+
+    /// Variance of observed UB distances: `E[X²] - E[X]²`.
+    #[must_use]
+    fn variance(&self) -> f64 {
+        if self.push_count < 2 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "push_count is small relative to f64 precision"
+        )]
+        let n = self.push_count as f64;
+        let mean = self.sum_ub / n;
+        let mean_sq = self.sum_sq_ub / n;
+        (-mean).mul_add(mean, mean_sq).max(0.0)
+    }
+
+    /// EIG score: high variance × large bucket × low `min_ub` = high information gain.
+    ///
+    /// This is the Rao-Blackwellized action selection from BED-LLM Primitive 3:
+    /// pull from the bucket that teaches you the most about the frontier, not
+    /// just the bucket with the lowest rank.
+    #[must_use]
+    fn eig_score(&self, live_count: usize) -> f64 {
+        let variance = self.variance();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "live_count is small relative to f64 precision"
+        )]
+        let informativeness = variance * live_count as f64;
+        let attractiveness = 1.0 / (f64::from(self.min_ub) + EIG_MIN_UB_FLOOR);
+        informativeness * attractiveness
+    }
 }
 
 const fn default_true() -> bool {
@@ -79,6 +195,8 @@ impl Default for FrontierConfig {
             split_threshold: 64,
             adaptive_bucket_widths: true,
             refine_after_first_pull: true,
+            pull_policy: PullPolicy::default(),
+            hot_region_boost: default_hot_region_boost(),
         }
     }
 }
@@ -114,6 +232,8 @@ pub enum FrontierQuality {
 struct FrontierBucket {
     heap: BinaryHeap<Reverse<FrontierHeapEntry>>,
     live_len: usize,
+    /// Running statistics for EIG-guided pull selection.
+    stats: BucketStats,
 }
 
 impl FrontierBucket {
@@ -327,6 +447,7 @@ impl BucketedFrontier {
                         generation,
                     ));
                     bucket.live_len += 1;
+                    bucket.stats.observe(raw_distance);
                 }
             },
             Entry::Vacant(vac) => {
@@ -353,9 +474,24 @@ impl BucketedFrontier {
                         generation,
                     ));
                     bucket.live_len += 1;
+                    bucket.stats.observe(raw_distance);
                 }
             },
         }
+    }
+
+    /// Record a "win" for a bucket — the pulled candidate improved `best_true`.
+    /// Used by hot-region boosting (B5) to prioritize productive buckets.
+    pub fn record_win(&mut self, bucket_idx: usize) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.stats.recent_wins += 1;
+        }
+    }
+
+    /// Access per-bucket statistics (read-only, for metrics/diagnostics).
+    #[must_use]
+    pub fn bucket_stats(&self, bucket_idx: usize) -> Option<&BucketStats> {
+        self.buckets.get(bucket_idx).map(|b| &b.stats)
     }
 
     fn is_entry_live_for_bucket(&self, bucket_idx: usize, entry: &FrontierHeapEntry) -> bool {
@@ -486,8 +622,12 @@ impl BucketedFrontier {
             slot.quality = entry.quality;
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            // Update EIG stats for the destination bucket so split-off buckets
+            // have accurate variance/min_ub and remain selectable by pull_small_eig.
+            bucket.stats.observe(entry.raw_distance.into_inner());
             bucket.push_heap_entry(entry);
             bucket.live_len += 1;
+            bucket.stats.observe(entry.raw_distance.into_inner());
         }
     }
 
@@ -500,6 +640,11 @@ impl BucketedFrontier {
     /// the configured `pull_size`.
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
+
+        // EIG-guided: pick the bucket with highest information gain and pull from it.
+        if self.config.pull_policy == PullPolicy::EigGuided {
+            return self.pull_small_eig(pull_count);
+        }
 
         // Collect heads from all active (non-complete, non-empty) buckets.
         let mut streams: Vec<(usize, FrontierHeapEntry)> = Vec::new();
@@ -562,6 +707,71 @@ impl BucketedFrontier {
 
     /// Check if any non-complete bucket exceeds the split threshold.
     #[must_use]
+    /// EIG-guided pull: select the bucket with highest information gain score,
+    /// then pull `k` candidates from that bucket only.
+    ///
+    /// EIG score = variance × `live_count` / (`min_ub` + ε). High variance + large
+    /// bucket + low `min_ub` = high information gain. This is the Rao-Blackwellized
+    /// action selection from BED-LLM Primitive 3.
+    fn pull_small_eig(&mut self, k: usize) -> Vec<FrontierEntry> {
+        // Find the active bucket with the highest EIG score.
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = f64::NEG_INFINITY;
+
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+            let Some(bucket) = self.buckets.get(idx) else {
+                continue;
+            };
+            if bucket.is_empty() {
+                continue;
+            }
+            let base_score = bucket.stats.eig_score(bucket.live_len);
+            // Hot-region boost: buckets with high win rate get priority.
+            // win_rate ∈ [0, 1], boost = 1 + win_rate × hot_region_boost.
+            // Cold buckets (win_rate=0) get boost=1.0 (neutral).
+            let win_rate = if bucket.stats.total_pulls > 0 {
+                f64::from(bucket.stats.recent_wins) / f64::from(bucket.stats.total_pulls)
+            } else {
+                0.0
+            };
+            // Formula: 1.0 + win_rate × (boost - 1.0). When boost=1.0 → neutral
+            // (multiplier=1.0 for all win rates). When boost=1.5, a 100% win rate
+            // gives 1.5× priority.
+            let hot_boost = 1.0 + win_rate * (f64::from(self.config.hot_region_boost) - 1.0);
+            let score = base_score * hot_boost;
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(bucket_idx) = best_idx else {
+            return Vec::new();
+        };
+
+        // Pull from the winning bucket.
+        let mut pulled = Vec::with_capacity(k);
+        for _ in 0..k {
+            if let Some(entry) = self.pop_smallest_live(bucket_idx) {
+                pulled.push(entry);
+                // Track pull count for win-rate computation (hot-region, B5).
+                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                    bucket.stats.total_pulls += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        self.compact_bucket_if_needed(bucket_idx);
+        pulled
+    }
+
+    /// Check if any non-complete bucket exceeds the split threshold.
+    #[must_use]
     pub fn too_big(&self) -> bool {
         self.buckets.iter().enumerate().any(|(idx, bucket)| {
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
@@ -603,6 +813,7 @@ impl BucketedFrontier {
             }
             if let Some(bucket) = self.buckets.get_mut(idx) {
                 bucket.live_len = 0;
+                bucket.stats.reset_observations();
             }
 
             if live_entries.len() <= self.config.split_threshold {
@@ -824,6 +1035,7 @@ impl BucketedFrontier {
         for bucket in &mut self.buckets {
             bucket.heap.clear();
             bucket.live_len = 0;
+            bucket.stats.reset_observations();
         }
 
         // Collect entries before mutating buckets (avoids borrow conflict).
@@ -855,6 +1067,7 @@ impl BucketedFrontier {
                     *generation,
                 ));
                 bucket.live_len += 1;
+                bucket.stats.observe(*raw_distance);
             }
         }
     }
@@ -887,6 +1100,12 @@ impl BucketedFrontier {
     /// that buckets created by `median_split` are reachable by subsequent pushes.
     fn rank_to_bucket(&self, rank: f32) -> usize {
         self.rank_to_bucket_with_boundaries(rank)
+    }
+
+    /// Map a rank value to its bucket index (public accessor for hot-region win tracking).
+    #[must_use]
+    pub fn rank_to_bucket_idx(&self, rank: f32) -> usize {
+        self.rank_to_bucket(rank)
     }
 }
 
@@ -1242,6 +1461,46 @@ mod tests {
         assert_eq!(size_after, size_before + 1);
     }
 
+    #[test]
+    fn median_split_rebuilds_eig_stats_for_requeued_entries() {
+        let config = FrontierConfig {
+            bucket_count: 2,
+            pull_size: 4,
+            split_threshold: 3,
+            pull_policy: PullPolicy::EigGuided,
+            ..FrontierConfig::default()
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.10, 0.01);
+        frontier.push_with_rank(make_node(1), 0.20, 0.02);
+        frontier.push_with_rank(make_node(2), 0.70, 0.03);
+        frontier.push_with_rank(make_node(3), 0.90, 0.04);
+
+        frontier.median_split();
+
+        let sizes = frontier.bucket_sizes();
+        assert_eq!(sizes, vec![2, 2]);
+        // After median split, stats are rebuilt from requeued entries.
+        // push_count reflects observations from both original pushes and requeues.
+        assert!(
+            frontier.buckets[0].stats.push_count >= frontier.buckets[0].live_len,
+            "push_count ({}) should be >= live_len ({})",
+            frontier.buckets[0].stats.push_count,
+            frontier.buckets[0].live_len,
+        );
+        assert!(
+            frontier.buckets[1].stats.push_count >= frontier.buckets[1].live_len,
+            "push_count ({}) should be >= live_len ({})",
+            frontier.buckets[1].stats.push_count,
+            frontier.buckets[1].live_len,
+        );
+        assert!(
+            frontier.buckets[1].stats.variance() > 0.0,
+            "target bucket must observe requeued entries for EIG scoring"
+        );
+    }
+
     // P05.M2.12 — cross-cluster candidates sorted correctly by rank
     #[test]
     fn p05_m2_12_cross_cluster_sorted_by_rank() {
@@ -1518,6 +1777,60 @@ mod tests {
             "entry with rank 0.95 should land in the newly created bucket, \
              but bucket sizes are {sizes:?}"
         );
+    }
+
+    #[test]
+    fn refine_boundaries_rebuilds_bucket_stats_from_live_entries() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 4,
+            pull_size: 4,
+            split_threshold: 64,
+            pull_policy: PullPolicy::EigGuided,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        let entries = [
+            (0_u32, 0.10_f32, 0.01_f32),
+            (1, 0.20, 0.02),
+            (2, 0.30, 0.03),
+            (3, 0.40, 0.04),
+            (4, 0.70, 0.70),
+            (5, 0.80, 0.71),
+            (6, 0.90, 0.72),
+            (7, 1.00, 0.73),
+        ];
+
+        for (node, raw_distance, rank) in entries {
+            frontier.push_with_rank(make_node(node), raw_distance, rank);
+        }
+
+        frontier.refine_boundaries_from_entries();
+
+        let live_counts: Vec<usize> = frontier
+            .buckets
+            .iter()
+            .map(|bucket| bucket.live_len)
+            .collect();
+        // Exact distribution depends on bucket boundary computation.
+        // Verify total is preserved and all buckets have entries.
+        assert_eq!(
+            live_counts.iter().sum::<usize>(),
+            8,
+            "total live count preserved"
+        );
+        assert!(
+            live_counts.iter().all(|&c| c > 0),
+            "all buckets should have entries after refine"
+        );
+        for (bucket_idx, bucket) in frontier.buckets.iter().enumerate() {
+            assert!(
+                bucket.stats.push_count >= bucket.live_len,
+                "bucket {bucket_idx} push_count ({}) should be >= live_len ({})",
+                bucket.stats.push_count,
+                bucket.live_len,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

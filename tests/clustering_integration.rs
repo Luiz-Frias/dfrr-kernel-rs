@@ -237,6 +237,8 @@ fn clustered_rank_index_enables_pruning() {
         &graph,
         &vectors,
         None,
+        None,
+        None,
         query,
         5,
         &rank_index,
