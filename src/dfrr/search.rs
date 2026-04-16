@@ -242,6 +242,16 @@ pub struct DfrrLoopConfig {
     /// Higher EMA alpha used when new evidence is especially informative.
     #[serde(default = "default_routing_high_info_alpha")]
     pub routing_high_info_alpha: f64,
+    /// Signed bias for recent-win influence inside the statistical gate.
+    /// `+1.0` reproduces the original "favor recent winners" behavior,
+    /// `0.0` neutralizes the term, and `-1.0` flips the preference to favor
+    /// buckets with the weakest recent win history.
+    #[serde(default = "default_routing_recent_win_bias")]
+    pub routing_recent_win_bias: f64,
+    /// Controls whether candidate evaluation uses the inner Rayon path.
+    /// This is independent from multi-bucket / multi-pivot parallelism.
+    #[serde(default)]
+    pub candidate_eval_parallelism: CandidateEvalParallelism,
 }
 
 /// Controls when true cosine distance is computed in the PQ UB search path.
@@ -256,6 +266,22 @@ pub enum PqScoringMode {
     /// computations for candidates pruned by completeness before pulling.
     /// Only beneficial at large N (400K+) where bucket pruning is aggressive.
     Deferred,
+    /// Start in immediate mode, then switch to deferred mode once the top-k
+    /// admission threshold exists and exact PQ pruning can contribute.
+    AdaptiveDeferred,
+}
+
+/// Controls the inner candidate-evaluation Rayon path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateEvalParallelism {
+    /// Evaluate candidates serially.
+    #[default]
+    Off,
+    /// Evaluate candidates in parallel once the batch reaches the kernel threshold.
+    Auto,
+    /// Always use the candidate-level Rayon path.
+    Always,
 }
 
 /// Controls how landmark geometry participates in search.
@@ -395,6 +421,8 @@ impl Default for DfrrLoopConfig {
             routing_min_bucket_pull_samples: default_routing_min_bucket_pull_samples(),
             routing_stable_alpha: default_routing_stable_alpha(),
             routing_high_info_alpha: default_routing_high_info_alpha(),
+            routing_recent_win_bias: default_routing_recent_win_bias(),
+            candidate_eval_parallelism: CandidateEvalParallelism::default(),
         }
     }
 }
@@ -423,6 +451,10 @@ const fn default_routing_high_info_alpha() -> f64 {
     0.35
 }
 
+const fn default_routing_recent_win_bias() -> f64 {
+    -1.0
+}
+
 /// Result of a DFRR search, including diagnostic info.
 #[derive(Debug, Clone)]
 pub struct DfrrSearchResult {
@@ -432,6 +464,33 @@ pub struct DfrrSearchResult {
     pub expansions: usize,
     /// Detailed search metrics for observability.
     pub metrics: DfrrSearchMetrics,
+}
+
+const fn should_parallelize_candidate_eval(
+    mode: CandidateEvalParallelism,
+    pending_len: usize,
+) -> bool {
+    match mode {
+        CandidateEvalParallelism::Off => false,
+        CandidateEvalParallelism::Auto => pending_len >= PARALLEL_PENDING_EVAL_THRESHOLD,
+        CandidateEvalParallelism::Always => true,
+    }
+}
+
+const fn resolved_pq_scoring_mode(
+    configured: PqScoringMode,
+    threshold_initialized: bool,
+) -> PqScoringMode {
+    match configured {
+        PqScoringMode::AdaptiveDeferred => {
+            if threshold_initialized {
+                PqScoringMode::Deferred
+            } else {
+                PqScoringMode::Immediate
+            }
+        },
+        mode => mode,
+    }
 }
 
 const MIN_CONE_ADMITTED_FRACTION_NUMERATOR: usize = 1;
@@ -641,13 +700,16 @@ impl GlobalRoutingStats {
             .update_with_alpha(if is_alpha { 1.0 } else { 0.0 }, alpha);
     }
 
-    fn priors(self) -> RoutingGatePriors {
+    fn priors(self, config: &DfrrLoopConfig) -> RoutingGatePriors {
         let confidence = (self.filter_pass.value_or(1.0)
             + self.witness.value_or(0.0)
             + self.recent_win.value_or(0.0)
             + self.alpha.value_or(0.0))
             / 4.0;
-        RoutingGatePriors { confidence }
+        RoutingGatePriors {
+            confidence,
+            recent_win_bias: config.routing_recent_win_bias,
+        }
     }
 }
 
@@ -688,6 +750,9 @@ fn statistical_gate_ready(
 }
 
 impl SearchState {
+    const WITNESS_RESIDUAL_ALPHA_SCALE: f64 = 0.10;
+    const IMPROVEMENT_DELTA_ALPHA_SCALE: f64 = 0.05;
+
     const fn stable_alpha(config: &DfrrLoopConfig) -> f64 {
         config.routing_stable_alpha
     }
@@ -711,20 +776,24 @@ impl SearchState {
             unit_f64_to_f32(self.global_routing_stats.filter_pass.value_or(1.0));
     }
 
+    fn alpha_from_witness_residual(config: &DfrrLoopConfig, residual: f32) -> f64 {
+        let strength =
+            (f64::from(residual.abs()) / Self::WITNESS_RESIDUAL_ALPHA_SCALE).clamp(0.0, 1.0);
+        Self::stable_alpha(config)
+            + strength * (Self::high_info_alpha(config) - Self::stable_alpha(config))
+    }
+
     fn record_witness(
         &mut self,
         frontier: &mut BucketedFrontier,
         config: &DfrrLoopConfig,
         bucket_idx: usize,
-        positive: bool,
+        signal: WitnessSignal,
     ) {
-        let alpha = if positive {
-            Self::high_info_alpha(config)
-        } else {
-            Self::stable_alpha(config)
-        };
-        frontier.record_witness(bucket_idx, positive, alpha);
-        self.global_routing_stats.record_witness(positive, alpha);
+        let alpha = Self::alpha_from_witness_residual(config, signal.residual);
+        frontier.record_witness(bucket_idx, signal.positive, alpha);
+        self.global_routing_stats
+            .record_witness(signal.positive, alpha);
         self.metrics.global_witness_rate =
             unit_f64_to_f32(self.global_routing_stats.witness.value_or(0.0));
     }
@@ -734,16 +803,12 @@ impl SearchState {
         frontier: &mut BucketedFrontier,
         config: &DfrrLoopConfig,
         bucket_idx: usize,
-        improved: bool,
+        signal: PullResultSignal,
     ) {
-        let alpha = if improved {
-            Self::high_info_alpha(config)
-        } else {
-            Self::stable_alpha(config)
-        };
-        frontier.record_pull_result(bucket_idx, improved, alpha);
+        let alpha = Self::alpha_from_pull_result_signal(config, signal);
+        frontier.record_pull_result(bucket_idx, signal.improved, alpha);
         self.global_routing_stats
-            .record_pull_result(improved, alpha);
+            .record_pull_result(signal.improved, alpha);
         self.metrics.global_recent_win_rate =
             unit_f64_to_f32(self.global_routing_stats.recent_win.value_or(0.0));
     }
@@ -758,6 +823,19 @@ impl SearchState {
             .record_alpha_quality(is_alpha, alpha);
         self.metrics.global_alpha_rate =
             unit_f64_to_f32(self.global_routing_stats.alpha.value_or(0.0));
+    }
+
+    fn alpha_from_pull_result_signal(config: &DfrrLoopConfig, signal: PullResultSignal) -> f64 {
+        if !signal.improved {
+            return Self::stable_alpha(config);
+        }
+        let strength = if signal.threshold_initialized {
+            1.0
+        } else {
+            (f64::from(signal.delta.max(0.0)) / Self::IMPROVEMENT_DELTA_ALPHA_SCALE).clamp(0.0, 1.0)
+        };
+        Self::stable_alpha(config)
+            + strength * (Self::high_info_alpha(config) - Self::stable_alpha(config))
     }
 }
 
@@ -793,11 +871,23 @@ struct CollectedPendingBatch {
     pending: Vec<PendingNeighbor>,
     filter_passes: usize,
     filter_failures: usize,
-    witness_positive: usize,
-    witness_negative: usize,
+    witness_events: Vec<WitnessSignal>,
     cone_pruned: usize,
     cluster_routing_pruned: usize,
     landmark_pruned: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WitnessSignal {
+    positive: bool,
+    residual: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PullResultSignal {
+    improved: bool,
+    delta: f32,
+    threshold_initialized: bool,
 }
 
 enum CandidateCollectionAction {
@@ -810,8 +900,12 @@ enum CandidateCollectionAction {
 enum FilterRejected {
     Cone,
     Allowlist,
-    Bq1 { witness_positive: Option<bool> },
-    Landmark { witness_positive: Option<bool> },
+    Bq1 {
+        witness_signal: Option<WitnessSignal>,
+    },
+    Landmark {
+        witness_signal: Option<WitnessSignal>,
+    },
 }
 
 // Small pending batches are cheaper to evaluate serially than to hand to Rayon.
@@ -857,7 +951,6 @@ enum Bq1Policy {
 struct Bq1State {
     query_dimension: usize,
     query_binary: Vec<u64>,
-    base_max_hamming: Option<u32>,
     max_hamming: Option<u32>,
     base_max_weighted: Option<f32>,
     max_weighted: Option<f32>,
@@ -867,6 +960,7 @@ struct Bq1State {
     percentile_assist_sample_count: usize,
     percentile_assist_target_rank: Option<f32>,
     percentile_sampled: usize,
+    alpha_observations: Vec<Bq1AlphaObservation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,10 +978,19 @@ struct Bq1Distance {
     weighted: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Bq1AlphaObservation {
+    weighted_hamming: f32,
+    normalized_rank: f32,
+    threshold_improved: bool,
+}
+
 const BQ1_ALPHA_RATIO: f32 = 0.60;
 const BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO: f32 = 0.05;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
+const BQ1_ALPHA_POSITIVE_QUANTILE_NUMERATOR: usize = 85;
+const BQ1_ALPHA_POSITIVE_QUANTILE_DENOMINATOR: usize = 100;
 
 impl Bq1Policy {
     fn from_config(
@@ -948,7 +1051,6 @@ impl Bq1Policy {
         Ok(Self::Enabled(Bq1State {
             query_dimension: query_context.dimension(),
             query_binary,
-            base_max_hamming: Some(max_hamming),
             max_hamming: Some(max_hamming),
             base_max_weighted: Some(weighted_cutoff),
             max_weighted: Some(weighted_cutoff),
@@ -958,6 +1060,7 @@ impl Bq1Policy {
             percentile_assist_sample_count,
             percentile_assist_target_rank,
             percentile_sampled: 0,
+            alpha_observations: Vec::with_capacity(percentile_assist_sample_count),
         }))
     }
 
@@ -1049,101 +1152,121 @@ impl Bq1Policy {
         }
     }
 
+    fn witness_residual(&self, hamming: Bq1Distance) -> Option<f32> {
+        let Self::Enabled(state) = self else {
+            return None;
+        };
+        let scale = state.max_weighted.or(state.base_max_weighted)?;
+        if scale <= f32::EPSILON {
+            return None;
+        }
+        let proxy_rank = (hamming.weighted / scale).clamp(0.0, 1.0);
+        Some(state.transport_table.witness_residual(proxy_rank))
+    }
+
     fn record_percentile_observation(
         &mut self,
         hamming: Option<Bq1Distance>,
         distance: f32,
+        threshold_improved: bool,
         rank_context: SearchRankContext<'_>,
         metrics: &mut DfrrSearchMetrics,
-    ) -> Result<(), SearchError> {
+    ) {
         let Some(hamming) = hamming else {
-            return Ok(());
+            return;
         };
         let Self::Enabled(state) = self else {
-            return Ok(());
+            return;
         };
         let Some(target_rank) = state.percentile_assist_target_rank else {
-            return Ok(());
+            return;
         };
         if state.percentile_sampled >= state.percentile_assist_sample_count {
-            return Ok(());
+            return;
         }
 
         state.percentile_sampled += 1;
         metrics.bq1_percentile_sampled += 1;
 
         let Some(rank) = rank_context.percentile_rank(distance) else {
-            return Ok(());
+            return;
         };
         let normalized_rank = state.transport_table.normalize(rank);
-        if normalized_rank > target_rank {
-            return Ok(());
-        }
-
-        metrics.bq1_percentile_good_samples += 1;
-        let Some(base_cutoff) = state.base_max_hamming else {
-            return Ok(());
-        };
-        let hamming_u32 =
-            u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
-                context: "bq1 sampled hamming conversion",
-                value: hamming.raw,
-            })?;
-        if hamming_u32 <= base_cutoff {
-            return Ok(());
-        }
-
         let Some(base_weighted) = state.base_max_weighted else {
-            return Ok(());
+            return;
         };
-        if hamming.weighted <= base_weighted {
-            return Ok(());
+
+        state.alpha_observations.push(Bq1AlphaObservation {
+            weighted_hamming: hamming.weighted,
+            normalized_rank,
+            threshold_improved,
+        });
+
+        if threshold_improved {
+            metrics.bq1_percentile_good_samples += 1;
         }
 
-        let next_cutoff = match state.max_weighted {
-            Some(current) if current > base_weighted => current.min(hamming.weighted),
-            _ => hamming.weighted,
-        };
-        if state.max_weighted != Some(next_cutoff) {
-            let previous = state.max_weighted;
-            state.max_weighted = Some(next_cutoff);
-            metrics.bq1_percentile_cutoff_updates += 1;
-            trace!(
-                phase = "bq1_percentile_update",
-                sampled_hamming = hamming_u32,
-                sampled_weighted = hamming.weighted,
-                rank,
-                normalized_rank,
-                target_rank,
-                previous_cutoff = previous.unwrap_or(base_weighted),
-                next_cutoff,
-                "dfrr updated bq1 cutoff from percentile assist"
-            );
+        let positives: Vec<Bq1AlphaObservation> = state
+            .alpha_observations
+            .iter()
+            .copied()
+            .filter(|obs| obs.threshold_improved)
+            .collect();
+        if positives.is_empty() {
+            return;
         }
 
-        let learned_alpha = state
-            .max_weighted
+        let mut positive_hamming: Vec<f32> =
+            positives.iter().map(|obs| obs.weighted_hamming).collect();
+        positive_hamming.sort_by(f32::total_cmp);
+        let quantile_idx = ((positive_hamming.len() - 1) * BQ1_ALPHA_POSITIVE_QUANTILE_NUMERATOR)
+            .div_ceil(BQ1_ALPHA_POSITIVE_QUANTILE_DENOMINATOR);
+        let quantile_alpha = positive_hamming
+            .get(quantile_idx)
+            .copied()
             .unwrap_or(base_weighted)
-            .min(hamming.weighted);
-        if state
-            .alpha_weighted
-            .is_none_or(|current| learned_alpha > current)
-        {
+            .clamp(0.0, base_weighted);
+
+        let positive_support = f64::from(u32::try_from(positives.len()).unwrap_or(u32::MAX))
+            / f64::from(
+                u32::try_from(state.percentile_assist_sample_count.max(1)).unwrap_or(u32::MAX),
+            );
+        let cluster_confidence = positives
+            .iter()
+            .map(|obs| {
+                if target_rank <= f32::EPSILON {
+                    0.0_f64
+                } else {
+                    f64::from(((target_rank - obs.normalized_rank) / target_rank).clamp(0.0, 1.0))
+                }
+            })
+            .sum::<f64>()
+            / f64::from(u32::try_from(positives.len()).unwrap_or(u32::MAX));
+        let smoothing = unit_f64_to_f32((positive_support * cluster_confidence).clamp(0.0, 1.0));
+        let prior_alpha = base_weighted * BQ1_ALPHA_RATIO;
+        let learned_alpha = smoothing.mul_add(quantile_alpha - prior_alpha, prior_alpha);
+
+        if state.alpha_weighted != Some(learned_alpha) {
             let previous_alpha = state.alpha_weighted;
             state.alpha_weighted = Some(learned_alpha);
+            metrics.bq1_percentile_cutoff_updates += 1;
             trace!(
                 phase = "bq1_alpha_update",
+                sampled_hamming = hamming.raw,
                 sampled_weighted = hamming.weighted,
+                threshold_improved,
                 rank,
                 normalized_rank,
                 target_rank,
-                previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
+                positive_support,
+                cluster_confidence,
+                prior_alpha,
+                quantile_alpha,
+                previous_alpha = previous_alpha.unwrap_or(prior_alpha),
                 next_alpha = learned_alpha,
-                "dfrr updated adaptive alpha threshold from sampled good candidate"
+                "dfrr updated adaptive alpha threshold from threshold-improver observations"
             );
         }
-
-        Ok(())
     }
 
     const fn alpha_weighted(&self) -> Option<f32> {
@@ -2942,6 +3065,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
                     routing_rank: rank_context.routing_priority_rank(true_dist)?,
                     candidate_lower_bound: entry.candidate_lower_bound,
                     candidate_pq_lower_bound: entry.candidate_pq_lower_bound,
+                    deferred_pq: false,
                     quality: entry.quality,
                 });
             }
@@ -2957,6 +3081,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
             routing_rank: rank_context.routing_priority_rank(candidate.distance())?,
             candidate_lower_bound: 0.0,
             candidate_pq_lower_bound: 0.0,
+            deferred_pq: false,
             quality: FrontierQuality::Unclassified,
         });
     }
@@ -3088,8 +3213,12 @@ fn expand_level<V: VectorStore + Sync>(
             refined = true;
         }
 
-        let (multi_bucket_batches, batch) =
-            pull_expansion_batches(frontier, config, state.global_routing_stats.priors(), state);
+        let (multi_bucket_batches, batch) = pull_expansion_batches(
+            frontier,
+            config,
+            state.global_routing_stats.priors(config),
+            state,
+        );
         if batch.is_empty() {
             break;
         }
@@ -3115,9 +3244,10 @@ fn expand_level<V: VectorStore + Sync>(
         // only. Score them now with true cosine before expanding neighbors.
         // In Immediate mode, this block is skipped — scoring already
         // happened at push time in admit_neighbor_pq_immediate.
-        prime_deferred_batch(&batch, execution, config, state)?;
-
         let threshold_before_expand = state.best_results.admission_threshold();
+        let effective_pq_scoring_mode =
+            resolved_pq_scoring_mode(config.pq_scoring_mode, threshold_before_expand.is_some());
+        prime_deferred_batch(&batch, execution, state)?;
         if multi_bucket_batches.len() > 1 {
             expand_bucket_batches(
                 frontier,
@@ -3127,7 +3257,7 @@ fn expand_level<V: VectorStore + Sync>(
                 &multi_bucket_batches,
                 rank_context,
                 config,
-                config.pq_scoring_mode,
+                effective_pq_scoring_mode,
                 state,
             )?;
         } else {
@@ -3139,19 +3269,20 @@ fn expand_level<V: VectorStore + Sync>(
                 &batch,
                 rank_context,
                 config,
-                config.pq_scoring_mode,
+                effective_pq_scoring_mode,
                 state,
             )?;
         }
         let threshold_after_expand = state.best_results.admission_threshold();
-        let improved = threshold_improved(threshold_before_expand, threshold_after_expand);
+        let pull_signal =
+            threshold_improvement_signal(threshold_before_expand, threshold_after_expand);
         record_iteration_pull_results(
             frontier,
             config,
             state,
             &multi_bucket_batches,
             &batch,
-            improved,
+            pull_signal,
         );
 
         if frontier.too_big() {
@@ -3213,14 +3344,16 @@ fn pull_expansion_batches(
 fn prime_deferred_batch<V: VectorStore + Sync>(
     batch: &[FrontierEntry],
     execution: SearchExecutionContext<'_, V>,
-    config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    if !(execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred) {
+    if !execution.pq_active() || !batch.iter().any(|entry| entry.deferred_pq) {
         return Ok(());
     }
 
     for entry in batch {
+        if !entry.deferred_pq {
+            continue;
+        }
         let true_dist = cosine_distance(
             execution.query,
             entry.node,
@@ -3255,11 +3388,11 @@ fn candidate_landmark_lower_bound<V: VectorStore>(
 
 fn exact_landmark_bucket_completion_active<V: VectorStore>(
     execution: SearchExecutionContext<'_, V>,
-    config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
     state: &SearchState,
 ) -> bool {
     execution.pq_active()
-        && config.pq_scoring_mode == PqScoringMode::Deferred
+        && pq_scoring_mode == PqScoringMode::Deferred
         && state.landmark_use.uses_candidate_lower_bound()
         && execution.landmark_index.is_some()
         && state.query_landmark_distances.is_some()
@@ -3268,9 +3401,9 @@ fn exact_landmark_bucket_completion_active<V: VectorStore>(
 
 fn exact_pq_bucket_completion_active<V: VectorStore>(
     execution: SearchExecutionContext<'_, V>,
-    config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
 ) -> bool {
-    execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred
+    execution.pq_active() && pq_scoring_mode == PqScoringMode::Deferred
 }
 
 fn record_iteration_pull_results(
@@ -3279,7 +3412,7 @@ fn record_iteration_pull_results(
     state: &mut SearchState,
     multi_bucket_batches: &[crate::dfrr::frontier::BucketPullBatch],
     batch: &[FrontierEntry],
-    improved: bool,
+    pull_signal: PullResultSignal,
 ) {
     let mut source_buckets = BTreeSet::new();
     if multi_bucket_batches.is_empty() {
@@ -3292,7 +3425,7 @@ fn record_iteration_pull_results(
         }
     }
     for bucket_idx in source_buckets {
-        state.record_pull_result(frontier, config, bucket_idx, improved);
+        state.record_pull_result(frontier, config, bucket_idx, pull_signal);
     }
 }
 
@@ -3324,6 +3457,7 @@ fn expand_batch_neighbors<V: VectorStore + Sync>(
         execution,
         state.workspace.pq_table.as_ref(),
         pq_scoring_mode,
+        config.candidate_eval_parallelism,
         &pending,
         &mut evaluated,
     )?;
@@ -3376,6 +3510,7 @@ fn expand_bucket_batches<V: VectorStore + Sync>(
                 execution,
                 state.workspace.pq_table.as_ref(),
                 pq_scoring_mode,
+                config.candidate_eval_parallelism,
                 &collected.pending,
                 &mut evaluated,
             )?;
@@ -3388,11 +3523,8 @@ fn expand_bucket_batches<V: VectorStore + Sync>(
         state.metrics.cluster_routing_pruned += collected.cluster_routing_pruned;
         state.metrics.landmark_pruned += collected.landmark_pruned;
 
-        for _ in 0..collected.witness_positive {
-            state.record_witness(frontier, config, collected.source_bucket_idx, true);
-        }
-        for _ in 0..collected.witness_negative {
-            state.record_witness(frontier, config, collected.source_bucket_idx, false);
+        for signal in collected.witness_events {
+            state.record_witness(frontier, config, collected.source_bucket_idx, signal);
         }
         for _ in 0..collected.filter_failures {
             state.record_filter_result(frontier, config, collected.source_bucket_idx, false);
@@ -3479,8 +3611,8 @@ fn collect_pending_neighbors<V: VectorStore>(
 
             let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
-            if let Some(witness_positive) = bq1_witness_signal(bq1_hamming, bq1_decision, state) {
-                state.record_witness(frontier, config, source_bucket_idx, witness_positive);
+            if let Some(signal) = bq1_witness_signal(bq1_hamming, bq1_decision, state) {
+                state.record_witness(frontier, config, source_bucket_idx, signal);
             }
             if bq1_decision == Bq1Decision::Skipped {
                 trace!(
@@ -3560,8 +3692,7 @@ fn collect_pending_neighbors_for_bucket_batch<V: VectorStore>(
         pending: Vec::new(),
         filter_passes: 0,
         filter_failures: 0,
-        witness_positive: 0,
-        witness_negative: 0,
+        witness_events: Vec::new(),
         cone_pruned: 0,
         cluster_routing_pruned: 0,
         landmark_pruned: 0,
@@ -3598,39 +3729,27 @@ fn collect_pending_neighbors_for_bucket_batch<V: VectorStore>(
                         collected.cluster_routing_pruned += 1;
                         collected.filter_failures += 1;
                     },
-                    FilterRejected::Bq1 { witness_positive } => {
-                        if let Some(witness_positive) = witness_positive {
-                            if witness_positive {
-                                collected.witness_positive += 1;
-                            } else {
-                                collected.witness_negative += 1;
-                            }
+                    FilterRejected::Bq1 { witness_signal } => {
+                        if let Some(signal) = witness_signal {
+                            collected.witness_events.push(signal);
                         }
                         collected.filter_failures += 1;
                     },
-                    FilterRejected::Landmark { witness_positive } => {
-                        if let Some(witness_positive) = witness_positive {
-                            if witness_positive {
-                                collected.witness_positive += 1;
-                            } else {
-                                collected.witness_negative += 1;
-                            }
+                    FilterRejected::Landmark { witness_signal } => {
+                        if let Some(signal) = witness_signal {
+                            collected.witness_events.push(signal);
                         }
                         collected.landmark_pruned += 1;
                         collected.filter_failures += 1;
                     },
                 },
                 CandidateCollectionAction::Accepted(pending_neighbor) => {
-                    if let Some(witness_positive) = bq1_witness_signal(
+                    if let Some(signal) = bq1_witness_signal(
                         pending_neighbor.bq1_hamming,
                         pending_neighbor.bq1_decision,
                         state,
                     ) {
-                        if witness_positive {
-                            collected.witness_positive += 1;
-                        } else {
-                            collected.witness_negative += 1;
-                        }
+                        collected.witness_events.push(signal);
                     }
                     collected.filter_passes += 1;
                     pending.push(pending_neighbor);
@@ -3687,7 +3806,7 @@ fn classify_bucket_candidate<V: VectorStore>(
 
     let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
     let bq1_decision = apply_bq1_decision(bq1_hamming, state);
-    let witness_positive = bq1_witness_signal(bq1_hamming, bq1_decision, state);
+    let witness_signal = bq1_witness_signal(bq1_hamming, bq1_decision, state);
     if bq1_decision == Bq1Decision::Skipped {
         trace!(
             phase = "candidate",
@@ -3699,7 +3818,7 @@ fn classify_bucket_candidate<V: VectorStore>(
             "dfrr skipped candidate via bq1"
         );
         return Ok(CandidateCollectionAction::FilterRejected(
-            FilterRejected::Bq1 { witness_positive },
+            FilterRejected::Bq1 { witness_signal },
         ));
     }
 
@@ -3722,7 +3841,7 @@ fn classify_bucket_candidate<V: VectorStore>(
             "dfrr pruned candidate via landmark triangle inequality"
         );
         return Ok(CandidateCollectionAction::FilterRejected(
-            FilterRejected::Landmark { witness_positive },
+            FilterRejected::Landmark { witness_signal },
         ));
     }
 
@@ -3739,6 +3858,7 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
     pq_table: Option<&PQDistanceTable>,
     pq_scoring_mode: PqScoringMode,
+    candidate_eval_parallelism: CandidateEvalParallelism,
     pending: &[PendingNeighbor],
     evaluated: &mut Vec<EvaluatedNeighbor>,
 ) -> Result<(), SearchError> {
@@ -3757,7 +3877,7 @@ fn evaluate_pending_neighbors<V: VectorStore + Sync>(
         )
     };
 
-    if pending.len() < PARALLEL_PENDING_EVAL_THRESHOLD {
+    if !should_parallelize_candidate_eval(candidate_eval_parallelism, pending.len()) {
         let mut scratch = vec![0.0_f32; execution.vectors.dimension()];
         evaluated.reserve(pending.len());
         for pending_neighbor in pending {
@@ -3834,6 +3954,21 @@ fn evaluate_pending_neighbor<V: VectorStore + Sync>(
                 pq_dist: pq.approximate_distance(table, pending_neighbor.node),
             })
         },
+        (true, PqScoringMode::AdaptiveDeferred) => {
+            debug_assert!(
+                false,
+                "adaptive deferred mode must be resolved before evaluation"
+            );
+            Ok(EvaluatedNeighbor::Eager {
+                pending: *pending_neighbor,
+                true_dist: cosine_distance(
+                    execution.query,
+                    pending_neighbor.node,
+                    execution.vectors,
+                    scratch.as_mut_slice(),
+                )?,
+            })
+        },
         (false, _) => Ok(EvaluatedNeighbor::Eager {
             pending: *pending_neighbor,
             true_dist: cosine_distance(
@@ -3908,8 +4043,16 @@ fn apply_evaluated_neighbor_pq_immediate(
     pq_dist: Option<f32>,
 ) -> Result<(), SearchError> {
     state.metrics.expansions += 1;
-    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
+    let threshold_before = state.best_results.admission_threshold();
     state.best_results.insert(pending.node, true_dist);
+    let threshold_after = state.best_results.admission_threshold();
+    record_bq1_percentile_observation(
+        pending.bq1_hamming,
+        true_dist,
+        threshold_improvement_signal(threshold_before, threshold_after).improved,
+        rank_context,
+        state,
+    );
 
     if let Some(pq_dist) = pq_dist {
         state.metrics.pq_ub_evaluated += 1;
@@ -3917,13 +4060,14 @@ fn apply_evaluated_neighbor_pq_immediate(
         let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
         let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
         let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-        frontier.push_with_rank_and_quality(
+        frontier.push_with_rank_and_quality_source(
             pending.node,
             true_dist,
             pq_rank,
             routing_rank,
             candidate_lower_bound,
             0.0,
+            false,
             quality,
         );
         state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -4003,13 +4147,14 @@ fn apply_evaluated_neighbor_pq_deferred(
         })
         .unwrap_or(0.0);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(
+    frontier.push_with_rank_and_quality_source(
         pending.node,
         pq_dist,
         base_rank,
         routing_rank,
         candidate_lower_bound,
         candidate_pq_lower_bound,
+        true,
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -4040,7 +4185,16 @@ fn apply_evaluated_neighbor_eager(
     true_dist: f32,
 ) -> Result<(), SearchError> {
     state.metrics.expansions += 1;
-    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
+    let threshold_before = state.best_results.admission_threshold();
+    state.best_results.insert(pending.node, true_dist);
+    let threshold_after = state.best_results.admission_threshold();
+    record_bq1_percentile_observation(
+        pending.bq1_hamming,
+        true_dist,
+        threshold_improvement_signal(threshold_before, threshold_after).improved,
+        rank_context,
+        state,
+    );
 
     let base_rank = rank_context.frontier_rank(true_dist)?;
     let routing_rank = rank_context.routing_priority_rank(true_dist)?;
@@ -4056,7 +4210,6 @@ fn apply_evaluated_neighbor_eager(
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
-    state.best_results.insert(pending.node, true_dist);
     trace!(
         phase = "candidate",
         level = pending.level,
@@ -4106,7 +4259,8 @@ fn prune_with_best_rank<V: VectorStore>(
             );
         }
 
-        if exact_landmark_bucket_completion_active(execution, config, state)
+        let prune_pq_scoring_mode = resolved_pq_scoring_mode(config.pq_scoring_mode, true);
+        if exact_landmark_bucket_completion_active(execution, prune_pq_scoring_mode, state)
             && let Some(angular_threshold) = state.cached_angular_threshold
         {
             let landmark_pruned = frontier.prune_complete_by_lower_bound_counted(angular_threshold);
@@ -4124,7 +4278,7 @@ fn prune_with_best_rank<V: VectorStore>(
             }
         }
 
-        if exact_pq_bucket_completion_active(execution, config) {
+        if exact_pq_bucket_completion_active(execution, prune_pq_scoring_mode) {
             let pq_bucket_pruned = frontier.prune_complete_by_pq_lower_bound_counted(threshold);
             state.metrics.pq_exact_bucket_pruned += pq_bucket_pruned;
             if pq_bucket_pruned > 0 {
@@ -4177,7 +4331,16 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 &mut state.workspace.scratch,
             )?;
             state.metrics.expansions += 1;
-            record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
+            let threshold_before = state.best_results.admission_threshold();
+            state.best_results.insert(neighbor, distance);
+            let threshold_after = state.best_results.admission_threshold();
+            record_bq1_percentile_observation(
+                bq1_hamming,
+                distance,
+                threshold_improvement_signal(threshold_before, threshold_after).improved,
+                rank_context,
+                state,
+            );
             let base_rank = rank_context.frontier_rank(distance)?;
             let routing_rank = rank_context.routing_priority_rank(distance)?;
             let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, neighbor);
@@ -4192,7 +4355,6 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 quality,
             );
             state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
-            state.best_results.insert(neighbor, distance);
             seeded += 1;
             trace!(
                 phase = "reseed",
@@ -4256,24 +4418,10 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
         // Deferred scoring: only in Deferred mode. In Immediate mode,
         // candidates were already scored at push time — skip to avoid
         // double-counting expansions.
-        if execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred {
-            for entry in &batch {
-                let true_dist = cosine_distance(
-                    execution.query,
-                    entry.node,
-                    execution.vectors,
-                    &mut state.workspace.scratch,
-                )?;
-                state.metrics.deferred_scores += 1;
-                state.metrics.expansions += 1;
-                state.best_results.insert(entry.node, true_dist);
-            }
-
-            // Refresh cached angular threshold after scoring so landmark LB
-            // checks in the subsequent expand_batch_neighbors use a current value.
-            let threshold_after = state.best_results.admission_threshold();
-            state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
-        }
+        prime_deferred_batch(&batch, execution, state)?;
+        let threshold_before_expand = state.best_results.admission_threshold();
+        let effective_pq_scoring_mode =
+            resolved_pq_scoring_mode(config.pq_scoring_mode, threshold_before_expand.is_some());
 
         expand_batch_neighbors(
             frontier,
@@ -4283,7 +4431,7 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
             &batch,
             rank_context,
             config,
-            PqScoringMode::Immediate,
+            effective_pq_scoring_mode,
             state,
         )?;
         prune_with_best_rank(frontier, execution, rank_context, config, level, state)?;
@@ -4521,37 +4669,56 @@ fn bq1_witness_signal(
     hamming: Option<Bq1Distance>,
     decision: Bq1Decision,
     state: &SearchState,
-) -> Option<bool> {
-    let _ = hamming?;
+) -> Option<WitnessSignal> {
+    let hamming = hamming?;
+    let residual = state.bq1_policy.witness_residual(hamming)?;
     match decision {
-        Bq1Decision::Skipped => Some(false),
-        Bq1Decision::Kept => {
-            Some(frontier_quality_from_bq1(hamming, state) == FrontierQuality::Alpha)
-        },
+        Bq1Decision::Skipped => Some(WitnessSignal {
+            positive: false,
+            residual,
+        }),
+        Bq1Decision::Kept => Some(WitnessSignal {
+            positive: frontier_quality_from_bq1(Some(hamming), state) == FrontierQuality::Alpha,
+            residual,
+        }),
         Bq1Decision::Disabled | Bq1Decision::NotApplicable | Bq1Decision::SamplingBypass => None,
     }
 }
 
-const fn threshold_improved(before: Option<f32>, after: Option<f32>) -> bool {
+const fn threshold_improvement_signal(before: Option<f32>, after: Option<f32>) -> PullResultSignal {
     match (before, after) {
-        (None, Some(_)) => true,
-        (Some(prev), Some(next)) => next < prev,
-        _ => false,
+        (None, Some(_)) => PullResultSignal {
+            improved: true,
+            delta: 0.0,
+            threshold_initialized: true,
+        },
+        (Some(prev), Some(next)) if next < prev => PullResultSignal {
+            improved: true,
+            delta: prev - next,
+            threshold_initialized: false,
+        },
+        _ => PullResultSignal {
+            improved: false,
+            delta: 0.0,
+            threshold_initialized: false,
+        },
     }
 }
 
 fn record_bq1_percentile_observation(
     hamming: Option<Bq1Distance>,
     distance: f32,
+    threshold_improved: bool,
     rank_context: SearchRankContext<'_>,
     state: &mut SearchState,
-) -> Result<(), SearchError> {
+) {
     state.bq1_policy.record_percentile_observation(
         hamming,
         distance,
+        threshold_improved,
         rank_context,
         &mut state.metrics,
-    )
+    );
 }
 
 /// Convert best candidates to final `DfrrSearchResult`.
@@ -5215,7 +5382,6 @@ mod tests {
             bq1_policy: Bq1Policy::Enabled(Bq1State {
                 query_dimension: 64,
                 query_binary: vec![0_u64],
-                base_max_hamming: Some(1),
                 max_hamming: Some(1),
                 base_max_weighted: Some(1.0),
                 max_weighted: Some(1.0),
@@ -5225,6 +5391,7 @@ mod tests {
                 percentile_assist_sample_count: 2,
                 percentile_assist_target_rank: Some(0.5),
                 percentile_sampled: 0,
+                alpha_observations: Vec::new(),
             }),
             workspace: SearchWorkspace {
                 scratch: Vec::new(),
@@ -5352,7 +5519,13 @@ mod tests {
             Bq1Decision::Kept,
             &alpha_state,
         );
-        assert_eq!(positive, Some(true));
+        assert!(matches!(
+            positive,
+            Some(WitnessSignal {
+                positive: true,
+                residual,
+            }) if residual.is_finite()
+        ));
 
         let skipped_state = make_bq1_penalty_state();
         let skipped = bq1_witness_signal(
@@ -5363,7 +5536,13 @@ mod tests {
             Bq1Decision::Skipped,
             &skipped_state,
         );
-        assert_eq!(skipped, Some(false));
+        assert!(matches!(
+            skipped,
+            Some(WitnessSignal {
+                positive: false,
+                residual,
+            }) if residual.is_finite()
+        ));
 
         let sampling = bq1_witness_signal(
             Some(Bq1Distance {
@@ -5410,12 +5589,141 @@ mod tests {
         state.metrics.pulls = 2;
         state.record_filter_result(&mut frontier, &config, 0, true);
         state.record_filter_result(&mut frontier, &config, 0, true);
-        state.record_witness(&mut frontier, &config, 0, true);
-        state.record_pull_result(&mut frontier, &config, 0, true);
+        state.record_witness(
+            &mut frontier,
+            &config,
+            0,
+            WitnessSignal {
+                positive: true,
+                residual: 0.1,
+            },
+        );
+        state.record_pull_result(
+            &mut frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.1,
+                threshold_initialized: false,
+            },
+        );
 
         assert!(
             statistical_gate_ready(&frontier, &config, &state),
             "gate should activate once warmup and local evidence thresholds are satisfied"
+        );
+    }
+
+    #[test]
+    fn pull_result_alpha_scales_with_threshold_delta() {
+        let mut small_frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 1,
+            pull_size: 1,
+            split_threshold: 16,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        let mut large_frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 1,
+            pull_size: 1,
+            split_threshold: 16,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        small_frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        large_frontier.push_with_rank(make_node(0), 0.1, 0.1);
+
+        let config = DfrrLoopConfig {
+            routing_stable_alpha: 0.1,
+            routing_high_info_alpha: 0.5,
+            ..DfrrLoopConfig::default()
+        };
+
+        let mut small_state = make_bq1_assist_state();
+        let mut large_state = make_bq1_assist_state();
+
+        small_state.record_pull_result(
+            &mut small_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: false,
+                delta: 0.0,
+                threshold_initialized: false,
+            },
+        );
+        large_state.record_pull_result(
+            &mut large_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: false,
+                delta: 0.0,
+                threshold_initialized: false,
+            },
+        );
+
+        small_state.record_pull_result(
+            &mut small_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.005,
+                threshold_initialized: false,
+            },
+        );
+        large_state.record_pull_result(
+            &mut large_frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.2,
+                threshold_initialized: false,
+            },
+        );
+
+        assert!(
+            large_state.metrics.global_recent_win_rate > small_state.metrics.global_recent_win_rate,
+            "larger admission-threshold movement should drive a stronger EMA update"
+        );
+        assert!(
+            small_state.metrics.global_recent_win_rate > 0.0,
+            "even small positive threshold movement should still register as productive"
+        );
+    }
+
+    #[test]
+    fn candidate_eval_parallelism_mode_controls_inner_rayon_path() {
+        assert!(!should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Off,
+            10
+        ));
+        assert!(!should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Auto,
+            PARALLEL_PENDING_EVAL_THRESHOLD - 1
+        ));
+        assert!(should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Auto,
+            PARALLEL_PENDING_EVAL_THRESHOLD
+        ));
+        assert!(should_parallelize_candidate_eval(
+            CandidateEvalParallelism::Always,
+            1
+        ));
+    }
+
+    #[test]
+    fn adaptive_deferred_waits_for_threshold_initialization() {
+        assert_eq!(
+            resolved_pq_scoring_mode(PqScoringMode::AdaptiveDeferred, false),
+            PqScoringMode::Immediate
+        );
+        assert_eq!(
+            resolved_pq_scoring_mode(PqScoringMode::AdaptiveDeferred, true),
+            PqScoringMode::Deferred
         );
     }
 
@@ -5437,32 +5745,35 @@ mod tests {
                 weighted: 6.0,
             }),
             0.0,
+            true,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
         let bq1 = state
             .bq1_policy
             .state()
             .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
-        assert_eq!(bq1.max_weighted, Some(6.0));
-        assert_eq!(bq1.alpha_weighted, Some(6.0));
+        assert_eq!(bq1.max_weighted, Some(1.0));
+        assert!(
+            bq1.alpha_weighted
+                .is_some_and(|alpha| alpha > 0.6 && alpha <= 1.0)
+        );
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 4,
                 weighted: 4.0,
             }),
             0.0,
+            true,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
         let bq1 = state
             .bq1_policy
             .state()
             .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
-        assert_eq!(bq1.max_weighted, Some(4.0));
-        assert_eq!(bq1.alpha_weighted, Some(6.0));
+        assert_eq!(bq1.max_weighted, Some(1.0));
+        assert_eq!(bq1.alpha_weighted, Some(1.0));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 2);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 2);
     }
@@ -5485,20 +5796,20 @@ mod tests {
                 weighted: 8.0,
             }),
             1.0,
+            false,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 9,
                 weighted: 9.0,
             }),
             1.0,
+            false,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
 
         let bq1 = state
             .bq1_policy
@@ -5596,10 +5907,10 @@ mod tests {
                 weighted: 6.0,
             }),
             0.3,
+            true,
             rank_context_c0,
             &mut dense_state,
-        )
-        .unwrap();
+        );
 
         let mut sparse_state = make_bq1_assist_state();
         {
@@ -5616,29 +5927,27 @@ mod tests {
                 weighted: 6.0,
             }),
             1.0,
+            true,
             rank_context_c1,
             &mut sparse_state,
-        )
-        .unwrap();
+        );
 
         assert_eq!(dense_state.metrics.bq1_percentile_good_samples, 1);
-        assert_eq!(
-            dense_state
-                .bq1_policy
-                .state()
-                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
-                .max_weighted,
-            Some(6.0)
-        );
-        assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 0);
-        assert_eq!(
-            sparse_state
-                .bq1_policy
-                .state()
-                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
-                .max_weighted,
-            Some(1.0)
-        );
+        let dense_alpha = dense_state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+            .alpha_weighted
+            .unwrap_or_default();
+        assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 1);
+        let sparse_alpha = sparse_state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+            .alpha_weighted
+            .unwrap_or_default();
+        assert!(dense_alpha > sparse_alpha);
+        assert!((sparse_alpha - 0.6).abs() < 1e-6);
     }
 
     #[test]
@@ -6068,10 +6377,10 @@ mod tests {
                 weighted: 6.0,
             }),
             0.175,
+            true,
             rank_context_c0,
             &mut state_c0,
-        )
-        .unwrap();
+        );
 
         let mut state_c1 = make_bq1_assist_state();
         {
@@ -6088,10 +6397,10 @@ mod tests {
                 weighted: 6.0,
             }),
             0.75,
+            true,
             rank_context_c1,
             &mut state_c1,
-        )
-        .unwrap();
+        );
 
         // Both should be good samples (under target 0.8), but the key assertion
         // is that the transport-normalized ranks are DIFFERENT — proving the
