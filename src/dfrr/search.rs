@@ -731,9 +731,12 @@ const fn unit_f64_to_f32(value: f64) -> f32 {
 const fn bucket_has_routing_evidence(
     stats: &crate::dfrr::frontier::BucketStats,
     config: &DfrrLoopConfig,
+    witness_required: bool,
 ) -> bool {
+    let witness_ready =
+        !witness_required || stats.witness_total >= config.routing_min_bucket_witness_samples;
     stats.filter_checks >= config.routing_min_bucket_filter_checks
-        && stats.witness_total >= config.routing_min_bucket_witness_samples
+        && witness_ready
         && stats.total_pulls >= config.routing_min_bucket_pull_samples
 }
 
@@ -746,13 +749,14 @@ fn statistical_gate_ready(
         return false;
     }
 
+    let witness_required = state.bq1_policy.is_enabled();
     (0..frontier.bucket_count()).any(|idx| {
         if frontier.is_bucket_complete(idx) {
             return false;
         }
         frontier
             .bucket_stats(idx)
-            .is_some_and(|stats| bucket_has_routing_evidence(stats, config))
+            .is_some_and(|stats| bucket_has_routing_evidence(stats, config, witness_required))
     })
 }
 
@@ -953,6 +957,12 @@ enum ClusterRoutingDecision {
 enum Bq1Policy {
     Disabled,
     Enabled(Bq1State),
+}
+
+impl Bq1Policy {
+    const fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
 }
 
 struct Bq1State {
@@ -5657,6 +5667,58 @@ mod tests {
         assert!(
             statistical_gate_ready(&frontier, &config, &state),
             "gate should activate once warmup and local evidence thresholds are satisfied"
+        );
+    }
+
+    #[test]
+    fn statistical_gate_does_not_require_witness_when_bq1_disabled() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 2,
+            pull_size: 1,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+
+        let mut state = make_bq1_assist_state();
+        state.bq1_policy = Bq1Policy::Disabled;
+        let config = DfrrLoopConfig {
+            frontier: FrontierConfig {
+                pull_policy: PullPolicy::StatisticalGate,
+                ..FrontierConfig::default()
+            },
+            routing_warmup_pull_count: 1,
+            routing_min_bucket_filter_checks: 2,
+            routing_min_bucket_witness_samples: 4,
+            routing_min_bucket_pull_samples: 1,
+            ..DfrrLoopConfig::default()
+        };
+
+        state.metrics.pulls = 1;
+        state.record_filter_result(&mut frontier, &config, 0, true);
+        state.record_filter_result(&mut frontier, &config, 0, true);
+        state.record_pull_result(
+            &mut frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.1,
+                threshold_initialized: false,
+            },
+        );
+
+        assert!(
+            statistical_gate_ready(&frontier, &config, &state),
+            "non-BQ1 lanes should not require unavailable witness evidence"
+        );
+
+        state.bq1_policy = make_bq1_assist_state().bq1_policy;
+        assert!(
+            !statistical_gate_ready(&frontier, &config, &state),
+            "BQ1 lanes should still require witness evidence"
         );
     }
 
