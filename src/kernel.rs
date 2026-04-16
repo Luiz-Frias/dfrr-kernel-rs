@@ -1408,6 +1408,13 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
         "pqExactBucketPruned".into(),
         m.pq_exact_bucket_pruned as f64,
     );
+    map.insert("pqDeferredEntries".into(), m.pq_deferred_entries as f64);
+    map.insert(
+        "pqDeferredActivatedPulls".into(),
+        m.pq_deferred_activated_pulls as f64,
+    );
+    map.insert("pqExactLbEligible".into(), m.pq_exact_lb_eligible as f64);
+    map.insert("deferredScores".into(), m.deferred_scores as f64);
     map.insert(
         "landmarkBucketPruned".into(),
         m.landmark_bucket_pruned as f64,
