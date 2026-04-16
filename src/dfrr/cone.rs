@@ -286,6 +286,53 @@ impl ConeGate {
         }
     }
 
+    /// Evaluate pre-normalized cluster centroids against the cone.
+    ///
+    /// Callers that already cache unit-length centroids can use this to avoid
+    /// repeated norm computation during query-time cone evaluation.
+    #[must_use]
+    pub fn evaluate_normalized_centroids(
+        &self,
+        centroids: &BTreeMap<ClusterId, Vec<f32>>,
+    ) -> ConeMask {
+        let mut bits: u64 = 0;
+        let mut admitted = 0_usize;
+        let mut total = 0;
+
+        for (&cluster_id, centroid) in centroids {
+            total += 1;
+            let id = cluster_id.as_u32();
+            if id > CONE_MASK_MAX_CLUSTER {
+                admitted = admitted.saturating_add(1);
+                continue;
+            }
+            if centroid.len() != self.query_unit.len() {
+                bits |= 1_u64 << id;
+                admitted = admitted.saturating_add(1);
+                continue;
+            }
+
+            let cos_angle: f32 = self
+                .query_unit
+                .iter()
+                .zip(centroid.iter())
+                .map(|(&q, &c)| q * c)
+                .sum();
+
+            if cos_angle >= self.cos_theta_max {
+                bits |= 1_u64 << id;
+                admitted = admitted.saturating_add(1);
+            }
+        }
+
+        ConeMask {
+            admitted_bits: bits,
+            overflow_admitted: true,
+            admitted_count: admitted,
+            total_evaluated: total,
+        }
+    }
+
     /// Current cosine threshold.
     #[must_use]
     pub const fn cos_theta_max(&self) -> f32 {
@@ -347,6 +394,15 @@ impl ConeGate {
     #[must_use]
     pub fn re_evaluate_centroids(&self, centroids: &BTreeMap<ClusterId, Vec<f32>>) -> ConeMask {
         self.evaluate_centroids(centroids)
+    }
+
+    /// Re-evaluate pre-normalized centroids with the current cone.
+    #[must_use]
+    pub fn re_evaluate_normalized_centroids(
+        &self,
+        centroids: &BTreeMap<ClusterId, Vec<f32>>,
+    ) -> ConeMask {
+        self.evaluate_normalized_centroids(centroids)
     }
 }
 

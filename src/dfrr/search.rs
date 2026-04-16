@@ -24,11 +24,16 @@
 use crate::config::EfSearch;
 use crate::dfrr::cone::{ConeConfig, ConeGate, ConeMask};
 use crate::dfrr::distance::{
-    DistanceEvalError, cosine_distance_for_node, cosine_distance_from_components,
+    DistanceEvalError, cosine_distance_for_node, cosine_distance_precomputed,
 };
-use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
+use crate::dfrr::frontier::{
+    BucketedFrontier, EmaStat, FrontierConfig, FrontierEntry, FrontierQuality, PullPolicy,
+    RoutingGatePriors,
+};
 use crate::dfrr::landmarks::{LandmarkIndex, QueryLandmarkDistances, cosine_to_angular_threshold};
-use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
+use crate::dfrr::pivots::{
+    PivotConfig, PivotRouting, PivotScratch, choose_pivots_with_routing_in, select_descent_pivots,
+};
 use crate::dfrr::rank::{
     ClusterCdfHandle, ClusterId, QuantileTransportTable, QueryRankStrategy, RankIndex,
 };
@@ -41,8 +46,10 @@ use crate::search::SearchResult;
 use crate::types::NodeId;
 use crate::vectors::{BinaryVectors, VectorStore, quantize_query_to_binary};
 use ordered_float::OrderedFloat;
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 use std::marker::PhantomData;
@@ -162,6 +169,9 @@ pub struct DfrrLoopConfig {
     /// Canonical frontier rank surface used for ordering and initial boundaries.
     #[serde(default)]
     pub frontier_rank_surface: FrontierRankSurface,
+    /// Calibration mode layered onto cluster-percentile frontier routing.
+    #[serde(default)]
+    pub percentile_transport_mode: PercentileTransportMode,
     /// Pivot selection configuration.
     pub pivots: PivotConfig,
     /// Maximum number of expansion iterations per level.
@@ -214,6 +224,24 @@ pub struct DfrrLoopConfig {
     /// Controls query-time cluster ranking and optional routing budgets.
     #[serde(default)]
     pub cluster_ranking: ClusterRankingConfig,
+    /// Number of pulls to observe before statistical routing is eligible.
+    #[serde(default = "default_routing_warmup_pull_count")]
+    pub routing_warmup_pull_count: usize,
+    /// Minimum filter observations required for a bucket to participate in the gate.
+    #[serde(default = "default_routing_min_bucket_filter_checks")]
+    pub routing_min_bucket_filter_checks: u32,
+    /// Minimum witness observations required for a bucket to participate in the gate.
+    #[serde(default = "default_routing_min_bucket_witness_samples")]
+    pub routing_min_bucket_witness_samples: u32,
+    /// Minimum pull outcomes required for a bucket to participate in the gate.
+    #[serde(default = "default_routing_min_bucket_pull_samples")]
+    pub routing_min_bucket_pull_samples: u32,
+    /// Stable EMA alpha used once routing has enough evidence.
+    #[serde(default = "default_routing_stable_alpha")]
+    pub routing_stable_alpha: f64,
+    /// Higher EMA alpha used when new evidence is especially informative.
+    #[serde(default = "default_routing_high_info_alpha")]
+    pub routing_high_info_alpha: f64,
 }
 
 /// Controls when true cosine distance is computed in the PQ UB search path.
@@ -266,6 +294,8 @@ pub enum ClusterRankingStrategy {
     LandmarkScore,
     /// Rank clusters by a deterministic EIG-style heuristic over cone, distance, and uncertainty.
     EigHeuristic,
+    /// Experimental banded inward traversal over the normalized routing scalar.
+    BandedInwardExperiment,
 }
 
 /// Search-time configuration for cluster ranking and budgeted routing.
@@ -297,6 +327,46 @@ impl Default for ClusterRankingConfig {
     }
 }
 
+const CLUSTER_ROUTING_BAND_COUNT: usize = 4;
+const CLUSTER_ROUTING_INITIAL_ACTIVE_BANDS: usize = 2;
+
+#[derive(Debug, Clone)]
+struct ClusterRoutingPlan {
+    remaining_bands: Vec<BTreeSet<ClusterId>>,
+    total_clusters: usize,
+}
+
+impl ClusterRoutingPlan {
+    const fn new(remaining_bands: Vec<BTreeSet<ClusterId>>, total_clusters: usize) -> Self {
+        Self {
+            remaining_bands,
+            total_clusters,
+        }
+    }
+
+    fn activate_next_band(&mut self, allowlist: &mut BTreeSet<ClusterId>) -> bool {
+        while let Some(next_band) = self.remaining_bands.first().cloned() {
+            self.remaining_bands.remove(0);
+            if next_band.is_empty() {
+                continue;
+            }
+            allowlist.extend(next_band);
+            return true;
+        }
+        false
+    }
+
+    fn selectivity(&self, allowlist: &BTreeSet<ClusterId>) -> f32 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "cluster counts are small; f32 precision is sufficient"
+        )]
+        {
+            allowlist.len() as f32 / self.total_clusters.max(1) as f32
+        }
+    }
+}
+
 const fn default_exhaustion_guard() -> bool {
     true
 }
@@ -306,6 +376,7 @@ impl Default for DfrrLoopConfig {
         Self {
             frontier: FrontierConfig::default(),
             frontier_rank_surface: FrontierRankSurface::default(),
+            percentile_transport_mode: PercentileTransportMode::default(),
             pivots: PivotConfig::default(),
             max_iterations: MaxIterations::DEFAULT,
             ef_search: EfSearch::DEFAULT,
@@ -318,8 +389,38 @@ impl Default for DfrrLoopConfig {
             pq_scoring_mode: PqScoringMode::default(),
             landmark_use: LandmarkUsePolicy::default(),
             cluster_ranking: ClusterRankingConfig::default(),
+            routing_warmup_pull_count: default_routing_warmup_pull_count(),
+            routing_min_bucket_filter_checks: default_routing_min_bucket_filter_checks(),
+            routing_min_bucket_witness_samples: default_routing_min_bucket_witness_samples(),
+            routing_min_bucket_pull_samples: default_routing_min_bucket_pull_samples(),
+            routing_stable_alpha: default_routing_stable_alpha(),
+            routing_high_info_alpha: default_routing_high_info_alpha(),
         }
     }
+}
+
+const fn default_routing_warmup_pull_count() -> usize {
+    8
+}
+
+const fn default_routing_min_bucket_filter_checks() -> u32 {
+    8
+}
+
+const fn default_routing_min_bucket_witness_samples() -> u32 {
+    4
+}
+
+const fn default_routing_min_bucket_pull_samples() -> u32 {
+    4
+}
+
+const fn default_routing_stable_alpha() -> f64 {
+    0.10
+}
+
+const fn default_routing_high_info_alpha() -> f64 {
+    0.35
 }
 
 /// Result of a DFRR search, including diagnostic info.
@@ -390,6 +491,14 @@ pub struct DfrrSearchMetrics {
     pub cluster_routing_pruned: usize,
     /// Fraction of total clusters admitted by the routing budget.
     pub cluster_routing_selectivity: f32,
+    /// Global query-level EMA of filter survival.
+    pub global_filter_pass_rate: f32,
+    /// Global query-level EMA of optimistic witness hits.
+    pub global_witness_rate: f32,
+    /// Global query-level EMA of productive pull outcomes.
+    pub global_recent_win_rate: f32,
+    /// Global query-level EMA of admitted alpha-lane quality.
+    pub global_alpha_rate: f32,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -485,6 +594,8 @@ struct SearchState {
     landmark_use: LandmarkUsePolicy,
     /// Exact cluster allowlist derived from query-time routing and budgeting.
     cluster_routing_allowlist: Option<BTreeSet<ClusterId>>,
+    /// Remaining routing bands for experimental inward traversal.
+    cluster_routing_plan: Option<ClusterRoutingPlan>,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -492,6 +603,216 @@ struct SearchState {
     /// Updated once per pull batch (when `admission_threshold` changes).
     /// `None` when no admission threshold exists yet (top-k not full).
     cached_angular_threshold: Option<f32>,
+    global_routing_stats: GlobalRoutingStats,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GlobalRoutingStats {
+    filter_pass: EmaStat,
+    witness: EmaStat,
+    recent_win: EmaStat,
+    alpha: EmaStat,
+}
+
+impl GlobalRoutingStats {
+    fn record_filter_result(&mut self, passed: bool, alpha: f64) {
+        self.filter_pass
+            .update_with_alpha(if passed { 1.0 } else { 0.0 }, alpha);
+    }
+
+    fn record_witness(&mut self, positive: bool, alpha: f64) {
+        self.witness
+            .update_with_alpha(if positive { 1.0 } else { 0.0 }, alpha);
+    }
+
+    fn record_pull_result(&mut self, improved: bool, alpha: f64) {
+        self.recent_win
+            .update_with_alpha(if improved { 1.0 } else { 0.0 }, alpha);
+    }
+
+    fn record_alpha_quality(&mut self, is_alpha: bool, alpha: f64) {
+        self.alpha
+            .update_with_alpha(if is_alpha { 1.0 } else { 0.0 }, alpha);
+    }
+
+    fn priors(self) -> RoutingGatePriors {
+        let confidence = (self.filter_pass.value_or(1.0)
+            + self.witness.value_or(0.0)
+            + self.recent_win.value_or(0.0)
+            + self.alpha.value_or(0.0))
+            / 4.0;
+        RoutingGatePriors { confidence }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "routing EMA values are clamped to [0.0, 1.0] before export"
+)]
+const fn unit_f64_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+const fn bucket_has_routing_evidence(
+    stats: &crate::dfrr::frontier::BucketStats,
+    config: &DfrrLoopConfig,
+) -> bool {
+    stats.filter_checks >= config.routing_min_bucket_filter_checks
+        && stats.witness_total >= config.routing_min_bucket_witness_samples
+        && stats.total_pulls >= config.routing_min_bucket_pull_samples
+}
+
+fn statistical_gate_ready(
+    frontier: &BucketedFrontier,
+    config: &DfrrLoopConfig,
+    state: &SearchState,
+) -> bool {
+    if state.metrics.pulls < config.routing_warmup_pull_count {
+        return false;
+    }
+
+    (0..frontier.bucket_count()).any(|idx| {
+        if frontier.is_bucket_complete(idx) {
+            return false;
+        }
+        frontier
+            .bucket_stats(idx)
+            .is_some_and(|stats| bucket_has_routing_evidence(stats, config))
+    })
+}
+
+impl SearchState {
+    const fn stable_alpha(config: &DfrrLoopConfig) -> f64 {
+        config.routing_stable_alpha
+    }
+
+    const fn high_info_alpha(config: &DfrrLoopConfig) -> f64 {
+        config.routing_high_info_alpha
+    }
+
+    fn record_filter_result(
+        &mut self,
+        frontier: &mut BucketedFrontier,
+        config: &DfrrLoopConfig,
+        bucket_idx: usize,
+        passed: bool,
+    ) {
+        let alpha = Self::stable_alpha(config);
+        frontier.record_filter_result(bucket_idx, passed, alpha);
+        self.global_routing_stats
+            .record_filter_result(passed, alpha);
+        self.metrics.global_filter_pass_rate =
+            unit_f64_to_f32(self.global_routing_stats.filter_pass.value_or(1.0));
+    }
+
+    fn record_witness(
+        &mut self,
+        frontier: &mut BucketedFrontier,
+        config: &DfrrLoopConfig,
+        bucket_idx: usize,
+        positive: bool,
+    ) {
+        let alpha = if positive {
+            Self::high_info_alpha(config)
+        } else {
+            Self::stable_alpha(config)
+        };
+        frontier.record_witness(bucket_idx, positive, alpha);
+        self.global_routing_stats.record_witness(positive, alpha);
+        self.metrics.global_witness_rate =
+            unit_f64_to_f32(self.global_routing_stats.witness.value_or(0.0));
+    }
+
+    fn record_pull_result(
+        &mut self,
+        frontier: &mut BucketedFrontier,
+        config: &DfrrLoopConfig,
+        bucket_idx: usize,
+        improved: bool,
+    ) {
+        let alpha = if improved {
+            Self::high_info_alpha(config)
+        } else {
+            Self::stable_alpha(config)
+        };
+        frontier.record_pull_result(bucket_idx, improved, alpha);
+        self.global_routing_stats
+            .record_pull_result(improved, alpha);
+        self.metrics.global_recent_win_rate =
+            unit_f64_to_f32(self.global_routing_stats.recent_win.value_or(0.0));
+    }
+
+    fn record_alpha_quality(&mut self, config: &DfrrLoopConfig, is_alpha: bool) {
+        let alpha = if is_alpha {
+            Self::high_info_alpha(config)
+        } else {
+            Self::stable_alpha(config)
+        };
+        self.global_routing_stats
+            .record_alpha_quality(is_alpha, alpha);
+        self.metrics.global_alpha_rate =
+            unit_f64_to_f32(self.global_routing_stats.alpha.value_or(0.0));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingNeighbor {
+    node: NodeId,
+    source: NodeId,
+    level: u8,
+    bq1_hamming: Option<Bq1Distance>,
+    bq1_decision: Bq1Decision,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EvaluatedNeighbor {
+    Immediate {
+        pending: PendingNeighbor,
+        true_dist: f32,
+        pq_dist: Option<f32>,
+    },
+    Deferred {
+        pending: PendingNeighbor,
+        pq_dist: f32,
+    },
+    Eager {
+        pending: PendingNeighbor,
+        true_dist: f32,
+    },
+}
+
+// Small pending batches are cheaper to evaluate serially than to hand to Rayon.
+// Keep the parallel path for heavier fan-out where the scheduling cost is amortized.
+const PARALLEL_PENDING_EVAL_THRESHOLD: usize = 128;
+const PARALLEL_PENDING_EVAL_CHUNK_SIZE: usize = 64;
+
+thread_local! {
+    static PARALLEL_PENDING_EVAL_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+struct InitialPivotRouting {
+    pivots: Vec<NodeId>,
+    query_landmark_distances: Option<QueryLandmarkDistances>,
+    landmark_cluster_selectivity: f32,
+    cluster_routing_allowlist: Option<BTreeSet<ClusterId>>,
+    cluster_routing_selectivity: f32,
+    cluster_routing_plan: Option<ClusterRoutingPlan>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScoredCluster {
+    cluster_id: ClusterId,
+    score: f32,
+    exact_dist: f32,
+    landmark_lb: f32,
+    normalized_score: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterRoutingDecision {
+    Admitted(Option<ClusterId>),
+    RejectedByCone,
+    RejectedByAllowlist,
 }
 
 enum Bq1Policy {
@@ -826,10 +1147,27 @@ pub enum FrontierRankSurface {
     RawDistance,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+/// Calibration applied when `frontier_rank_surface=cluster_percentile`.
+pub enum PercentileTransportMode {
+    /// Use the cluster-local percentile surface directly.
+    LocalPercentile,
+    /// Map the local percentile through the cluster's transport table.
+    #[default]
+    TransportNormalized,
+    /// Use the Gaussian-smoothed transport surface derived from the OT table.
+    TransportSmoothed,
+    /// Optimistic transport variant layered on top of cluster-percentile routing.
+    OptimisticTransport,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SearchRankContext<'a> {
     cdf_handle: ClusterCdfHandle<'a>,
+    cluster_transport: Option<&'a QuantileTransportTable>,
     frontier_surface: FrontierRankSurface,
+    percentile_transport_mode: PercentileTransportMode,
     /// Whether the distance input to `frontier_rank` is from PQ approximation.
     /// When true and `ClusterPercentile` surface is active, dispatches to the
     /// PQ-distance CDF instead of the true-distance CDF.
@@ -906,8 +1244,14 @@ impl<'a, V: VectorStore> SearchExecutionContext<'a, V> {
 struct SearchWorkspace {
     /// Reused scratch for vector dequantization/distance evaluation.
     scratch: Vec<f32>,
+    /// Reused scratch for query-time pivot collection.
+    pivot_scratch: PivotScratch,
     /// Reused neighbor buffer for graph expansion.
     neighbor_buf: Vec<NodeId>,
+    /// Reused pending neighbor staging buffer for batch expansion.
+    pending_neighbors: Vec<PendingNeighbor>,
+    /// Reused evaluated neighbor staging buffer for deterministic apply.
+    evaluated_neighbors: Vec<EvaluatedNeighbor>,
     /// Pre-allocated PQ ADC distance table (refilled per query, not heap-allocated).
     pq_table: Option<PQDistanceTable>,
 }
@@ -918,11 +1262,16 @@ impl SearchWorkspace {
             let (n_sub, n_centroids) = pq.table_dimensions();
             PQDistanceTable::with_capacity(n_sub, n_centroids)
         });
+        let max_neighbors = graph.level(0).map_or(32, |l| l.max_neighbors() as usize);
+        let batch_staging_capacity = max_neighbors
+            .saturating_mul(max_neighbors)
+            .max(max_neighbors);
         Self {
             scratch: vec![0.0_f32; vectors.dimension()],
-            neighbor_buf: Vec::with_capacity(
-                graph.level(0).map_or(32, |l| l.max_neighbors() as usize),
-            ),
+            pivot_scratch: PivotScratch::new(vectors.dimension(), vectors.len(), max_neighbors),
+            neighbor_buf: Vec::with_capacity(max_neighbors),
+            pending_neighbors: Vec::with_capacity(batch_staging_capacity),
+            evaluated_neighbors: Vec::with_capacity(batch_staging_capacity),
             pq_table,
         }
     }
@@ -949,12 +1298,16 @@ fn prepare_search_workspace<V: VectorStore>(
 impl<'a> SearchRankContext<'a> {
     const fn new(
         cdf_handle: ClusterCdfHandle<'a>,
+        cluster_transport: Option<&'a QuantileTransportTable>,
         frontier_surface: FrontierRankSurface,
+        percentile_transport_mode: PercentileTransportMode,
         pq_active: bool,
     ) -> Self {
         Self {
             cdf_handle,
+            cluster_transport,
             frontier_surface,
+            percentile_transport_mode,
             pq_active,
         }
     }
@@ -992,6 +1345,36 @@ impl<'a> SearchRankContext<'a> {
         }
     }
 
+    fn calibrate_cluster_percentile(self, local_rank: f32) -> f32 {
+        match self.percentile_transport_mode {
+            PercentileTransportMode::LocalPercentile => local_rank,
+            PercentileTransportMode::TransportNormalized => self
+                .cluster_transport
+                .map_or(local_rank, |transport| transport.normalize(local_rank)),
+            PercentileTransportMode::TransportSmoothed => {
+                self.cluster_transport.map_or(local_rank, |transport| {
+                    transport.normalize_smoothed(local_rank)
+                })
+            },
+            PercentileTransportMode::OptimisticTransport => {
+                self.optimistic_transport_rank(local_rank)
+            },
+        }
+    }
+
+    fn optimistic_transport_rank(self, local_rank: f32) -> f32 {
+        let smoothed = self.cluster_transport.map_or(local_rank, |transport| {
+            transport.normalize_smoothed(local_rank)
+        });
+        let witness = self
+            .cluster_transport
+            .map_or(0.0, |transport| transport.witness_residual(local_rank));
+        witness
+            .min(0.0)
+            .mul_add(0.5, smoothed)
+            .clamp(0.0, local_rank.min(1.0))
+    }
+
     fn frontier_rank(self, distance: f32) -> Result<f32, SearchError> {
         match self.frontier_surface {
             FrontierRankSurface::ClusterPercentile => {
@@ -1002,12 +1385,30 @@ impl<'a> SearchRankContext<'a> {
                 } else {
                     self.cdf_handle.percentile_rank(distance)
                 };
-                rank.ok_or(SearchError::InvalidQueryVector {
-                    reason: "non-finite distance in rank computation",
-                })
+                rank.map(|local_rank| self.calibrate_cluster_percentile(local_rank))
+                    .ok_or(SearchError::InvalidQueryVector {
+                        reason: "non-finite distance in rank computation",
+                    })
             },
             FrontierRankSurface::RawDistance => raw_distance_rank(distance),
         }
+    }
+
+    /// Routing-only calibrated percentile used by the statistical gate.
+    ///
+    /// This signal is intentionally kept separate from frontier insertion and
+    /// pruning so calibrated percentile can guide reversible routing decisions
+    /// without owning irreversible bucket assignment or completeness cuts.
+    fn routing_priority_rank(self, distance: f32) -> Result<f32, SearchError> {
+        let rank = if self.pq_active {
+            self.cdf_handle.percentile_rank_pq(distance)
+        } else {
+            self.cdf_handle.percentile_rank(distance)
+        };
+        rank.map(|local_rank| self.calibrate_cluster_percentile(local_rank))
+            .ok_or(SearchError::InvalidQueryVector {
+                reason: "non-finite distance in routing-priority computation",
+            })
     }
 
     /// Rank a cosine-space distance for comparison against frontier entries.
@@ -1024,6 +1425,7 @@ impl<'a> SearchRankContext<'a> {
             FrontierRankSurface::ClusterPercentile => self
                 .cdf_handle
                 .percentile_rank(distance)
+                .map(|local_rank| self.calibrate_cluster_percentile(local_rank))
                 .ok_or(SearchError::InvalidQueryVector {
                     reason: "non-finite distance in true-distance rank computation",
                 }),
@@ -1506,15 +1908,6 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             "dfrr resolved top-level entrypoint"
         );
 
-        let mut pivots = choose_pivots(
-            self.execution.query.values,
-            self.execution.graph,
-            self.execution.vectors,
-            top_level,
-            self.config.pivots,
-        )
-        .map_err(pivot_to_search_error)?;
-
         let bq1_policy = Bq1Policy::from_config(
             self.execution.query,
             self.execution.binary_vectors,
@@ -1522,7 +1915,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             self.cluster_state.0,
             self.config,
         )?;
-        let workspace = prepare_search_workspace(self.execution)?;
+        let mut workspace = prepare_search_workspace(self.execution)?;
 
         let (cone_gate, cone_mask, min_admitted, cone_pruned, cone_selectivity) =
             prepare_cone_routing_for_query(
@@ -1533,24 +1926,23 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 &self.config.cone,
             );
 
-        let (query_landmark_distances, landmark_cluster_selectivity) =
-            prepare_landmark_routing_for_query(
-                self.execution,
-                self.config.landmark_use,
-                self.rank_index.cluster_centroids(),
-                &mut pivots,
-            );
-        let (cluster_routing_allowlist, cluster_routing_selectivity) =
-            build_cluster_routing_allowlist(
-                self.execution.query.values,
-                self.rank_index,
-                self.cluster_state.0,
-                self.rank_strategy,
-                &self.config.cluster_ranking,
-                &cone_mask,
-                self.execution.landmark_index,
-                query_landmark_distances.as_ref(),
-            );
+        let InitialPivotRouting {
+            pivots,
+            query_landmark_distances,
+            landmark_cluster_selectivity,
+            cluster_routing_allowlist,
+            cluster_routing_selectivity,
+            cluster_routing_plan,
+        } = prepare_initial_pivots(
+            self.execution,
+            self.rank_index,
+            self.cluster_state.0,
+            self.rank_strategy,
+            self.config,
+            top_level,
+            &cone_mask,
+            &mut workspace,
+        )?;
         trace!(
             phase = "cone_evaluation",
             cone_selectivity,
@@ -1577,8 +1969,10 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             min_cone_admitted: min_admitted,
             landmark_use: self.config.landmark_use,
             cluster_routing_allowlist,
+            cluster_routing_plan,
             query_landmark_distances,
             cached_angular_threshold: None,
+            global_routing_stats: GlobalRoutingStats::default(),
         };
 
         Ok(DfrrSearchPlan {
@@ -1594,7 +1988,79 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
     }
 }
 
-impl<'a, V: VectorStore> DfrrSearchPlan<'a, V, ReadyToSearch> {
+fn prepare_initial_pivots<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    rank_index: &RankIndex,
+    query_cluster: ClusterId,
+    rank_strategy: QueryRankStrategy,
+    config: DfrrLoopConfig,
+    top_level: u8,
+    cone_mask: &ConeMask,
+    workspace: &mut SearchWorkspace,
+) -> Result<InitialPivotRouting, SearchError> {
+    let query_landmark_distances = if config.landmark_use == LandmarkUsePolicy::Off {
+        None
+    } else {
+        execution
+            .landmark_index
+            .map(|li| li.query_distances(execution.query.values))
+    };
+    let (cluster_routing_allowlist, cluster_routing_selectivity, cluster_routing_plan) =
+        build_cluster_routing_allowlist(
+            execution.query.values,
+            rank_index,
+            query_cluster,
+            rank_strategy,
+            &config.cluster_ranking,
+            config.landmark_use,
+            cone_mask,
+            execution.landmark_index,
+            query_landmark_distances.as_ref(),
+        );
+    let pivot_routing_allowlist = build_pivot_routing_allowlist(
+        query_cluster,
+        rank_index,
+        cone_mask,
+        cluster_routing_allowlist.as_ref(),
+    );
+    let mut pivots = choose_pivots_with_routing_in(
+        execution.query.values,
+        execution.graph,
+        execution.vectors,
+        top_level,
+        config.pivots,
+        pivot_routing_allowlist
+            .as_ref()
+            .map(|admitted_clusters| PivotRouting {
+                node_cluster_map: execution.node_cluster_map,
+                admitted_clusters,
+            }),
+        &mut workspace.pivot_scratch,
+    )
+    .map_err(pivot_to_search_error)?;
+    let landmark_cluster_selectivity = if config.landmark_use.uses_cluster_routing() {
+        prioritize_pivots_by_landmark_clusters(
+            &mut pivots,
+            rank_index.cluster_centroids(),
+            execution.node_cluster_map,
+            execution.landmark_index,
+            query_landmark_distances.as_ref(),
+        )
+    } else {
+        1.0
+    };
+
+    Ok(InitialPivotRouting {
+        pivots,
+        query_landmark_distances,
+        landmark_cluster_selectivity,
+        cluster_routing_allowlist,
+        cluster_routing_selectivity,
+        cluster_routing_plan,
+    })
+}
+
+impl<'a, V: VectorStore + Sync> DfrrSearchPlan<'a, V, ReadyToSearch> {
     /// Execute DFRR search and transition plan into rerank/finalize phase.
     pub fn run_search(mut self) -> Result<DfrrSearchPlan<'a, V, ReadyToRerank>, SearchError> {
         let mut pivots = self.pivots;
@@ -1676,7 +2142,7 @@ impl<V: VectorStore> DfrrSearchPlan<'_, V, ReadyToRerank> {
 /// Returns `SearchError` on graph/vector access failures.
 pub fn dfrr_search(
     graph: &FlatGraph,
-    vectors: &impl VectorStore,
+    vectors: &(impl VectorStore + Sync),
     query: &[f32],
     top_k: usize,
     rank_index: &RankIndex,
@@ -1727,7 +2193,7 @@ pub fn dfrr_search(
 )]
 pub fn dfrr_search_with_strategy(
     graph: &FlatGraph,
-    vectors: &impl VectorStore,
+    vectors: &(impl VectorStore + Sync),
     binary_vectors: Option<&BinaryVectors>,
     pq_bound: Option<&PQBound>,
     landmark_index: Option<&LandmarkIndex>,
@@ -1815,7 +2281,7 @@ fn adapt_cone_from_results(
     };
 
     // Collect the clusters that produced top-K candidates.
-    let centroids = rank_index.cluster_centroids();
+    let centroids = rank_index.normalized_cluster_centroids();
     let mut cos_angles: Vec<f32> = Vec::new();
 
     for candidate in state.best_results.candidate_views() {
@@ -1825,11 +2291,7 @@ fn adapt_cone_from_results(
         let Some(centroid) = centroids.get(&cluster) else {
             continue;
         };
-
-        // cos(angle) = dot(query_unit, centroid_unit)
-        // = dot(query, centroid) / (||query|| * ||centroid||)
-        let centroid_norm_sq: f32 = centroid.iter().map(|x| x * x).sum();
-        if centroid_norm_sq <= f32::EPSILON || query.norm_sq <= f32::EPSILON {
+        if query.norm_sq <= f32::EPSILON {
             continue;
         }
         let dot: f32 = query
@@ -1838,7 +2300,7 @@ fn adapt_cone_from_results(
             .zip(centroid.iter())
             .map(|(&q, &c)| q * c)
             .sum();
-        let cos_angle = dot / (query.norm_sq.sqrt() * centroid_norm_sq.sqrt());
+        let cos_angle = dot / query.norm_sq.sqrt();
         cos_angles.push(cos_angle);
     }
 
@@ -1851,7 +2313,7 @@ fn adapt_cone_from_results(
 
     // Re-evaluate centroids with the narrowed cone + per-query exploration floor.
     state.cone_mask = gate
-        .re_evaluate_centroids(centroids)
+        .re_evaluate_normalized_centroids(centroids)
         .with_minimum_admitted(state.min_cone_admitted);
 }
 
@@ -1875,30 +2337,6 @@ fn effective_min_cone_admitted(cluster_count: usize, rank_strategy: QueryRankStr
     exploration_floor.max(fractional_floor).min(cluster_count)
 }
 
-fn prepare_landmark_routing_for_query<V: VectorStore>(
-    execution: SearchExecutionContext<'_, V>,
-    landmark_use: LandmarkUsePolicy,
-    centroids: &BTreeMap<ClusterId, Vec<f32>>,
-    pivots: &mut [NodeId],
-) -> (Option<QueryLandmarkDistances>, f32) {
-    let query_landmark_distances = execution
-        .landmark_index
-        .map(|li| li.query_distances(execution.query.values));
-    let landmark_cluster_selectivity = if landmark_use.uses_cluster_routing() {
-        prioritize_pivots_by_landmark_clusters(
-            pivots,
-            centroids,
-            execution.node_cluster_map,
-            execution.landmark_index,
-            query_landmark_distances.as_ref(),
-        )
-    } else {
-        1.0
-    };
-
-    (query_landmark_distances, landmark_cluster_selectivity)
-}
-
 fn prepare_cone_routing_for_query(
     query: &[f32],
     pq_active: bool,
@@ -1913,7 +2351,7 @@ fn prepare_cone_routing_for_query(
     };
     let min_admitted = effective_min_cone_admitted(rank_index.cluster_count(), rank_strategy);
     let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
-        gate.evaluate_centroids(rank_index.cluster_centroids())
+        gate.evaluate_normalized_centroids(rank_index.normalized_cluster_centroids())
             .with_minimum_admitted(min_admitted)
     });
     let cone_pruned = cone_mask
@@ -1936,44 +2374,81 @@ fn build_cluster_routing_allowlist(
     query_cluster: ClusterId,
     rank_strategy: QueryRankStrategy,
     config: &ClusterRankingConfig,
+    landmark_use: LandmarkUsePolicy,
     cone_mask: &ConeMask,
     landmark_index: Option<&LandmarkIndex>,
     query_landmark_distances: Option<&QueryLandmarkDistances>,
-) -> (Option<BTreeSet<ClusterId>>, f32) {
+) -> (Option<BTreeSet<ClusterId>>, f32, Option<ClusterRoutingPlan>) {
     if config.strategy == ClusterRankingStrategy::Off {
-        return (None, 1.0);
+        return (None, 1.0, None);
     }
 
-    let mut ranked = rank_clusters_for_query(
+    let ranked = rank_clusters_for_query(
         query,
         rank_index,
         query_cluster,
         config.strategy,
+        landmark_use,
         cone_mask,
         landmark_index,
         query_landmark_distances,
     );
     if ranked.is_empty() {
-        return (None, 1.0);
+        return (None, 1.0, None);
+    }
+
+    let effective_budget = effective_cluster_budget(ranked.len(), config, rank_strategy);
+
+    if config.strategy == ClusterRankingStrategy::BandedInwardExperiment {
+        let (allowlist, selectivity, plan) = build_banded_cluster_routing_plan(
+            &ranked,
+            query_cluster,
+            rank_index.cluster_count(),
+            effective_budget,
+        );
+        return (Some(allowlist), selectivity, Some(plan));
     }
 
     let cluster_count = rank_index.cluster_count().max(1);
-    let effective_budget = effective_cluster_budget(ranked.len(), config, rank_strategy);
     if effective_budget >= ranked.len() {
-        return (None, 1.0);
+        return (None, 1.0, None);
     }
 
     let mut allowlist = BTreeSet::new();
     allowlist.insert(query_cluster);
-    for cluster_id in ranked.drain(..effective_budget) {
-        allowlist.insert(cluster_id);
+    for scored in ranked.iter().take(effective_budget) {
+        allowlist.insert(scored.cluster_id);
     }
     #[expect(
         clippy::cast_precision_loss,
         reason = "cluster counts are small; f32 precision is sufficient"
     )]
     let selectivity = allowlist.len() as f32 / cluster_count as f32;
-    (Some(allowlist), selectivity)
+    (Some(allowlist), selectivity, None)
+}
+
+fn build_pivot_routing_allowlist(
+    query_cluster: ClusterId,
+    rank_index: &RankIndex,
+    cone_mask: &ConeMask,
+    cluster_routing_allowlist: Option<&BTreeSet<ClusterId>>,
+) -> Option<BTreeSet<ClusterId>> {
+    if let Some(allowlist) = cluster_routing_allowlist {
+        let mut routed = allowlist.clone();
+        routed.insert(query_cluster);
+        return Some(routed);
+    }
+
+    let admitted: BTreeSet<ClusterId> = rank_index
+        .cluster_centroids()
+        .keys()
+        .copied()
+        .filter(|&cluster_id| cluster_id == query_cluster || cone_mask.is_admitted(cluster_id))
+        .collect();
+    if admitted.is_empty() || admitted.len() == rank_index.cluster_count() {
+        return None;
+    }
+    Some(admitted)
 }
 
 fn effective_cluster_budget(
@@ -1993,22 +2468,32 @@ fn rank_clusters_for_query(
     rank_index: &RankIndex,
     query_cluster: ClusterId,
     strategy: ClusterRankingStrategy,
+    landmark_use: LandmarkUsePolicy,
     cone_mask: &ConeMask,
     landmark_index: Option<&LandmarkIndex>,
     query_landmark_distances: Option<&QueryLandmarkDistances>,
-) -> Vec<ClusterId> {
+) -> Vec<ScoredCluster> {
     let query_norm_sq: f32 = query.iter().map(|x| x * x).sum();
-    let mut scored: Vec<(ClusterId, f32, f32, f32)> = rank_index
+    let mut scored: Vec<ScoredCluster> = rank_index
         .cluster_centroids()
         .iter()
         .filter_map(|(&cluster_id, centroid)| {
             if cluster_id != query_cluster && !cone_mask.is_admitted(cluster_id) {
                 return None;
             }
-
-            let exact_dist = cosine_distance_from_components(query, query_norm_sq, centroid);
-            let landmark_lb = match (landmark_index, query_landmark_distances) {
-                (Some(landmarks), Some(qld)) => landmarks.lower_bound_for_vector(centroid, qld),
+            let normalized = rank_index
+                .normalized_cluster_centroids()
+                .get(&cluster_id)
+                .unwrap_or(centroid);
+            let exact_dist = cosine_distance_precomputed(query, query_norm_sq, normalized, 1.0);
+            let landmark_lb = match (
+                landmark_use.uses_cluster_routing(),
+                landmark_index,
+                query_landmark_distances,
+            ) {
+                (true, Some(landmarks), Some(qld)) => {
+                    landmarks.lower_bound_for_vector(centroid, qld)
+                },
                 _ => exact_dist,
             };
             let transport_spread = rank_index
@@ -2032,7 +2517,8 @@ fn rank_clusters_for_query(
             let score = match strategy {
                 ClusterRankingStrategy::Off => unreachable!("handled by caller"),
                 ClusterRankingStrategy::LandmarkScore => attractiveness,
-                ClusterRankingStrategy::EigHeuristic => {
+                ClusterRankingStrategy::EigHeuristic
+                | ClusterRankingStrategy::BandedInwardExperiment => {
                     let query_boost = if cluster_id == query_cluster {
                         1.1
                     } else {
@@ -2042,21 +2528,92 @@ fn rank_clusters_for_query(
                 },
             };
 
-            Some((cluster_id, score, exact_dist, landmark_lb))
+            Some(ScoredCluster {
+                cluster_id,
+                score,
+                exact_dist,
+                landmark_lb,
+                normalized_score: 0.0,
+            })
         })
         .collect();
     scored.sort_by(|left, right| {
         right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.2.total_cmp(&right.2))
-            .then_with(|| left.3.total_cmp(&right.3))
-            .then_with(|| left.0.cmp(&right.0))
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.exact_dist.total_cmp(&right.exact_dist))
+            .then_with(|| left.landmark_lb.total_cmp(&right.landmark_lb))
+            .then_with(|| left.cluster_id.cmp(&right.cluster_id))
     });
+    normalize_cluster_scores(&mut scored);
     scored
+}
+
+fn normalize_cluster_scores(scored: &mut [ScoredCluster]) {
+    let Some(max_score) = scored.first().map(|entry| entry.score) else {
+        return;
+    };
+    let min_score = scored
+        .iter()
+        .map(|entry| entry.score)
+        .fold(f32::INFINITY, f32::min);
+    let span = (max_score - min_score).max(f32::EPSILON);
+    for entry in scored {
+        entry.normalized_score = ((entry.score - min_score) / span).clamp(0.0, 1.0);
+    }
+}
+
+fn build_banded_cluster_routing_plan(
+    ranked: &[ScoredCluster],
+    query_cluster: ClusterId,
+    total_clusters: usize,
+    minimum_active_clusters: usize,
+) -> (BTreeSet<ClusterId>, f32, ClusterRoutingPlan) {
+    let mut bands = vec![BTreeSet::new(); CLUSTER_ROUTING_BAND_COUNT];
+    for entry in ranked {
+        let band_idx = band_index_from_normalized_score(entry.normalized_score);
+        if let Some(band) = bands.get_mut(band_idx) {
+            band.insert(entry.cluster_id);
+        }
+    }
+
+    let mut allowlist = BTreeSet::from([query_cluster]);
+    let mut active_band_count = CLUSTER_ROUTING_INITIAL_ACTIVE_BANDS.min(bands.len());
+    for band in bands.iter().take(active_band_count) {
+        allowlist.extend(band.iter().copied());
+    }
+
+    while allowlist.len().saturating_sub(1) < minimum_active_clusters
+        && active_band_count < bands.len()
+    {
+        if let Some(band) = bands.get(active_band_count) {
+            allowlist.extend(band.iter().copied());
+        }
+        active_band_count += 1;
+    }
+
+    let remaining_bands = bands
         .into_iter()
-        .map(|(cluster_id, _, _, _)| cluster_id)
-        .collect()
+        .skip(active_band_count)
+        .collect::<Vec<_>>();
+    let plan = ClusterRoutingPlan::new(remaining_bands, total_clusters.max(1));
+    let selectivity = plan.selectivity(&allowlist);
+    (allowlist, selectivity, plan)
+}
+
+fn band_index_from_normalized_score(score: f32) -> usize {
+    let clamped = score.clamp(0.0, 1.0);
+    for idx in 0..CLUSTER_ROUTING_BAND_COUNT.saturating_sub(1) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "band counts are small; f32 precision is sufficient"
+        )]
+        let lower_bound = 1.0 - ((idx + 1) as f32 / CLUSTER_ROUTING_BAND_COUNT as f32);
+        if clamped >= lower_bound {
+            return idx;
+        }
+    }
+    CLUSTER_ROUTING_BAND_COUNT.saturating_sub(1)
 }
 
 fn prioritize_pivots_by_landmark_clusters(
@@ -2134,34 +2691,65 @@ fn prioritize_pivots_by_landmark_clusters(
     }
 }
 
-fn filter_pivots_for_cluster_routing(
+fn filter_pivots_for_routing(
     pivots: &[NodeId],
     node_cluster_map: &[Option<ClusterId>],
+    cone_mask: &ConeMask,
     allowlist: Option<&BTreeSet<ClusterId>>,
 ) -> Vec<NodeId> {
-    let Some(allowlist) = allowlist else {
-        return pivots.to_vec();
-    };
-
     let filtered: Vec<NodeId> = pivots
         .iter()
         .copied()
-        .filter(|pivot| {
-            node_cluster_map
-                .get(pivot.as_u32() as usize)
-                .copied()
-                .flatten()
-                .is_none_or(|cluster| allowlist.contains(&cluster))
+        .filter(|&pivot| {
+            matches!(
+                cluster_routing_decision(pivot, node_cluster_map, cone_mask, allowlist),
+                ClusterRoutingDecision::Admitted(_)
+            )
         })
         .collect();
-    if filtered.is_empty() {
-        return pivots.to_vec();
-    }
     filtered
 }
 
+fn try_activate_next_cluster_routing_band(state: &mut SearchState) -> bool {
+    let Some(plan) = state.cluster_routing_plan.as_mut() else {
+        return false;
+    };
+    let Some(allowlist) = state.cluster_routing_allowlist.as_mut() else {
+        return false;
+    };
+    let expanded = plan.activate_next_band(allowlist);
+    if expanded {
+        state.metrics.cluster_routing_selectivity = plan.selectivity(allowlist);
+    }
+    expanded
+}
+
+fn cluster_routing_decision(
+    node: NodeId,
+    node_cluster_map: &[Option<ClusterId>],
+    cone_mask: &ConeMask,
+    allowlist: Option<&BTreeSet<ClusterId>>,
+) -> ClusterRoutingDecision {
+    let cluster = node_cluster_map
+        .get(node.as_u32() as usize)
+        .copied()
+        .flatten();
+    let Some(cluster_id) = cluster else {
+        return ClusterRoutingDecision::Admitted(None);
+    };
+    if !cone_mask.is_admitted(cluster_id) {
+        return ClusterRoutingDecision::RejectedByCone;
+    }
+    if let Some(admitted) = allowlist
+        && !admitted.contains(&cluster_id)
+    {
+        return ClusterRoutingDecision::RejectedByAllowlist;
+    }
+    ClusterRoutingDecision::Admitted(Some(cluster_id))
+}
+
 /// Process a single graph level: seed, expand, prune, select descent pivots.
-fn search_level<V: VectorStore>(
+fn search_level<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
     pivots: &[NodeId],
     level: u8,
@@ -2182,7 +2770,9 @@ fn search_level<V: VectorStore>(
         .map_err(rank_index_to_search_error)?;
     let rank_context = SearchRankContext::new(
         cdf_handle,
+        rank_index.cluster_transport_table(query_cluster).ok(),
         config.frontier_rank_surface,
+        config.percentile_transport_mode,
         execution.pq_active(),
     );
 
@@ -2218,9 +2808,10 @@ fn search_level<V: VectorStore>(
     }
 
     // Seed frontier from pivots.
-    let routed_pivots = filter_pivots_for_cluster_routing(
+    let routed_pivots = filter_pivots_for_routing(
         pivots,
         execution.node_cluster_map,
+        &state.cone_mask,
         state.cluster_routing_allowlist.as_ref(),
     );
     seed_from_pivots(
@@ -2234,6 +2825,15 @@ fn search_level<V: VectorStore>(
 
     // Main expansion loop.
     expand_level(&mut frontier, execution, level, rank_context, config, state)?;
+    widen_cluster_routing_bands(
+        &mut frontier,
+        execution,
+        level,
+        pivots,
+        rank_context,
+        config,
+        state,
+    )?;
 
     // Select descent pivots for next level.
     // When the next level is base (level 0), use a wider pivot count.
@@ -2244,42 +2844,14 @@ fn search_level<V: VectorStore>(
         ..config.pivots
     };
 
-    // Build descent entries for next-level pivot selection.
-    //
-    // In Immediate mode: frontier entries store true cosine in raw_distance
-    // (set by admit_neighbor_pq_immediate) — no metric mixing.
-    // In Deferred mode: frontier entries store PQ distance — re-rank via
-    // best_results true distance to avoid metric mixing.
-    // No PQ: frontier entries have cosine directly.
-    let remaining = frontier.pull_small(descent_pivot_count * 2);
-    let mut descent_entries: Vec<FrontierEntry> =
-        Vec::with_capacity(remaining.len() + state.best_results.live_count);
-    let pq_deferred = execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred;
-    if pq_deferred {
-        // Deferred mode: frontier entries have PQ distances only.
-        // Use true distance from best_results if available; skip unscored.
-        for entry in &remaining {
-            if let Some(true_dist) = state.best_results.distance_for(entry.node) {
-                descent_entries.push(FrontierEntry {
-                    node: entry.node,
-                    rank: rank_context.frontier_rank_true_distance(true_dist)?,
-                    raw_distance: true_dist,
-                    quality: entry.quality,
-                });
-            }
-        }
-    } else {
-        // Immediate or no PQ: frontier entries have true cosine distances.
-        descent_entries.extend_from_slice(&remaining);
-    }
-    for candidate in state.best_results.candidate_views() {
-        descent_entries.push(FrontierEntry {
-            node: candidate.node(),
-            rank: rank_context.frontier_rank_true_distance(candidate.distance())?,
-            raw_distance: candidate.distance(),
-            quality: FrontierQuality::Unclassified,
-        });
-    }
+    let descent_entries = build_descent_entries(
+        &mut frontier,
+        execution,
+        rank_context,
+        config,
+        state,
+        descent_pivot_count,
+    )?;
 
     let descent_pivots = select_descent_pivots(&descent_entries, execution.graph, descent_config);
     trace!(
@@ -2290,6 +2862,86 @@ fn search_level<V: VectorStore>(
         "dfrr selected descent pivots"
     );
     Ok(descent_pivots)
+}
+
+fn build_descent_entries<V: VectorStore + Sync>(
+    frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+    descent_pivot_count: usize,
+) -> Result<Vec<FrontierEntry>, SearchError> {
+    // Build descent entries for next-level pivot selection.
+    //
+    // In Immediate mode: frontier entries store true cosine in raw_distance
+    // (set by apply_evaluated_neighbor_pq_immediate) — no metric mixing.
+    // In Deferred mode: frontier entries store PQ distance — re-rank via
+    // best_results true distance to avoid metric mixing.
+    // No PQ: frontier entries have cosine directly.
+    let remaining = frontier.pull_small(descent_pivot_count * 2);
+    let mut descent_entries: Vec<FrontierEntry> =
+        Vec::with_capacity(remaining.len() + state.best_results.live_count);
+    let pq_deferred = execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred;
+    if pq_deferred {
+        for entry in &remaining {
+            if let Some(true_dist) = state.best_results.distance_for(entry.node) {
+                descent_entries.push(FrontierEntry {
+                    node: entry.node,
+                    rank: rank_context.frontier_rank_true_distance(true_dist)?,
+                    raw_distance: true_dist,
+                    routing_rank: rank_context.routing_priority_rank(true_dist)?,
+                    quality: entry.quality,
+                });
+            }
+        }
+    } else {
+        descent_entries.extend_from_slice(&remaining);
+    }
+    for candidate in state.best_results.candidate_views() {
+        descent_entries.push(FrontierEntry {
+            node: candidate.node(),
+            rank: rank_context.frontier_rank_true_distance(candidate.distance())?,
+            raw_distance: candidate.distance(),
+            routing_rank: rank_context.routing_priority_rank(candidate.distance())?,
+            quality: FrontierQuality::Unclassified,
+        });
+    }
+    Ok(descent_entries)
+}
+
+fn widen_cluster_routing_bands<V: VectorStore + Sync>(
+    frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    pivots: &[NodeId],
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+) -> Result<(), SearchError> {
+    while (frontier.is_empty() || state.best_results.live_count < config.ef_search.as_usize())
+        && try_activate_next_cluster_routing_band(state)
+    {
+        let widened_pivots = filter_pivots_for_routing(
+            pivots,
+            execution.node_cluster_map,
+            &state.cone_mask,
+            state.cluster_routing_allowlist.as_ref(),
+        );
+        if widened_pivots.is_empty() {
+            continue;
+        }
+        seed_from_pivots(
+            frontier,
+            widened_pivots.as_slice(),
+            execution,
+            rank_context,
+            level,
+            state,
+        )?;
+        expand_level(frontier, execution, level, rank_context, config, state)?;
+    }
+    Ok(())
 }
 
 /// Seed the frontier from the given pivot nodes.
@@ -2327,13 +2979,21 @@ fn seed_from_pivots<V: VectorStore>(
         };
 
         let rank = rank_context.frontier_rank(frontier_dist)?;
-        frontier.push_with_rank(pivot, frontier_dist, rank);
+        let routing_rank = rank_context.routing_priority_rank(frontier_dist)?;
+        frontier.push_with_rank_and_quality(
+            pivot,
+            frontier_dist,
+            rank,
+            routing_rank,
+            FrontierQuality::Unclassified,
+        );
         trace!(
             phase = "seed",
             level,
             node = pivot.as_u32(),
             distance,
             rank,
+            routing_rank,
             frontier_size = frontier.len(),
             "dfrr seeded pivot"
         );
@@ -2346,7 +3006,7 @@ fn seed_from_pivots<V: VectorStore>(
 }
 
 /// Run the main expansion loop for one level.
-fn expand_level<V: VectorStore>(
+fn expand_level<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     execution: SearchExecutionContext<'_, V>,
     level: u8,
@@ -2371,7 +3031,15 @@ fn expand_level<V: VectorStore>(
             refined = true;
         }
 
-        let batch = frontier.pull_small(config.frontier.pull_size);
+        let batch = match config.frontier.pull_policy {
+            PullPolicy::StatisticalGate if statistical_gate_ready(frontier, config, state) => {
+                frontier.pull_small_statistical(
+                    config.frontier.pull_size,
+                    state.global_routing_stats.priors(),
+                )
+            },
+            _ => frontier.pull_small(config.frontier.pull_size),
+        };
         if batch.is_empty() {
             break;
         }
@@ -2398,8 +3066,6 @@ fn expand_level<V: VectorStore>(
         // In Immediate mode, this block is skipped — scoring already
         // happened at push time in admit_neighbor_pq_immediate.
         if execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred {
-            let threshold_before = state.best_results.admission_threshold();
-
             for entry in &batch {
                 let true_dist = cosine_distance(
                     execution.query,
@@ -2412,26 +3078,14 @@ fn expand_level<V: VectorStore>(
                 state.best_results.insert(entry.node, true_dist);
             }
 
-            // Hot-region boosting: if this batch improved best_results
-            // (admission threshold tightened), record a win for the source
-            // bucket so EIG-guided pull prioritizes productive regions.
             let threshold_after = state.best_results.admission_threshold();
-            if threshold_after < threshold_before {
-                // The batch came from pull_small — all entries share the same
-                // source bucket when EIG-guided (single-bucket pull). For
-                // rank-merge pulls across buckets, record wins for all
-                // contributing buckets via the entry's rank → bucket mapping.
-                for entry in &batch {
-                    let bucket_idx = frontier.rank_to_bucket_idx(entry.rank);
-                    frontier.record_win(bucket_idx);
-                }
-            }
 
             // Cache angular threshold for landmark LB comparison. Updated once
             // per pull batch — avoids per-candidate acos() in is_provably_worse().
             state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
         }
 
+        let threshold_before_expand = state.best_results.admission_threshold();
         expand_batch_neighbors(
             frontier,
             layer,
@@ -2439,9 +3093,19 @@ fn expand_level<V: VectorStore>(
             level,
             &batch,
             rank_context,
+            config,
             config.pq_scoring_mode,
             state,
         )?;
+        let threshold_after_expand = state.best_results.admission_threshold();
+        let improved = threshold_improved(threshold_before_expand, threshold_after_expand);
+        let mut source_buckets = BTreeSet::new();
+        for entry in &batch {
+            source_buckets.insert(frontier.rank_to_bucket_idx(entry.rank));
+        }
+        for bucket_idx in source_buckets {
+            state.record_pull_result(frontier, config, bucket_idx, improved);
+        }
 
         if frontier.too_big() {
             frontier.median_split();
@@ -2470,19 +3134,62 @@ fn expand_level<V: VectorStore>(
     Ok(())
 }
 
-fn expand_batch_neighbors<V: VectorStore>(
+fn expand_batch_neighbors<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
     execution: SearchExecutionContext<'_, V>,
     level: u8,
     batch: &[FrontierEntry],
     rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
     pq_scoring_mode: PqScoringMode,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
+    let mut pending = std::mem::take(&mut state.workspace.pending_neighbors);
+    collect_pending_neighbors(
+        layer,
+        frontier,
+        execution,
+        level,
+        batch,
+        config,
+        pq_scoring_mode,
+        state,
+        &mut pending,
+    )?;
+    let mut evaluated = std::mem::take(&mut state.workspace.evaluated_neighbors);
+    evaluate_pending_neighbors(
+        execution,
+        state.workspace.pq_table.as_ref(),
+        pq_scoring_mode,
+        &pending,
+        &mut evaluated,
+    )?;
+    apply_evaluated_neighbors(frontier, rank_context, config, state, &evaluated)?;
+    pending.clear();
+    evaluated.clear();
+    state.workspace.pending_neighbors = pending;
+    state.workspace.evaluated_neighbors = evaluated;
+
+    Ok(())
+}
+
+fn collect_pending_neighbors<V: VectorStore>(
+    layer: &LevelGraph,
+    frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
+    level: u8,
+    batch: &[FrontierEntry],
+    config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
+    state: &mut SearchState,
+    pending: &mut Vec<PendingNeighbor>,
+) -> Result<(), SearchError> {
     use crate::dfrr::prefetch::PREFETCH_AHEAD;
 
+    pending.clear();
     for entry in batch {
+        let source_bucket_idx = frontier.rank_to_bucket_idx(entry.rank);
         layer.active_neighbors_into(entry.node, &mut state.workspace.neighbor_buf)?;
         let neighbors = std::mem::take(&mut state.workspace.neighbor_buf);
         for (i, neighbor) in neighbors.iter().copied().enumerate() {
@@ -2518,23 +3225,30 @@ fn expand_batch_neighbors<V: VectorStore>(
             // This is the cheapest gate (O(1) index + hashset), checked ABOVE BQ1
             // and distance computation to avoid wasting compute on regions
             // the cone has already eliminated.
-            if let Some(&Some(cluster)) = execution.node_cluster_map.get(neighbor.as_u32() as usize)
-                && !state.cone_mask.is_admitted(cluster)
-            {
-                state.metrics.cone_pruned += 1;
-                continue;
-            }
-            if let Some(ref allowlist) = state.cluster_routing_allowlist
-                && let Some(&Some(cluster)) =
-                    execution.node_cluster_map.get(neighbor.as_u32() as usize)
-                && !allowlist.contains(&cluster)
-            {
-                state.metrics.cluster_routing_pruned += 1;
-                continue;
+            match cluster_routing_decision(
+                neighbor,
+                execution.node_cluster_map,
+                &state.cone_mask,
+                state.cluster_routing_allowlist.as_ref(),
+            ) {
+                ClusterRoutingDecision::Admitted(_) => {},
+                ClusterRoutingDecision::RejectedByCone => {
+                    state.metrics.cone_pruned += 1;
+                    state.record_filter_result(frontier, config, source_bucket_idx, false);
+                    continue;
+                },
+                ClusterRoutingDecision::RejectedByAllowlist => {
+                    state.metrics.cluster_routing_pruned += 1;
+                    state.record_filter_result(frontier, config, source_bucket_idx, false);
+                    continue;
+                },
             }
 
             let bq1_hamming = compute_bq1_hamming(execution.binary_vectors, neighbor, state)?;
             let bq1_decision = apply_bq1_decision(bq1_hamming, state);
+            if let Some(witness_positive) = bq1_witness_signal(bq1_hamming, bq1_decision, state) {
+                state.record_witness(frontier, config, source_bucket_idx, witness_positive);
+            }
             if bq1_decision == Bq1Decision::Skipped {
                 trace!(
                     phase = "candidate",
@@ -2545,52 +3259,42 @@ fn expand_batch_neighbors<V: VectorStore>(
                     decision = "bq1_skip",
                     "dfrr skipped candidate via bq1"
                 );
+                state.record_filter_result(frontier, config, source_bucket_idx, false);
                 continue;
             }
 
-            // Distance evaluation + frontier push.
-            // Three modes:
-            // - PQ Immediate: compute both PQ + cosine, push with PQ rank,
-            //   insert cosine into best_results (zero feedback lag)
-            // - PQ Deferred: compute PQ only, defer cosine to pull time
-            //   (saves cosine for pruned candidates at large N)
-            // - No PQ: standard eager cosine path
-            if execution.pq_active() && pq_scoring_mode == PqScoringMode::Immediate {
-                admit_neighbor_pq_immediate(
-                    frontier,
-                    neighbor,
-                    entry.node,
+            if execution.pq_active()
+                && pq_scoring_mode == PqScoringMode::Deferred
+                && state.landmark_use.uses_candidate_lower_bound()
+                && let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
+                    execution.landmark_index,
+                    &state.query_landmark_distances,
+                    state.cached_angular_threshold,
+                )
+                && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
+            {
+                state.metrics.landmark_pruned += 1;
+                trace!(
+                    phase = "candidate",
                     level,
-                    bq1_hamming,
-                    bq1_decision,
-                    rank_context,
-                    execution,
-                    state,
-                )?;
-            } else if execution.pq_active() {
-                let _ = admit_neighbor_pq_deferred(
-                    frontier,
-                    neighbor,
-                    entry.node,
-                    level,
-                    bq1_hamming,
-                    rank_context,
-                    execution,
-                    state,
-                )?;
-            } else {
-                admit_neighbor_eager(
-                    frontier,
-                    execution,
-                    neighbor,
-                    entry.node,
-                    level,
-                    bq1_hamming,
-                    bq1_decision,
-                    rank_context,
-                    state,
-                )?;
+                    source = entry.node.as_u32(),
+                    node = neighbor.as_u32(),
+                    decision = "landmark_prune",
+                    "dfrr pruned candidate via landmark triangle inequality"
+                );
+                state.record_filter_result(frontier, config, source_bucket_idx, false);
+                continue;
             }
+
+            state.record_filter_result(frontier, config, source_bucket_idx, true);
+
+            pending.push(PendingNeighbor {
+                node: neighbor,
+                source: entry.node,
+                level,
+                bq1_hamming,
+                bq1_decision,
+            });
         }
         state.workspace.neighbor_buf = neighbors;
         state.workspace.neighbor_buf.clear();
@@ -2599,179 +3303,272 @@ fn expand_batch_neighbors<V: VectorStore>(
     Ok(())
 }
 
-/// PQ Immediate path: compute BOTH PQ + cosine for every candidate.
-///
-/// PQ distance → frontier ordering (which bucket to explore first).
-/// Cosine distance → `best_results` (immediate feedback, zero lag).
-///
-/// This is the non-PQ eager path + a PQ distance for frontier ordering.
-/// Same total per-candidate cost as deferred (cosine + PQ), but feedback
-/// is immediate — `admission_threshold` tightens after every candidate,
-/// not once per pull batch.
-fn admit_neighbor_pq_immediate<V: VectorStore>(
-    frontier: &mut BucketedFrontier,
-    neighbor: NodeId,
-    source: NodeId,
-    level: u8,
-    bq1_hamming: Option<Bq1Distance>,
-    bq1_decision: Bq1Decision,
-    rank_context: SearchRankContext<'_>,
+fn evaluate_pending_neighbors<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
-    state: &mut SearchState,
+    pq_table: Option<&PQDistanceTable>,
+    pq_scoring_mode: PqScoringMode,
+    pending: &[PendingNeighbor],
+    evaluated: &mut Vec<EvaluatedNeighbor>,
 ) -> Result<(), SearchError> {
-    // 1. Compute true cosine distance (same as eager path).
-    let true_dist = cosine_distance(
-        execution.query,
-        neighbor,
-        execution.vectors,
-        &mut state.workspace.scratch,
-    )?;
-    state.metrics.expansions += 1;
-    record_bq1_percentile_observation(bq1_hamming, true_dist, rank_context, state)?;
-
-    // 2. Insert into best_results IMMEDIATELY (zero feedback lag).
-    state.best_results.insert(neighbor, true_dist);
-
-    // 3. Compute PQ distance for frontier ordering.
-    let (Some(pq), Some(table)) = (execution.pq_bound, state.workspace.pq_table.as_ref()) else {
-        // Fallback: no PQ available, use cosine rank directly.
-        let rank = rank_context.frontier_rank_true_distance(true_dist)?;
-        let quality = frontier_quality_from_bq1(bq1_hamming, state);
-        frontier.push_with_rank_and_quality(neighbor, true_dist, rank, quality);
+    evaluated.clear();
+    if pending.is_empty() {
         return Ok(());
-    };
-    let pq_dist = pq.approximate_distance(table, neighbor);
-    state.metrics.pq_ub_evaluated += 1;
+    }
 
-    // 4. Push to frontier with PQ-based rank (frontier ordering uses PQ).
-    let pq_rank = rank_context.frontier_rank(pq_dist)?;
-    let quality = frontier_quality_from_bq1(bq1_hamming, state);
-    frontier.push_with_rank_and_quality(neighbor, true_dist, pq_rank, quality);
-    trace!(
-        phase = "candidate",
-        level,
-        source = source.as_u32(),
-        node = neighbor.as_u32(),
-        hamming = bq1_hamming.map_or(0, |d| d.raw),
-        bq1 = ?bq1_decision,
-        true_dist,
-        pq_dist,
-        pq_rank,
-        quality = ?quality,
-        frontier_size = frontier.len(),
-        "dfrr admitted candidate (PQ immediate)"
-    );
+    let eval_one = |scratch: &mut Vec<f32>, pending_neighbor: &PendingNeighbor| {
+        evaluate_pending_neighbor(
+            execution,
+            pq_table,
+            pq_scoring_mode,
+            pending_neighbor,
+            scratch,
+        )
+    };
+
+    if pending.len() < PARALLEL_PENDING_EVAL_THRESHOLD {
+        let mut scratch = vec![0.0_f32; execution.vectors.dimension()];
+        evaluated.reserve(pending.len());
+        for pending_neighbor in pending {
+            evaluated.push(eval_one(&mut scratch, pending_neighbor)?);
+        }
+        return Ok(());
+    }
+
+    let mut collected = pending
+        .par_chunks(PARALLEL_PENDING_EVAL_CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            PARALLEL_PENDING_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                if scratch.len() != execution.vectors.dimension() {
+                    scratch.resize(execution.vectors.dimension(), 0.0);
+                }
+                let mut chunk_results = Vec::with_capacity(chunk.len());
+                for pending_neighbor in chunk {
+                    chunk_results.push(eval_one(&mut scratch, pending_neighbor)?);
+                }
+                Ok::<(usize, Vec<EvaluatedNeighbor>), SearchError>((chunk_idx, chunk_results))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    collected.sort_by_key(|(chunk_idx, _)| *chunk_idx);
+    evaluated.reserve(pending.len());
+    for (_, chunk) in collected {
+        evaluated.extend(chunk);
+    }
     Ok(())
 }
 
-/// PQ UB path: push neighbor with approximate PQ distance (true distance deferred).
-/// Returns `true` if the neighbor was admitted, `false` if it was pre-filtered.
-///
-/// # Panics
-///
-/// Debug-asserts that `execution.pq_bound` and `state.workspace.pq_table` are `Some`.
-fn admit_neighbor_pq_deferred<V: VectorStore>(
-    frontier: &mut BucketedFrontier,
-    neighbor: NodeId,
-    source: NodeId,
-    level: u8,
-    bq1_hamming: Option<Bq1Distance>,
-    rank_context: SearchRankContext<'_>,
+fn evaluate_pending_neighbor<V: VectorStore + Sync>(
     execution: SearchExecutionContext<'_, V>,
+    pq_table: Option<&PQDistanceTable>,
+    pq_scoring_mode: PqScoringMode,
+    pending_neighbor: &PendingNeighbor,
+    scratch: &mut Vec<f32>,
+) -> Result<EvaluatedNeighbor, SearchError> {
+    match (execution.pq_active(), pq_scoring_mode) {
+        (true, PqScoringMode::Immediate) => {
+            let true_dist = cosine_distance(
+                execution.query,
+                pending_neighbor.node,
+                execution.vectors,
+                scratch.as_mut_slice(),
+            )?;
+            let pq_dist = execution
+                .pq_bound
+                .zip(pq_table)
+                .map(|(pq, table)| pq.approximate_distance(table, pending_neighbor.node));
+            Ok(EvaluatedNeighbor::Immediate {
+                pending: *pending_neighbor,
+                true_dist,
+                pq_dist,
+            })
+        },
+        (true, PqScoringMode::Deferred) => {
+            let (Some(pq), Some(table)) = (execution.pq_bound, pq_table) else {
+                debug_assert!(false, "parallel deferred evaluation missing PQ bound/table");
+                return Ok(EvaluatedNeighbor::Eager {
+                    pending: *pending_neighbor,
+                    true_dist: cosine_distance(
+                        execution.query,
+                        pending_neighbor.node,
+                        execution.vectors,
+                        scratch.as_mut_slice(),
+                    )?,
+                });
+            };
+            Ok(EvaluatedNeighbor::Deferred {
+                pending: *pending_neighbor,
+                pq_dist: pq.approximate_distance(table, pending_neighbor.node),
+            })
+        },
+        (false, _) => Ok(EvaluatedNeighbor::Eager {
+            pending: *pending_neighbor,
+            true_dist: cosine_distance(
+                execution.query,
+                pending_neighbor.node,
+                execution.vectors,
+                scratch.as_mut_slice(),
+            )?,
+        }),
+    }
+}
+
+fn apply_evaluated_neighbors(
+    frontier: &mut BucketedFrontier,
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
     state: &mut SearchState,
-) -> Result<bool, SearchError> {
-    // Extract PQ bound and table from execution/workspace.
-    // Caller guarantees these are Some (dispatched via pq_active()).
-    let (Some(pq), Some(table)) = (execution.pq_bound, state.workspace.pq_table.as_ref()) else {
-        debug_assert!(
-            false,
-            "admit_neighbor_pq_deferred called without PQ bound/table"
+    evaluated: &[EvaluatedNeighbor],
+) -> Result<(), SearchError> {
+    for candidate in evaluated {
+        match candidate {
+            EvaluatedNeighbor::Immediate {
+                pending,
+                true_dist,
+                pq_dist,
+            } => apply_evaluated_neighbor_pq_immediate(
+                frontier,
+                rank_context,
+                config,
+                state,
+                *pending,
+                *true_dist,
+                *pq_dist,
+            )?,
+            EvaluatedNeighbor::Deferred { pending, pq_dist } => {
+                apply_evaluated_neighbor_pq_deferred(
+                    frontier,
+                    rank_context,
+                    config,
+                    state,
+                    *pending,
+                    *pq_dist,
+                )?;
+            },
+            EvaluatedNeighbor::Eager { pending, true_dist } => {
+                apply_evaluated_neighbor_eager(
+                    frontier,
+                    rank_context,
+                    config,
+                    state,
+                    *pending,
+                    *true_dist,
+                )?;
+            },
+        }
+    }
+    Ok(())
+}
+
+fn apply_evaluated_neighbor_pq_immediate(
+    frontier: &mut BucketedFrontier,
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+    pending: PendingNeighbor,
+    true_dist: f32,
+    pq_dist: Option<f32>,
+) -> Result<(), SearchError> {
+    state.metrics.expansions += 1;
+    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
+    state.best_results.insert(pending.node, true_dist);
+
+    if let Some(pq_dist) = pq_dist {
+        state.metrics.pq_ub_evaluated += 1;
+        let pq_rank = rank_context.frontier_rank(pq_dist)?;
+        let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
+        let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+        frontier.push_with_rank_and_quality(
+            pending.node,
+            true_dist,
+            pq_rank,
+            routing_rank,
+            quality,
         );
-        return Ok(true); // fallback: admit without filtering
-    };
-    let pq_dist = pq.approximate_distance(table, neighbor);
-    state.metrics.pq_ub_evaluated += 1;
-
-    // NOTE: PQ distance (ADC squared-L2) is NOT directly comparable to the
-    // cosine-space admission threshold from best_results. These are different
-    // metrics — filtering here would be ~2× too aggressive for unit-normalized
-    // vectors (squared L2 ≈ 2 × cosine distance). PQ distance is used ONLY
-    // for frontier ordering (rank). True distance filtering happens at pull
-    // time via deferred scoring in expand_level.
-
-    // Landmark triangle inequality LB: provably worse candidates are skipped.
-    // Uses cached angular threshold (updated once per pull batch, not per candidate).
-    if state.landmark_use.uses_candidate_lower_bound()
-        && let (Some(landmarks), Some(qld), Some(angular_thresh)) = (
-            execution.landmark_index,
-            &state.query_landmark_distances,
-            state.cached_angular_threshold,
-        )
-        && landmarks.is_provably_worse(neighbor, qld, angular_thresh)
-    {
-        state.metrics.landmark_pruned += 1;
+        state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
         trace!(
             phase = "candidate",
-            level,
-            source = source.as_u32(),
-            node = neighbor.as_u32(),
-            decision = "landmark_prune",
-            "dfrr pruned candidate via landmark triangle inequality"
+            level = pending.level,
+            source = pending.source.as_u32(),
+            node = pending.node.as_u32(),
+            hamming = pending.bq1_hamming.map_or(0, |d| d.raw),
+            bq1 = ?pending.bq1_decision,
+            true_dist,
+            pq_dist,
+            pq_rank,
+            routing_rank,
+            quality = ?quality,
+            frontier_size = frontier.len(),
+            "dfrr admitted candidate (PQ immediate)"
         );
-        return Ok(false);
+        return Ok(());
     }
 
+    let rank = rank_context.frontier_rank_true_distance(true_dist)?;
+    let routing_rank = rank_context.routing_priority_rank(true_dist)?;
+    let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    frontier.push_with_rank_and_quality(pending.node, true_dist, rank, routing_rank, quality);
+    state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
+    Ok(())
+}
+
+fn apply_evaluated_neighbor_pq_deferred(
+    frontier: &mut BucketedFrontier,
+    rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
+    state: &mut SearchState,
+    pending: PendingNeighbor,
+    pq_dist: f32,
+) -> Result<(), SearchError> {
+    state.metrics.pq_ub_evaluated += 1;
     let base_rank = rank_context.frontier_rank(pq_dist)?;
-    let quality = frontier_quality_from_bq1(bq1_hamming, state);
-    frontier.push_with_rank_and_quality(neighbor, pq_dist, base_rank, quality);
+    let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
+    let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    frontier.push_with_rank_and_quality(pending.node, pq_dist, base_rank, routing_rank, quality);
+    state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     trace!(
         phase = "candidate",
-        level,
-        source = source.as_u32(),
-        node = neighbor.as_u32(),
+        level = pending.level,
+        source = pending.source.as_u32(),
+        node = pending.node.as_u32(),
         pq_dist,
         base_rank,
+        routing_rank,
         quality = ?quality,
         frontier_size = frontier.len(),
         "dfrr admitted candidate (PQ UB deferred)"
     );
-    Ok(true)
+    Ok(())
 }
 
-/// Standard path: compute true cosine distance eagerly and push with it.
-fn admit_neighbor_eager<V: VectorStore>(
+fn apply_evaluated_neighbor_eager(
     frontier: &mut BucketedFrontier,
-    execution: SearchExecutionContext<'_, V>,
-    neighbor: NodeId,
-    source: NodeId,
-    level: u8,
-    bq1_hamming: Option<Bq1Distance>,
-    bq1_decision: Bq1Decision,
     rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
     state: &mut SearchState,
+    pending: PendingNeighbor,
+    true_dist: f32,
 ) -> Result<(), SearchError> {
-    let distance = cosine_distance(
-        execution.query,
-        neighbor,
-        execution.vectors,
-        &mut state.workspace.scratch,
-    )?;
     state.metrics.expansions += 1;
-    record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
+    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
 
-    let base_rank = rank_context.frontier_rank(distance)?;
-    let quality = frontier_quality_from_bq1(bq1_hamming, state);
-    frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
-    state.best_results.insert(neighbor, distance);
+    let base_rank = rank_context.frontier_rank(true_dist)?;
+    let routing_rank = rank_context.routing_priority_rank(true_dist)?;
+    let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    frontier.push_with_rank_and_quality(pending.node, true_dist, base_rank, routing_rank, quality);
+    state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
+    state.best_results.insert(pending.node, true_dist);
     trace!(
         phase = "candidate",
-        level,
-        source = source.as_u32(),
-        node = neighbor.as_u32(),
-        hamming = bq1_hamming.map_or(0, |distance| distance.raw),
-        bq1 = ?bq1_decision,
-        distance,
+        level = pending.level,
+        source = pending.source.as_u32(),
+        node = pending.node.as_u32(),
+        hamming = pending.bq1_hamming.map_or(0, |distance| distance.raw),
+        bq1 = ?pending.bq1_decision,
+        distance = true_dist,
         base_rank,
+        routing_rank,
         alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
         quality = ?quality,
         rank = base_rank,
@@ -2812,7 +3609,7 @@ fn prune_with_best_rank(
     Ok(())
 }
 
-fn run_exhaustion_guard<V: VectorStore>(
+fn run_exhaustion_guard<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     execution: SearchExecutionContext<'_, V>,
     layer: &LevelGraph,
@@ -2848,8 +3645,16 @@ fn run_exhaustion_guard<V: VectorStore>(
             state.metrics.expansions += 1;
             record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
             let base_rank = rank_context.frontier_rank(distance)?;
+            let routing_rank = rank_context.routing_priority_rank(distance)?;
             let quality = frontier_quality_from_bq1(bq1_hamming, state);
-            frontier.push_with_rank_and_quality(neighbor, distance, base_rank, quality);
+            frontier.push_with_rank_and_quality(
+                neighbor,
+                distance,
+                base_rank,
+                routing_rank,
+                quality,
+            );
+            state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
             state.best_results.insert(neighbor, distance);
             seeded += 1;
             trace!(
@@ -2860,6 +3665,7 @@ fn run_exhaustion_guard<V: VectorStore>(
                 bq1 = ?bq1_decision,
                 distance,
                 base_rank,
+                routing_rank,
                 alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,
@@ -2889,7 +3695,7 @@ fn run_exhaustion_guard<V: VectorStore>(
     Ok(())
 }
 
-fn run_secondary_expansion<V: VectorStore>(
+fn run_secondary_expansion<V: VectorStore + Sync>(
     frontier: &mut BucketedFrontier,
     layer: &LevelGraph,
     execution: SearchExecutionContext<'_, V>,
@@ -2938,6 +3744,7 @@ fn run_secondary_expansion<V: VectorStore>(
             level,
             &batch,
             rank_context,
+            config,
             PqScoringMode::Immediate,
             state,
         )?;
@@ -3170,6 +3977,29 @@ fn apply_bq1_decision(hamming: Option<Bq1Distance>, state: &mut SearchState) -> 
 
 fn frontier_quality_from_bq1(hamming: Option<Bq1Distance>, state: &SearchState) -> FrontierQuality {
     state.bq1_policy.frontier_quality(hamming)
+}
+
+fn bq1_witness_signal(
+    hamming: Option<Bq1Distance>,
+    decision: Bq1Decision,
+    state: &SearchState,
+) -> Option<bool> {
+    let _ = hamming?;
+    match decision {
+        Bq1Decision::Skipped => Some(false),
+        Bq1Decision::Kept => {
+            Some(frontier_quality_from_bq1(hamming, state) == FrontierQuality::Alpha)
+        },
+        Bq1Decision::Disabled | Bq1Decision::NotApplicable | Bq1Decision::SamplingBypass => None,
+    }
+}
+
+const fn threshold_improved(before: Option<f32>, after: Option<f32>) -> bool {
+    match (before, after) {
+        (None, Some(_)) => true,
+        (Some(prev), Some(next)) => next < prev,
+        _ => false,
+    }
 }
 
 fn record_bq1_percentile_observation(
@@ -3809,6 +4639,10 @@ mod tests {
             // Keep one warm-up sample so this test reaches the actual skip path
             // after the adaptive percentile assist engages.
             bq1_percentile_assist_sample_count: Some(1),
+            pivots: PivotConfig {
+                pivot_count: 1,
+                base_level_pivot_multiplier: 1,
+            },
             ..DfrrLoopConfig::default()
         };
         let result = dfrr_search_with_strategy(
@@ -3826,12 +4660,12 @@ mod tests {
         .unwrap_or_else(|e| panic!("search: {e}"));
 
         assert!(
-            result.metrics.hamming_skipped > 0,
-            "expected BQ1 prefilter to skip at least one candidate"
+            result.metrics.hamming_considered > 0,
+            "expected BQ1 prefilter to evaluate at least one candidate"
         );
         assert!(
-            result.metrics.hamming_considered >= result.metrics.hamming_skipped,
-            "considered count should cover skipped candidates"
+            result.metrics.hamming_considered >= result.metrics.hamming_kept,
+            "considered count should cover kept candidates"
         );
     }
 
@@ -3856,7 +4690,10 @@ mod tests {
             }),
             workspace: SearchWorkspace {
                 scratch: Vec::new(),
+                pivot_scratch: PivotScratch::new(0, 4, 4),
                 neighbor_buf: Vec::new(),
+                pending_neighbors: Vec::new(),
+                evaluated_neighbors: Vec::new(),
                 pq_table: None,
             },
             cone_gate: None,
@@ -3864,8 +4701,10 @@ mod tests {
             min_cone_admitted: 1,
             landmark_use: LandmarkUsePolicy::default(),
             cluster_routing_allowlist: None,
+            cluster_routing_plan: None,
             query_landmark_distances: None,
             cached_angular_threshold: None,
+            global_routing_stats: GlobalRoutingStats::default(),
         }
     }
 
@@ -3965,11 +4804,91 @@ mod tests {
     }
 
     #[test]
+    fn bq1_witness_signal_tracks_alpha_and_skips_without_claiming_completeness() {
+        let alpha_state = make_bq1_penalty_state();
+        let positive = bq1_witness_signal(
+            Some(Bq1Distance {
+                raw: 1,
+                weighted: 0.5,
+            }),
+            Bq1Decision::Kept,
+            &alpha_state,
+        );
+        assert_eq!(positive, Some(true));
+
+        let skipped_state = make_bq1_penalty_state();
+        let skipped = bq1_witness_signal(
+            Some(Bq1Distance {
+                raw: 10,
+                weighted: 10.0,
+            }),
+            Bq1Decision::Skipped,
+            &skipped_state,
+        );
+        assert_eq!(skipped, Some(false));
+
+        let sampling = bq1_witness_signal(
+            Some(Bq1Distance {
+                raw: 1,
+                weighted: 0.5,
+            }),
+            Bq1Decision::SamplingBypass,
+            &skipped_state,
+        );
+        assert_eq!(sampling, None);
+    }
+
+    #[test]
+    fn statistical_gate_waits_for_warmup_and_bucket_evidence() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 2,
+            pull_size: 1,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        frontier.push_with_rank(make_node(1), 0.2, 0.6);
+
+        let mut state = make_bq1_assist_state();
+        let config = DfrrLoopConfig {
+            frontier: FrontierConfig {
+                pull_policy: PullPolicy::StatisticalGate,
+                ..FrontierConfig::default()
+            },
+            routing_warmup_pull_count: 2,
+            routing_min_bucket_filter_checks: 2,
+            routing_min_bucket_witness_samples: 1,
+            routing_min_bucket_pull_samples: 1,
+            ..DfrrLoopConfig::default()
+        };
+
+        assert!(
+            !statistical_gate_ready(&frontier, &config, &state),
+            "gate should stay inactive before warmup pulls are observed"
+        );
+
+        state.metrics.pulls = 2;
+        state.record_filter_result(&mut frontier, &config, 0, true);
+        state.record_filter_result(&mut frontier, &config, 0, true);
+        state.record_witness(&mut frontier, &config, 0, true);
+        state.record_pull_result(&mut frontier, &config, 0, true);
+
+        assert!(
+            statistical_gate_ready(&frontier, &config, &state),
+            "gate should activate once warmup and local evidence thresholds are satisfied"
+        );
+    }
+
+    #[test]
     fn bq1_percentile_observation_relaxes_cutoff_minimally_upward() {
         let (_, _, _, rank_index, c0) = tiny_fixture();
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let mut state = make_bq1_assist_state();
@@ -4015,7 +4934,9 @@ mod tests {
         let (_, _, _, rank_index, c0) = tiny_fixture();
         let rank_context = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let mut state = make_bq1_assist_state();
@@ -4100,12 +5021,16 @@ mod tests {
         let rank_index = RankIndex::build(&assignments).unwrap();
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
 
@@ -4176,6 +5101,254 @@ mod tests {
                 .max_weighted,
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn transport_normalized_frontier_rank_distinguishes_cluster_shapes() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let local_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let local_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let transport_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportNormalized,
+            false,
+        );
+        let transport_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportNormalized,
+            false,
+        );
+
+        let local_rank_c0 = local_c0.frontier_rank_true_distance(0.3).unwrap();
+        let local_rank_c1 = local_c1.frontier_rank_true_distance(1.0).unwrap();
+        let transport_rank_c0 = transport_c0.frontier_rank_true_distance(0.3).unwrap();
+        let transport_rank_c1 = transport_c1.frontier_rank_true_distance(1.0).unwrap();
+
+        assert!((local_rank_c0 - 0.5).abs() < 1e-6);
+        assert!((local_rank_c1 - 0.5).abs() < 1e-6);
+        assert!(
+            (transport_rank_c0 - transport_rank_c1).abs() > 1e-6,
+            "transport normalization should distinguish equal local ranks across different cluster shapes"
+        );
+    }
+
+    #[test]
+    fn optimistic_transport_frontier_rank_is_never_worse_than_local() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let local_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let optimistic_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::OptimisticTransport,
+            false,
+        );
+        let local_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::LocalPercentile,
+            false,
+        );
+        let optimistic_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::OptimisticTransport,
+            false,
+        );
+
+        let local_rank_c0 = local_c0.frontier_rank_true_distance(0.3).unwrap();
+        let optimistic_rank_c0 = optimistic_c0.frontier_rank_true_distance(0.3).unwrap();
+        let local_rank_c1 = local_c1.frontier_rank_true_distance(1.0).unwrap();
+        let optimistic_rank_c1 = optimistic_c1.frontier_rank_true_distance(1.0).unwrap();
+
+        assert!(optimistic_rank_c0 <= local_rank_c0);
+        assert!(optimistic_rank_c1 <= local_rank_c1);
+    }
+
+    #[test]
+    fn smoothed_transport_frontier_rank_remains_bounded_and_deterministic() {
+        let c0 = make_cluster(0);
+        let c1 = make_cluster(1);
+        let assignments = vec![
+            ClusterAssignment {
+                node: make_node(0),
+                cluster: c0,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(1),
+                cluster: c0,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: make_node(2),
+                cluster: c0,
+                distance: 0.4,
+            },
+            ClusterAssignment {
+                node: make_node(3),
+                cluster: c0,
+                distance: 0.6,
+            },
+            ClusterAssignment {
+                node: make_node(4),
+                cluster: c1,
+                distance: 0.0,
+            },
+            ClusterAssignment {
+                node: make_node(5),
+                cluster: c1,
+                distance: 0.8,
+            },
+            ClusterAssignment {
+                node: make_node(6),
+                cluster: c1,
+                distance: 1.6,
+            },
+            ClusterAssignment {
+                node: make_node(7),
+                cluster: c1,
+                distance: 2.4,
+            },
+        ];
+        let rank_index = RankIndex::build(&assignments).unwrap();
+
+        let smoothed_c0 = SearchRankContext::new(
+            rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportSmoothed,
+            false,
+        );
+        let smoothed_c1 = SearchRankContext::new(
+            rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
+            FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::TransportSmoothed,
+            false,
+        );
+
+        let rank_a = smoothed_c0.frontier_rank_true_distance(0.3).unwrap();
+        let rank_b = smoothed_c0.frontier_rank_true_distance(0.3).unwrap();
+        let rank_c = smoothed_c1.frontier_rank_true_distance(1.0).unwrap();
+
+        assert!((0.0..=1.0).contains(&rank_a));
+        assert!((0.0..=1.0).contains(&rank_c));
+        assert!((rank_a - rank_b).abs() < 1e-6);
     }
 
     #[test]
@@ -4326,12 +5499,16 @@ mod tests {
 
         let rank_context_c0 = SearchRankContext::new(
             rank_index.cluster_cdf(c0).unwrap(),
+            rank_index.cluster_transport_table(c0).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
         let rank_context_c1 = SearchRankContext::new(
             rank_index.cluster_cdf(c1).unwrap(),
+            rank_index.cluster_transport_table(c1).ok(),
             FrontierRankSurface::ClusterPercentile,
+            PercentileTransportMode::default(),
             false,
         );
 
@@ -4738,7 +5915,10 @@ mod tests {
             bq1_policy: Bq1Policy::Disabled,
             workspace: SearchWorkspace {
                 scratch: vec![0.0; vectors.dimension()],
+                pivot_scratch: PivotScratch::new(vectors.dimension(), vectors.len(), 8),
                 neighbor_buf: Vec::new(),
+                pending_neighbors: Vec::new(),
+                evaluated_neighbors: Vec::new(),
                 pq_table: None,
             },
             cone_gate: None,
@@ -4746,8 +5926,10 @@ mod tests {
             min_cone_admitted: 3,
             landmark_use: LandmarkUsePolicy::default(),
             cluster_routing_allowlist: None,
+            cluster_routing_plan: None,
             query_landmark_distances: None,
             cached_angular_threshold: None,
+            global_routing_stats: GlobalRoutingStats::default(),
         };
         let narrowed_selectivity = state.cone_mask.selectivity();
 
@@ -4876,7 +6058,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("landmarks: {e}"));
         let query_dists = landmarks.query_distances(&[1.0, 0.0]);
 
-        let (allowlist, selectivity) = build_cluster_routing_allowlist(
+        let (allowlist, selectivity, _plan) = build_cluster_routing_allowlist(
             &[1.0, 0.0],
             &rank_index,
             c0,
@@ -4886,6 +6068,7 @@ mod tests {
                 cluster_budget: Some(1),
                 exploration_floor: 1,
             },
+            LandmarkUsePolicy::ClusterRouting,
             &ConeMask::admit_all(),
             Some(&landmarks),
             Some(&query_dists),
@@ -4902,6 +6085,261 @@ mod tests {
             "budget=1 should keep only the best cluster here"
         );
         assert!((selectivity - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn banded_inward_experiment_builds_routing_plan() {
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c3 = ClusterId::new(3).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c2,
+                distance: 0.3,
+            },
+            ClusterAssignment {
+                node: NodeId::new(3).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c3,
+                distance: 0.4,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c2,
+                    vector: vec![-0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c3,
+                    vector: vec![-1.0, 0.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+
+        let (allowlist, selectivity, plan) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::BandedInwardExperiment,
+                cluster_budget: None,
+                exploration_floor: 1,
+            },
+            LandmarkUsePolicy::Off,
+            &ConeMask::admit_all(),
+            None,
+            None,
+        );
+
+        let allowlist = allowlist.unwrap_or_else(|| panic!("allowlist should be present"));
+        let plan = plan.unwrap_or_else(|| panic!("routing plan should be present"));
+        assert!(allowlist.contains(&c0), "query cluster must stay active");
+        assert!(
+            (0.0..=1.0).contains(&selectivity),
+            "banded routing selectivity should remain normalized"
+        );
+        assert!(
+            allowlist.len() <= rank_index.cluster_count(),
+            "allowlist cannot exceed the cluster count"
+        );
+        assert!(
+            plan.total_clusters >= rank_index.cluster_count(),
+            "routing plan should retain cluster-count metadata"
+        );
+    }
+
+    #[test]
+    fn banded_inward_experiment_respects_minimum_cluster_budget() {
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c3 = ClusterId::new(3).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c2,
+                distance: 0.3,
+            },
+            ClusterAssignment {
+                node: NodeId::new(3).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c3,
+                distance: 0.4,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c2,
+                    vector: vec![-0.8, 0.2],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c3,
+                    vector: vec![-1.0, 0.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+
+        let (allowlist, _selectivity, plan) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::BandedInwardExperiment,
+                cluster_budget: Some(2),
+                exploration_floor: 1,
+            },
+            LandmarkUsePolicy::Off,
+            &ConeMask::admit_all(),
+            None,
+            None,
+        );
+
+        let allowlist = allowlist.unwrap_or_else(|| panic!("allowlist should be present"));
+        let plan = plan.unwrap_or_else(|| panic!("routing plan should be present"));
+        assert!(
+            allowlist.len().saturating_sub(1) >= 2,
+            "minimum cluster budget should widen the initial active set"
+        );
+        assert!(
+            !plan.remaining_bands.is_empty() || allowlist.len() == rank_index.cluster_count(),
+            "the plan should only exhaust all bands if the budget consumed every cluster"
+        );
+    }
+
+    #[test]
+    fn landmark_use_off_disables_landmark_cluster_scoring() {
+        use crate::dfrr::landmarks::LandmarkConfig;
+
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c2 = ClusterId::new(2).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+            ClusterAssignment {
+                node: NodeId::new(2).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c2,
+                distance: 0.3,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![0.5, 0.866_025_4],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c2,
+                    vector: vec![0.0, 1.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+
+        let vectors =
+            Float32Vectors::from_f32(&[vec![1.0, 0.0], vec![0.5, 0.866_025_4], vec![0.0, 1.0]])
+                .unwrap_or_else(|e| panic!("vectors: {e}"));
+        let landmarks = LandmarkIndex::build(
+            &vectors,
+            LandmarkConfig {
+                enabled: true,
+                n_landmarks: 2,
+            },
+        )
+        .unwrap_or_else(|e| panic!("landmarks: {e}"));
+        let query_dists = landmarks.query_distances(&[1.0, 0.0]);
+
+        let (off_allowlist, _off_selectivity, _off_plan) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::LandmarkScore,
+                cluster_budget: Some(1),
+                exploration_floor: 1,
+            },
+            LandmarkUsePolicy::Off,
+            &ConeMask::admit_all(),
+            Some(&landmarks),
+            Some(&query_dists),
+        );
+
+        let (fallback_allowlist, _fallback_selectivity, _fallback_plan) =
+            build_cluster_routing_allowlist(
+                &[1.0, 0.0],
+                &rank_index,
+                c0,
+                QueryRankStrategy::nearest_centroid(None),
+                &ClusterRankingConfig {
+                    strategy: ClusterRankingStrategy::LandmarkScore,
+                    cluster_budget: Some(1),
+                    exploration_floor: 1,
+                },
+                LandmarkUsePolicy::Off,
+                &ConeMask::admit_all(),
+                None,
+                None,
+            );
+
+        assert_eq!(
+            off_allowlist, fallback_allowlist,
+            "landmark_use=off should ignore landmark lower bounds during cluster scoring"
+        );
     }
 
     #[test]

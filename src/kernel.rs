@@ -1415,6 +1415,16 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
         "clusterRoutingSelectivity".into(),
         f64::from(m.cluster_routing_selectivity),
     );
+    map.insert(
+        "globalFilterPassRate".into(),
+        f64::from(m.global_filter_pass_rate),
+    );
+    map.insert("globalWitnessRate".into(), f64::from(m.global_witness_rate));
+    map.insert(
+        "globalRecentWinRate".into(),
+        f64::from(m.global_recent_win_rate),
+    );
+    map.insert("globalAlphaRate".into(), f64::from(m.global_alpha_rate));
     map.insert("hammingConsidered".into(), m.hamming_considered as f64);
     map.insert("hammingKept".into(), m.hamming_kept as f64);
     map.insert(
