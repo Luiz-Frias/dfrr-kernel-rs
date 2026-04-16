@@ -23,7 +23,9 @@
 
 use crate::config::EfSearch;
 use crate::dfrr::cone::{ConeConfig, ConeGate, ConeMask};
-use crate::dfrr::distance::{DistanceEvalError, cosine_distance_for_node};
+use crate::dfrr::distance::{
+    DistanceEvalError, cosine_distance_for_node, cosine_distance_from_components,
+};
 use crate::dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
 use crate::dfrr::landmarks::{LandmarkIndex, QueryLandmarkDistances, cosine_to_angular_threshold};
 use crate::dfrr::pivots::{PivotConfig, choose_pivots, select_descent_pivots};
@@ -209,6 +211,9 @@ pub struct DfrrLoopConfig {
     /// Controls whether landmarks affect candidate pruning, cluster routing, or both.
     #[serde(default)]
     pub landmark_use: LandmarkUsePolicy,
+    /// Controls query-time cluster ranking and optional routing budgets.
+    #[serde(default)]
+    pub cluster_ranking: ClusterRankingConfig,
 }
 
 /// Controls when true cosine distance is computed in the PQ UB search path.
@@ -250,6 +255,48 @@ impl LandmarkUsePolicy {
     }
 }
 
+/// Strategy used to rank clusters before traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterRankingStrategy {
+    /// Disable cluster ranking and budgeted routing.
+    #[default]
+    Off,
+    /// Rank clusters by landmark-derived lower bound (falling back to centroid distance).
+    LandmarkScore,
+    /// Rank clusters by a deterministic EIG-style heuristic over cone, distance, and uncertainty.
+    EigHeuristic,
+}
+
+/// Search-time configuration for cluster ranking and budgeted routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRankingConfig {
+    /// Ranking strategy used to order clusters.
+    #[serde(default)]
+    pub strategy: ClusterRankingStrategy,
+    /// Optional cap on the number of clusters that remain routable.
+    #[serde(default)]
+    pub cluster_budget: Option<usize>,
+    /// Absolute exploration floor preserved even when `cluster_budget` is small.
+    #[serde(default = "default_cluster_ranking_exploration_floor")]
+    pub exploration_floor: usize,
+}
+
+const fn default_cluster_ranking_exploration_floor() -> usize {
+    1
+}
+
+impl Default for ClusterRankingConfig {
+    fn default() -> Self {
+        Self {
+            strategy: ClusterRankingStrategy::Off,
+            cluster_budget: None,
+            exploration_floor: default_cluster_ranking_exploration_floor(),
+        }
+    }
+}
+
 const fn default_exhaustion_guard() -> bool {
     true
 }
@@ -270,6 +317,7 @@ impl Default for DfrrLoopConfig {
             cone: ConeConfig::default(),
             pq_scoring_mode: PqScoringMode::default(),
             landmark_use: LandmarkUsePolicy::default(),
+            cluster_ranking: ClusterRankingConfig::default(),
         }
     }
 }
@@ -287,7 +335,7 @@ pub struct DfrrSearchResult {
 
 const MIN_CONE_ADMITTED_FRACTION_NUMERATOR: usize = 1;
 const MIN_CONE_ADMITTED_FRACTION_DENOMINATOR: usize = 4;
-const MIN_CONE_EXPLORATION_FLOOR: usize = 3;
+const MIN_CONE_EXPLORATION_FLOOR: usize = 1;
 
 /// Structured metrics collected during a DFRR search.
 ///
@@ -338,6 +386,10 @@ pub struct DfrrSearchMetrics {
     pub landmark_pruned: usize,
     /// Fraction of clusters exposed to landmark-based seed routing.
     pub landmark_cluster_selectivity: f32,
+    /// Number of candidates pruned by the query-time cluster routing budget.
+    pub cluster_routing_pruned: usize,
+    /// Fraction of total clusters admitted by the routing budget.
+    pub cluster_routing_selectivity: f32,
 }
 
 /// C1 trigger threshold: materialization share inside DFRR search (% of samples).
@@ -431,6 +483,8 @@ struct SearchState {
     min_cone_admitted: usize,
     /// Search-time landmark activation policy for this query.
     landmark_use: LandmarkUsePolicy,
+    /// Exact cluster allowlist derived from query-time routing and budgeting.
+    cluster_routing_allowlist: Option<BTreeSet<ClusterId>>,
     /// Per-query landmark distances: `d(query, landmark_j)` for each landmark.
     /// Built once per query; used by `LandmarkIndex::is_provably_worse()`.
     query_landmark_distances: Option<QueryLandmarkDistances>,
@@ -872,6 +926,24 @@ impl SearchWorkspace {
             pq_table,
         }
     }
+}
+
+fn prepare_search_workspace<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+) -> Result<SearchWorkspace, SearchError> {
+    let mut workspace =
+        SearchWorkspace::new(execution.graph, execution.vectors, execution.pq_bound);
+
+    // Fill PQ distance table once per query when PQ UB overlay is active.
+    if let (Some(pq), Some(table)) = (execution.pq_bound, workspace.pq_table.as_mut()) {
+        pq.fill_query_table(table, execution.query.values)
+            .map_err(|e| SearchError::CapacityOverflow {
+                context: "PQ distance table fill",
+                value: e.to_string().len(),
+            })?;
+    }
+
+    Ok(workspace)
 }
 
 impl<'a> SearchRankContext<'a> {
@@ -1450,35 +1522,16 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             self.cluster_state.0,
             self.config,
         )?;
-        let mut workspace = SearchWorkspace::new(
-            self.execution.graph,
-            self.execution.vectors,
-            self.execution.pq_bound,
-        );
+        let workspace = prepare_search_workspace(self.execution)?;
 
-        // Fill PQ distance table once per query when PQ UB overlay is active.
-        if let (Some(pq), Some(table)) = (self.execution.pq_bound, workspace.pq_table.as_mut()) {
-            pq.fill_query_table(table, self.execution.query.values)
-                .map_err(|e| SearchError::CapacityOverflow {
-                    context: "PQ distance table fill",
-                    value: e.to_string().len(),
-                })?;
-        }
-
-        // Build cone gate when PQ UB is active and cone config is enabled.
-        // Evaluate all cluster centroids once → produce a ConeMask that
-        // determines which clusters are worth probing.
-        let cone_gate = if self.execution.pq_active() {
-            ConeGate::new(self.execution.query.values, &self.config.cone)
-        } else {
-            None
-        };
-        let cluster_count = self.rank_index.cluster_count();
-        let min_admitted = effective_min_cone_admitted(cluster_count, self.rank_strategy);
-        let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
-            gate.evaluate_centroids(self.rank_index.cluster_centroids())
-                .with_minimum_admitted(min_admitted)
-        });
+        let (cone_gate, cone_mask, min_admitted, cone_pruned, cone_selectivity) =
+            prepare_cone_routing_for_query(
+                self.execution.query.values,
+                self.execution.pq_active(),
+                self.rank_index,
+                self.rank_strategy,
+                &self.config.cone,
+            );
 
         let (query_landmark_distances, landmark_cluster_selectivity) =
             prepare_landmark_routing_for_query(
@@ -1487,12 +1540,17 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 self.rank_index.cluster_centroids(),
                 &mut pivots,
             );
-
-        // Record cone selectivity metrics (cluster-level, computed once per query).
-        let cone_selectivity = cone_mask.selectivity();
-        let cone_pruned = cone_mask
-            .total_evaluated()
-            .saturating_sub(cone_mask.admitted_count());
+        let (cluster_routing_allowlist, cluster_routing_selectivity) =
+            build_cluster_routing_allowlist(
+                self.execution.query.values,
+                self.rank_index,
+                self.cluster_state.0,
+                self.rank_strategy,
+                &self.config.cluster_ranking,
+                &cone_mask,
+                self.execution.landmark_index,
+                query_landmark_distances.as_ref(),
+            );
         trace!(
             phase = "cone_evaluation",
             cone_selectivity,
@@ -1509,6 +1567,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
                 cone_pruned,
                 cone_selectivity,
                 landmark_cluster_selectivity,
+                cluster_routing_selectivity,
                 ..DfrrSearchMetrics::default()
             },
             bq1_policy,
@@ -1517,6 +1576,7 @@ impl<'a, V: VectorStore> SearchPlanBuilder<'a, V, QueryClusterSet, BeamWidthSet>
             cone_mask,
             min_cone_admitted: min_admitted,
             landmark_use: self.config.landmark_use,
+            cluster_routing_allowlist,
             query_landmark_distances,
             cached_angular_threshold: None,
         };
@@ -1661,6 +1721,8 @@ pub fn dfrr_search(
         dfrr.cone_pruned = tracing::field::Empty,
         dfrr.landmark_pruned = tracing::field::Empty,
         dfrr.cone_selectivity = tracing::field::Empty,
+        dfrr.cluster_routing_pruned = tracing::field::Empty,
+        dfrr.cluster_routing_selectivity = tracing::field::Empty,
     )
 )]
 pub fn dfrr_search_with_strategy(
@@ -1721,6 +1783,14 @@ pub fn dfrr_search_with_strategy(
     span.record(
         "dfrr.cone_selectivity",
         f64::from(result.metrics.cone_selectivity),
+    );
+    span.record(
+        "dfrr.cluster_routing_pruned",
+        result.metrics.cluster_routing_pruned,
+    );
+    span.record(
+        "dfrr.cluster_routing_selectivity",
+        f64::from(result.metrics.cluster_routing_selectivity),
     );
 
     Ok(result)
@@ -1829,6 +1899,166 @@ fn prepare_landmark_routing_for_query<V: VectorStore>(
     (query_landmark_distances, landmark_cluster_selectivity)
 }
 
+fn prepare_cone_routing_for_query(
+    query: &[f32],
+    pq_active: bool,
+    rank_index: &RankIndex,
+    rank_strategy: QueryRankStrategy,
+    cone_config: &ConeConfig,
+) -> (Option<ConeGate>, ConeMask, usize, usize, f32) {
+    let cone_gate = if pq_active {
+        ConeGate::new(query, cone_config)
+    } else {
+        None
+    };
+    let min_admitted = effective_min_cone_admitted(rank_index.cluster_count(), rank_strategy);
+    let cone_mask = cone_gate.as_ref().map_or_else(ConeMask::admit_all, |gate| {
+        gate.evaluate_centroids(rank_index.cluster_centroids())
+            .with_minimum_admitted(min_admitted)
+    });
+    let cone_pruned = cone_mask
+        .total_evaluated()
+        .saturating_sub(cone_mask.admitted_count());
+    let cone_selectivity = cone_mask.selectivity();
+
+    (
+        cone_gate,
+        cone_mask,
+        min_admitted,
+        cone_pruned,
+        cone_selectivity,
+    )
+}
+
+fn build_cluster_routing_allowlist(
+    query: &[f32],
+    rank_index: &RankIndex,
+    query_cluster: ClusterId,
+    rank_strategy: QueryRankStrategy,
+    config: &ClusterRankingConfig,
+    cone_mask: &ConeMask,
+    landmark_index: Option<&LandmarkIndex>,
+    query_landmark_distances: Option<&QueryLandmarkDistances>,
+) -> (Option<BTreeSet<ClusterId>>, f32) {
+    if config.strategy == ClusterRankingStrategy::Off {
+        return (None, 1.0);
+    }
+
+    let mut ranked = rank_clusters_for_query(
+        query,
+        rank_index,
+        query_cluster,
+        config.strategy,
+        cone_mask,
+        landmark_index,
+        query_landmark_distances,
+    );
+    if ranked.is_empty() {
+        return (None, 1.0);
+    }
+
+    let cluster_count = rank_index.cluster_count().max(1);
+    let effective_budget = effective_cluster_budget(ranked.len(), config, rank_strategy);
+    if effective_budget >= ranked.len() {
+        return (None, 1.0);
+    }
+
+    let mut allowlist = BTreeSet::new();
+    allowlist.insert(query_cluster);
+    for cluster_id in ranked.drain(..effective_budget) {
+        allowlist.insert(cluster_id);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "cluster counts are small; f32 precision is sufficient"
+    )]
+    let selectivity = allowlist.len() as f32 / cluster_count as f32;
+    (Some(allowlist), selectivity)
+}
+
+fn effective_cluster_budget(
+    candidate_count: usize,
+    config: &ClusterRankingConfig,
+    rank_strategy: QueryRankStrategy,
+) -> usize {
+    let query_floor = query_probe_floor(rank_strategy);
+    let exploration_floor = config.exploration_floor.max(query_floor).max(1);
+    let requested = config.cluster_budget.unwrap_or(candidate_count);
+
+    requested.max(exploration_floor).min(candidate_count)
+}
+
+fn rank_clusters_for_query(
+    query: &[f32],
+    rank_index: &RankIndex,
+    query_cluster: ClusterId,
+    strategy: ClusterRankingStrategy,
+    cone_mask: &ConeMask,
+    landmark_index: Option<&LandmarkIndex>,
+    query_landmark_distances: Option<&QueryLandmarkDistances>,
+) -> Vec<ClusterId> {
+    let query_norm_sq: f32 = query.iter().map(|x| x * x).sum();
+    let mut scored: Vec<(ClusterId, f32, f32, f32)> = rank_index
+        .cluster_centroids()
+        .iter()
+        .filter_map(|(&cluster_id, centroid)| {
+            if cluster_id != query_cluster && !cone_mask.is_admitted(cluster_id) {
+                return None;
+            }
+
+            let exact_dist = cosine_distance_from_components(query, query_norm_sq, centroid);
+            let landmark_lb = match (landmark_index, query_landmark_distances) {
+                (Some(landmarks), Some(qld)) => landmarks.lower_bound_for_vector(centroid, qld),
+                _ => exact_dist,
+            };
+            let transport_spread = rank_index
+                .cluster_transport_table(cluster_id)
+                .ok()
+                .map_or(0.0, |table| {
+                    (table.normalize(0.75) - table.normalize(0.25)).abs()
+                });
+            let uncertainty = (exact_dist - landmark_lb).max(transport_spread);
+            let cluster_size = rank_index
+                .nodes_in_cluster(cluster_id)
+                .ok()
+                .unwrap_or(1)
+                .max(1);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "cluster sizes are small relative to f32 precision"
+            )]
+            let informativeness = uncertainty * cluster_size as f32;
+            let attractiveness = 1.0 / (landmark_lb.max(0.0) + 1e-4);
+            let score = match strategy {
+                ClusterRankingStrategy::Off => unreachable!("handled by caller"),
+                ClusterRankingStrategy::LandmarkScore => attractiveness,
+                ClusterRankingStrategy::EigHeuristic => {
+                    let query_boost = if cluster_id == query_cluster {
+                        1.1
+                    } else {
+                        1.0
+                    };
+                    informativeness * attractiveness * query_boost
+                },
+            };
+
+            Some((cluster_id, score, exact_dist, landmark_lb))
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.2.total_cmp(&right.2))
+            .then_with(|| left.3.total_cmp(&right.3))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    scored
+        .into_iter()
+        .map(|(cluster_id, _, _, _)| cluster_id)
+        .collect()
+}
+
 fn prioritize_pivots_by_landmark_clusters(
     pivots: &mut [NodeId],
     centroids: &BTreeMap<ClusterId, Vec<f32>>,
@@ -1904,6 +2134,32 @@ fn prioritize_pivots_by_landmark_clusters(
     }
 }
 
+fn filter_pivots_for_cluster_routing(
+    pivots: &[NodeId],
+    node_cluster_map: &[Option<ClusterId>],
+    allowlist: Option<&BTreeSet<ClusterId>>,
+) -> Vec<NodeId> {
+    let Some(allowlist) = allowlist else {
+        return pivots.to_vec();
+    };
+
+    let filtered: Vec<NodeId> = pivots
+        .iter()
+        .copied()
+        .filter(|pivot| {
+            node_cluster_map
+                .get(pivot.as_u32() as usize)
+                .copied()
+                .flatten()
+                .is_none_or(|cluster| allowlist.contains(&cluster))
+        })
+        .collect();
+    if filtered.is_empty() {
+        return pivots.to_vec();
+    }
+    filtered
+}
+
 /// Process a single graph level: seed, expand, prune, select descent pivots.
 fn search_level<V: VectorStore>(
     execution: SearchExecutionContext<'_, V>,
@@ -1950,9 +2206,31 @@ fn search_level<V: VectorStore>(
             "query cluster is NOT admitted by cone — cone may be too narrow"
         );
     }
+    if let Some(ref allowlist) = state.cluster_routing_allowlist
+        && !allowlist.contains(&query_cluster)
+    {
+        trace!(
+            phase = "cluster_routing_warning",
+            level,
+            query_cluster = query_cluster.as_u32(),
+            "query cluster is outside the routing budget — forcing it to stay eligible"
+        );
+    }
 
     // Seed frontier from pivots.
-    seed_from_pivots(&mut frontier, pivots, execution, rank_context, level, state)?;
+    let routed_pivots = filter_pivots_for_cluster_routing(
+        pivots,
+        execution.node_cluster_map,
+        state.cluster_routing_allowlist.as_ref(),
+    );
+    seed_from_pivots(
+        &mut frontier,
+        routed_pivots.as_slice(),
+        execution,
+        rank_context,
+        level,
+        state,
+    )?;
 
     // Main expansion loop.
     expand_level(&mut frontier, execution, level, rank_context, config, state)?;
@@ -2244,6 +2522,14 @@ fn expand_batch_neighbors<V: VectorStore>(
                 && !state.cone_mask.is_admitted(cluster)
             {
                 state.metrics.cone_pruned += 1;
+                continue;
+            }
+            if let Some(ref allowlist) = state.cluster_routing_allowlist
+                && let Some(&Some(cluster)) =
+                    execution.node_cluster_map.get(neighbor.as_u32() as usize)
+                && !allowlist.contains(&cluster)
+            {
+                state.metrics.cluster_routing_pruned += 1;
                 continue;
             }
 
@@ -3577,6 +3863,7 @@ mod tests {
             cone_mask: ConeMask::admit_all(),
             min_cone_admitted: 1,
             landmark_use: LandmarkUsePolicy::default(),
+            cluster_routing_allowlist: None,
             query_landmark_distances: None,
             cached_angular_threshold: None,
         }
@@ -4458,6 +4745,7 @@ mod tests {
             cone_mask: narrowed_mask,
             min_cone_admitted: 3,
             landmark_use: LandmarkUsePolicy::default(),
+            cluster_routing_allowlist: None,
             query_landmark_distances: None,
             cached_angular_threshold: None,
         };
@@ -4496,7 +4784,7 @@ mod tests {
                     ClusterId::new(0).unwrap_or_else(|e| panic!("cluster id: {e}"))
                 )
             ),
-            2
+            1
         );
     }
 
@@ -4545,6 +4833,75 @@ mod tests {
             "near cluster pivot should be prioritized first"
         );
         assert!((0.0..=1.0).contains(&selectivity));
+    }
+
+    #[test]
+    fn cluster_routing_budget_builds_allowlist() {
+        let c0 = ClusterId::new(0).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let c1 = ClusterId::new(1).unwrap_or_else(|e| panic!("cluster: {e}"));
+        let mut rank_index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap_or_else(|e| panic!("node: {e}")),
+                cluster: c1,
+                distance: 0.2,
+            },
+        ])
+        .unwrap_or_else(|e| panic!("rank index: {e}"));
+        rank_index
+            .set_cluster_centroids(vec![
+                crate::QueryCentroid {
+                    cluster_id: c0,
+                    vector: vec![1.0, 0.0],
+                },
+                crate::QueryCentroid {
+                    cluster_id: c1,
+                    vector: vec![-1.0, 0.0],
+                },
+            ])
+            .unwrap_or_else(|e| panic!("centroids: {e}"));
+        let vectors = Float32Vectors::from_f32(&[vec![1.0, 0.0], vec![-1.0, 0.0]])
+            .unwrap_or_else(|e| panic!("vectors: {e}"));
+        let landmarks = LandmarkIndex::build(
+            &vectors,
+            crate::dfrr::landmarks::LandmarkConfig {
+                enabled: true,
+                n_landmarks: 2,
+            },
+        )
+        .unwrap_or_else(|e| panic!("landmarks: {e}"));
+        let query_dists = landmarks.query_distances(&[1.0, 0.0]);
+
+        let (allowlist, selectivity) = build_cluster_routing_allowlist(
+            &[1.0, 0.0],
+            &rank_index,
+            c0,
+            QueryRankStrategy::nearest_centroid(None),
+            &ClusterRankingConfig {
+                strategy: ClusterRankingStrategy::LandmarkScore,
+                cluster_budget: Some(1),
+                exploration_floor: 1,
+            },
+            &ConeMask::admit_all(),
+            Some(&landmarks),
+            Some(&query_dists),
+        );
+
+        let allowlist = allowlist.unwrap_or_else(|| panic!("allowlist should be present"));
+        assert!(
+            allowlist.contains(&c0),
+            "query cluster must stay in the allowlist"
+        );
+        assert_eq!(
+            allowlist.len(),
+            1,
+            "budget=1 should keep only the best cluster here"
+        );
+        assert!((selectivity - 0.5).abs() < 1e-6);
     }
 
     #[test]

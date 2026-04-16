@@ -1400,6 +1400,21 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("levelsTraversed".into(), m.levels_traversed as f64);
     map.insert("reSeeds".into(), m.re_seeds as f64);
     map.insert("hammingSkipped".into(), m.hamming_skipped as f64);
+    map.insert("conePruned".into(), m.cone_pruned as f64);
+    map.insert("coneSelectivity".into(), f64::from(m.cone_selectivity));
+    map.insert("landmarkPruned".into(), m.landmark_pruned as f64);
+    map.insert(
+        "landmarkClusterSelectivity".into(),
+        f64::from(m.landmark_cluster_selectivity),
+    );
+    map.insert(
+        "clusterRoutingPruned".into(),
+        m.cluster_routing_pruned as f64,
+    );
+    map.insert(
+        "clusterRoutingSelectivity".into(),
+        f64::from(m.cluster_routing_selectivity),
+    );
     map.insert("hammingConsidered".into(), m.hamming_considered as f64);
     map.insert("hammingKept".into(), m.hamming_kept as f64);
     map.insert(
