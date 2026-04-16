@@ -400,6 +400,9 @@ pub struct FrontierEntry {
     pub candidate_lower_bound: f32,
     /// Candidate-level exact PQ lower bound in cosine distance space.
     pub candidate_pq_lower_bound: f32,
+    /// Whether `raw_distance` currently holds deferred PQ distance rather than
+    /// true cosine distance.
+    pub deferred_pq: bool,
     /// Within-bucket quality lane used to prioritize pulls.
     pub quality: FrontierQuality,
 }
@@ -460,6 +463,7 @@ struct FrontierHeapEntry {
     routing_rank: OrderedFloat<f32>,
     candidate_lower_bound: OrderedFloat<f32>,
     candidate_pq_lower_bound: OrderedFloat<f32>,
+    deferred_pq: bool,
     node: NodeId,
     raw_distance: OrderedFloat<f32>,
     generation: u64,
@@ -472,6 +476,7 @@ impl FrontierHeapEntry {
         routing_rank: f32,
         candidate_lower_bound: f32,
         candidate_pq_lower_bound: f32,
+        deferred_pq: bool,
         raw_distance: f32,
         quality: FrontierQuality,
         generation: u64,
@@ -482,6 +487,7 @@ impl FrontierHeapEntry {
             routing_rank: OrderedFloat(routing_rank),
             candidate_lower_bound: OrderedFloat(candidate_lower_bound),
             candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
+            deferred_pq,
             node,
             raw_distance: OrderedFloat(raw_distance),
             generation,
@@ -496,6 +502,7 @@ impl FrontierHeapEntry {
             routing_rank: self.routing_rank.into_inner(),
             candidate_lower_bound: self.candidate_lower_bound.into_inner(),
             candidate_pq_lower_bound: self.candidate_pq_lower_bound.into_inner(),
+            deferred_pq: self.deferred_pq,
             quality: self.quality,
         }
     }
@@ -528,10 +535,11 @@ struct FrontierSlot {
     routing_rank: OrderedFloat<f32>,
     candidate_lower_bound: OrderedFloat<f32>,
     candidate_pq_lower_bound: OrderedFloat<f32>,
+    deferred_pq: bool,
     raw_distance: OrderedFloat<f32>,
 }
 
-type SlotSnapshotEntry = (NodeId, FrontierQuality, f32, f32, f32, f32, f32, u64);
+type SlotSnapshotEntry = (NodeId, FrontierQuality, f32, f32, f32, f32, bool, f32, u64);
 
 /// Bucketed frontier for DFRR search with rank-percentile bands.
 #[derive(Debug)]
@@ -564,6 +572,30 @@ pub struct BucketPullBatch {
 }
 
 impl BucketedFrontier {
+    const fn next_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        generation
+    }
+
+    fn install_live_entry(&mut self, bucket_idx: usize, entry: FrontierHeapEntry) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.push_heap_entry(entry);
+            bucket.live_len += 1;
+            bucket.stats.observe_entry(
+                entry.raw_distance.into_inner(),
+                entry.rank.into_inner(),
+                entry.routing_rank.into_inner(),
+                entry.candidate_lower_bound.into_inner(),
+                entry.candidate_pq_lower_bound.into_inner(),
+                entry.quality,
+            );
+        }
+    }
+
     /// Create a new empty frontier with the given configuration.
     ///
     /// # Errors
@@ -627,6 +659,31 @@ impl BucketedFrontier {
         candidate_pq_lower_bound: f32,
         quality: FrontierQuality,
     ) {
+        self.push_with_rank_and_quality_source(
+            node,
+            raw_distance,
+            rank,
+            routing_rank,
+            candidate_lower_bound,
+            candidate_pq_lower_bound,
+            false,
+            quality,
+        );
+    }
+
+    /// Push a candidate with a precomputed rank, quality lane, and explicit
+    /// indication of whether the stored distance is deferred PQ distance.
+    pub fn push_with_rank_and_quality_source(
+        &mut self,
+        node: NodeId,
+        raw_distance: f32,
+        rank: f32,
+        routing_rank: f32,
+        candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
+        deferred_pq: bool,
+        quality: FrontierQuality,
+    ) {
         use std::collections::hash_map::Entry;
 
         let bucket_idx = self.rank_to_bucket(rank);
@@ -635,6 +692,7 @@ impl BucketedFrontier {
         }
         let rank_ord = OrderedFloat(rank);
         let distance_ord = OrderedFloat(raw_distance);
+        let generation = self.next_generation();
 
         // Single hash lookup via entry API (replaces two lookups: get + insert).
         match self.slots.entry(node) {
@@ -654,12 +712,6 @@ impl BucketedFrontier {
                     bucket.stats.note_live_removal(existing.quality);
                 }
 
-                let generation = self.next_generation;
-                self.next_generation = self.next_generation.wrapping_add(1);
-                if self.next_generation == 0 {
-                    self.next_generation = 1;
-                }
-
                 // Update slot in place.
                 *occ.get_mut() = FrontierSlot {
                     bucket_idx,
@@ -669,38 +721,26 @@ impl BucketedFrontier {
                     routing_rank: OrderedFloat(routing_rank),
                     candidate_lower_bound: OrderedFloat(candidate_lower_bound),
                     candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
+                    deferred_pq,
                     raw_distance: distance_ord,
                 };
 
-                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-                    bucket.push_heap_entry(FrontierHeapEntry::new(
+                self.install_live_entry(
+                    bucket_idx,
+                    FrontierHeapEntry::new(
                         node,
                         rank,
                         routing_rank,
                         candidate_lower_bound,
                         candidate_pq_lower_bound,
+                        deferred_pq,
                         raw_distance,
                         quality,
                         generation,
-                    ));
-                    bucket.live_len += 1;
-                    bucket.stats.observe_entry(
-                        raw_distance,
-                        rank,
-                        routing_rank,
-                        candidate_lower_bound,
-                        candidate_pq_lower_bound,
-                        quality,
-                    );
-                }
+                    ),
+                );
             },
             Entry::Vacant(vac) => {
-                let generation = self.next_generation;
-                self.next_generation = self.next_generation.wrapping_add(1);
-                if self.next_generation == 0 {
-                    self.next_generation = 1;
-                }
-
                 vac.insert(FrontierSlot {
                     bucket_idx,
                     generation,
@@ -709,30 +749,24 @@ impl BucketedFrontier {
                     routing_rank: OrderedFloat(routing_rank),
                     candidate_lower_bound: OrderedFloat(candidate_lower_bound),
                     candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
+                    deferred_pq,
                     raw_distance: distance_ord,
                 });
 
-                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-                    bucket.push_heap_entry(FrontierHeapEntry::new(
+                self.install_live_entry(
+                    bucket_idx,
+                    FrontierHeapEntry::new(
                         node,
                         rank,
                         routing_rank,
                         candidate_lower_bound,
                         candidate_pq_lower_bound,
+                        deferred_pq,
                         raw_distance,
                         quality,
                         generation,
-                    ));
-                    bucket.live_len += 1;
-                    bucket.stats.observe_entry(
-                        raw_distance,
-                        rank,
-                        routing_rank,
-                        candidate_lower_bound,
-                        candidate_pq_lower_bound,
-                        quality,
-                    );
-                }
+                    ),
+                );
             },
         }
     }
@@ -1540,6 +1574,7 @@ impl BucketedFrontier {
                     slot.routing_rank.into_inner(),
                     slot.candidate_lower_bound.into_inner(),
                     slot.candidate_pq_lower_bound.into_inner(),
+                    slot.deferred_pq,
                     slot.raw_distance.into_inner(),
                     slot.generation,
                 )
@@ -1553,6 +1588,7 @@ impl BucketedFrontier {
             routing_rank,
             candidate_lower_bound,
             candidate_pq_lower_bound,
+            deferred_pq,
             raw_distance,
             generation,
         ) in &slot_snapshot
@@ -1560,6 +1596,7 @@ impl BucketedFrontier {
             let new_bucket_idx = self.rank_to_bucket_with_boundaries(*rank);
             if let Some(slot) = self.slots.get_mut(node) {
                 slot.bucket_idx = new_bucket_idx;
+                slot.deferred_pq = *deferred_pq;
             }
             if let Some(bucket) = self.buckets.get_mut(new_bucket_idx) {
                 bucket.push_heap_entry(FrontierHeapEntry::new(
@@ -1568,6 +1605,7 @@ impl BucketedFrontier {
                     *routing_rank,
                     *candidate_lower_bound,
                     *candidate_pq_lower_bound,
+                    *deferred_pq,
                     *raw_distance,
                     *quality,
                     *generation,
@@ -2665,6 +2703,7 @@ mod tests {
             rank,
             0.0,
             0.0,
+            false,
             rank,
             FrontierQuality::Unclassified,
             1,

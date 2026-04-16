@@ -266,6 +266,9 @@ pub enum PqScoringMode {
     /// computations for candidates pruned by completeness before pulling.
     /// Only beneficial at large N (400K+) where bucket pruning is aggressive.
     Deferred,
+    /// Start in immediate mode, then switch to deferred mode once the top-k
+    /// admission threshold exists and exact PQ pruning can contribute.
+    AdaptiveDeferred,
 }
 
 /// Controls the inner candidate-evaluation Rayon path.
@@ -471,6 +474,22 @@ const fn should_parallelize_candidate_eval(
         CandidateEvalParallelism::Off => false,
         CandidateEvalParallelism::Auto => pending_len >= PARALLEL_PENDING_EVAL_THRESHOLD,
         CandidateEvalParallelism::Always => true,
+    }
+}
+
+const fn resolved_pq_scoring_mode(
+    configured: PqScoringMode,
+    threshold_initialized: bool,
+) -> PqScoringMode {
+    match configured {
+        PqScoringMode::AdaptiveDeferred => {
+            if threshold_initialized {
+                PqScoringMode::Deferred
+            } else {
+                PqScoringMode::Immediate
+            }
+        },
+        mode => mode,
     }
 }
 
@@ -3029,6 +3048,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
                     routing_rank: rank_context.routing_priority_rank(true_dist)?,
                     candidate_lower_bound: entry.candidate_lower_bound,
                     candidate_pq_lower_bound: entry.candidate_pq_lower_bound,
+                    deferred_pq: false,
                     quality: entry.quality,
                 });
             }
@@ -3044,6 +3064,7 @@ fn build_descent_entries<V: VectorStore + Sync>(
             routing_rank: rank_context.routing_priority_rank(candidate.distance())?,
             candidate_lower_bound: 0.0,
             candidate_pq_lower_bound: 0.0,
+            deferred_pq: false,
             quality: FrontierQuality::Unclassified,
         });
     }
@@ -3206,9 +3227,10 @@ fn expand_level<V: VectorStore + Sync>(
         // only. Score them now with true cosine before expanding neighbors.
         // In Immediate mode, this block is skipped — scoring already
         // happened at push time in admit_neighbor_pq_immediate.
-        prime_deferred_batch(&batch, execution, config, state)?;
-
         let threshold_before_expand = state.best_results.admission_threshold();
+        let effective_pq_scoring_mode =
+            resolved_pq_scoring_mode(config.pq_scoring_mode, threshold_before_expand.is_some());
+        prime_deferred_batch(&batch, execution, state)?;
         if multi_bucket_batches.len() > 1 {
             expand_bucket_batches(
                 frontier,
@@ -3218,7 +3240,7 @@ fn expand_level<V: VectorStore + Sync>(
                 &multi_bucket_batches,
                 rank_context,
                 config,
-                config.pq_scoring_mode,
+                effective_pq_scoring_mode,
                 state,
             )?;
         } else {
@@ -3230,7 +3252,7 @@ fn expand_level<V: VectorStore + Sync>(
                 &batch,
                 rank_context,
                 config,
-                config.pq_scoring_mode,
+                effective_pq_scoring_mode,
                 state,
             )?;
         }
@@ -3305,14 +3327,16 @@ fn pull_expansion_batches(
 fn prime_deferred_batch<V: VectorStore + Sync>(
     batch: &[FrontierEntry],
     execution: SearchExecutionContext<'_, V>,
-    config: &DfrrLoopConfig,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
-    if !(execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred) {
+    if !execution.pq_active() || !batch.iter().any(|entry| entry.deferred_pq) {
         return Ok(());
     }
 
     for entry in batch {
+        if !entry.deferred_pq {
+            continue;
+        }
         let true_dist = cosine_distance(
             execution.query,
             entry.node,
@@ -3347,11 +3371,11 @@ fn candidate_landmark_lower_bound<V: VectorStore>(
 
 fn exact_landmark_bucket_completion_active<V: VectorStore>(
     execution: SearchExecutionContext<'_, V>,
-    config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
     state: &SearchState,
 ) -> bool {
     execution.pq_active()
-        && config.pq_scoring_mode == PqScoringMode::Deferred
+        && pq_scoring_mode == PqScoringMode::Deferred
         && state.landmark_use.uses_candidate_lower_bound()
         && execution.landmark_index.is_some()
         && state.query_landmark_distances.is_some()
@@ -3360,9 +3384,9 @@ fn exact_landmark_bucket_completion_active<V: VectorStore>(
 
 fn exact_pq_bucket_completion_active<V: VectorStore>(
     execution: SearchExecutionContext<'_, V>,
-    config: &DfrrLoopConfig,
+    pq_scoring_mode: PqScoringMode,
 ) -> bool {
-    execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred
+    execution.pq_active() && pq_scoring_mode == PqScoringMode::Deferred
 }
 
 fn record_iteration_pull_results(
@@ -3913,6 +3937,21 @@ fn evaluate_pending_neighbor<V: VectorStore + Sync>(
                 pq_dist: pq.approximate_distance(table, pending_neighbor.node),
             })
         },
+        (true, PqScoringMode::AdaptiveDeferred) => {
+            debug_assert!(
+                false,
+                "adaptive deferred mode must be resolved before evaluation"
+            );
+            Ok(EvaluatedNeighbor::Eager {
+                pending: *pending_neighbor,
+                true_dist: cosine_distance(
+                    execution.query,
+                    pending_neighbor.node,
+                    execution.vectors,
+                    scratch.as_mut_slice(),
+                )?,
+            })
+        },
         (false, _) => Ok(EvaluatedNeighbor::Eager {
             pending: *pending_neighbor,
             true_dist: cosine_distance(
@@ -3996,13 +4035,14 @@ fn apply_evaluated_neighbor_pq_immediate(
         let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
         let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
         let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-        frontier.push_with_rank_and_quality(
+        frontier.push_with_rank_and_quality_source(
             pending.node,
             true_dist,
             pq_rank,
             routing_rank,
             candidate_lower_bound,
             0.0,
+            false,
             quality,
         );
         state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -4082,13 +4122,14 @@ fn apply_evaluated_neighbor_pq_deferred(
         })
         .unwrap_or(0.0);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(
+    frontier.push_with_rank_and_quality_source(
         pending.node,
         pq_dist,
         base_rank,
         routing_rank,
         candidate_lower_bound,
         candidate_pq_lower_bound,
+        true,
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -4185,7 +4226,8 @@ fn prune_with_best_rank<V: VectorStore>(
             );
         }
 
-        if exact_landmark_bucket_completion_active(execution, config, state)
+        let prune_pq_scoring_mode = resolved_pq_scoring_mode(config.pq_scoring_mode, true);
+        if exact_landmark_bucket_completion_active(execution, prune_pq_scoring_mode, state)
             && let Some(angular_threshold) = state.cached_angular_threshold
         {
             let landmark_pruned = frontier.prune_complete_by_lower_bound_counted(angular_threshold);
@@ -4203,7 +4245,7 @@ fn prune_with_best_rank<V: VectorStore>(
             }
         }
 
-        if exact_pq_bucket_completion_active(execution, config) {
+        if exact_pq_bucket_completion_active(execution, prune_pq_scoring_mode) {
             let pq_bucket_pruned = frontier.prune_complete_by_pq_lower_bound_counted(threshold);
             state.metrics.pq_exact_bucket_pruned += pq_bucket_pruned;
             if pq_bucket_pruned > 0 {
@@ -4335,24 +4377,10 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
         // Deferred scoring: only in Deferred mode. In Immediate mode,
         // candidates were already scored at push time — skip to avoid
         // double-counting expansions.
-        if execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred {
-            for entry in &batch {
-                let true_dist = cosine_distance(
-                    execution.query,
-                    entry.node,
-                    execution.vectors,
-                    &mut state.workspace.scratch,
-                )?;
-                state.metrics.deferred_scores += 1;
-                state.metrics.expansions += 1;
-                state.best_results.insert(entry.node, true_dist);
-            }
-
-            // Refresh cached angular threshold after scoring so landmark LB
-            // checks in the subsequent expand_batch_neighbors use a current value.
-            let threshold_after = state.best_results.admission_threshold();
-            state.cached_angular_threshold = threshold_after.map(cosine_to_angular_threshold);
-        }
+        prime_deferred_batch(&batch, execution, state)?;
+        let threshold_before_expand = state.best_results.admission_threshold();
+        let effective_pq_scoring_mode =
+            resolved_pq_scoring_mode(config.pq_scoring_mode, threshold_before_expand.is_some());
 
         expand_batch_neighbors(
             frontier,
@@ -4362,7 +4390,7 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
             &batch,
             rank_context,
             config,
-            PqScoringMode::Immediate,
+            effective_pq_scoring_mode,
             state,
         )?;
         prune_with_best_rank(frontier, execution, rank_context, config, level, state)?;
@@ -5642,6 +5670,18 @@ mod tests {
             CandidateEvalParallelism::Always,
             1
         ));
+    }
+
+    #[test]
+    fn adaptive_deferred_waits_for_threshold_initialization() {
+        assert_eq!(
+            resolved_pq_scoring_mode(PqScoringMode::AdaptiveDeferred, false),
+            PqScoringMode::Immediate
+        );
+        assert_eq!(
+            resolved_pq_scoring_mode(PqScoringMode::AdaptiveDeferred, true),
+            PqScoringMode::Deferred
+        );
     }
 
     #[test]
