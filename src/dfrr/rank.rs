@@ -1258,6 +1258,20 @@ impl ClusterCdfHandle<'_> {
             return Some(Vec::new());
         }
 
+        // Use the PQ CDF's own support count as the denominator. `total_nodes`
+        // counts all nodes in the cluster, but `pq_cdf` is built only from nodes
+        // with finite PQ distances (non-finite entries are silently skipped in
+        // `build_pq_cdf`). When any node lacks a finite PQ bound, the CDF's last
+        // cumulative count is strictly less than `total_nodes`, so fractions
+        // computed against `total_nodes` overshoot the CDF range and every
+        // upper-quantile `find` misses, collapsing those boundaries to the same
+        // fallback value (last entry distance). Using the actual CDF support keeps
+        // every target count reachable.
+        let pq_total = pq_cdf.last().map_or(0, |e| e.cumulative_count);
+        if pq_total == 0 {
+            return Some(Vec::new());
+        }
+
         let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
         for i in 1..bucket_count {
             #[expect(
@@ -1269,9 +1283,9 @@ impl ClusterCdfHandle<'_> {
                 clippy::cast_precision_loss,
                 clippy::cast_sign_loss,
                 clippy::cast_possible_truncation,
-                reason = "total_nodes is small; product fits in usize"
+                reason = "pq_total is small; product fits in usize"
             )]
-            let target_count = (target_fraction * self.dist.total_nodes as f32) as usize;
+            let target_count = (target_fraction * pq_total as f32) as usize;
 
             let boundary = pq_cdf
                 .iter()
@@ -1328,8 +1342,12 @@ impl ClusterCdfHandle<'_> {
     ///
     /// Same binary-search algorithm as [`percentile_rank`](Self::percentile_rank)
     /// but over the parallel PQ-distance distribution built by
-    /// [`RankIndex::build_pq_cdf`]. Falls back to the true-distance CDF if the
-    /// PQ CDF is not available for this cluster.
+    /// [`RankIndex::build_pq_cdf`]. Returns `None` when the PQ CDF is absent
+    /// for this cluster — delegating to the cosine CDF would be a scale
+    /// mismatch (PQ distance lives in squared-L2 space, ~2× cosine for
+    /// L2-normalized vectors), producing systematically inflated percentiles.
+    /// Callers treat `None` as a hard "PQ percentile unavailable" signal
+    /// (surfaced as [`crate::errors::SearchError::InvalidQueryVector`]).
     #[must_use]
     pub fn percentile_rank_pq(&self, pq_distance: f32) -> Option<f32> {
         if !pq_distance.is_finite() {
@@ -1340,10 +1358,7 @@ impl ClusterCdfHandle<'_> {
             Some(pq_cdf) if !pq_cdf.is_empty() => {
                 Some(percentile_rank_from_cdf(pq_cdf, pq_distance))
             },
-            _ => {
-                // Fallback: use true-distance CDF when PQ CDF unavailable.
-                self.percentile_rank(pq_distance)
-            },
+            _ => None,
         }
     }
 
@@ -2474,5 +2489,77 @@ mod tests {
                 entry.distance
             );
         }
+    }
+
+    // Regression: bug_015 — quantile_boundaries_pq must use the PQ CDF's own
+    // support count, not total_nodes, as its denominator.
+    //
+    // Scenario: a cluster has 6 nodes (total_nodes = 6) but only 4 produce
+    // finite PQ distances. The PQ CDF support is therefore 4. If we compute
+    // target_count against total_nodes = 6, fractions > 4/6 ≈ 0.67 overshoot
+    // the CDF and every `find` misses, collapsing all upper-quantile boundaries
+    // to the last-entry fallback. With the correct denominator (4), the last two
+    // quantile boundaries are resolved properly and are distinct.
+    #[test]
+    fn bug_015_quantile_boundaries_pq_uses_pq_support_not_total_nodes() {
+        use std::collections::BTreeMap;
+
+        // Build a ClusterDistribution directly (private struct, accessible from
+        // this module via `super::*`).
+        let dist = ClusterDistribution {
+            distances: BTreeMap::new(),
+            // 6 total nodes, but only 4 have finite PQ distances.
+            total_nodes: 6,
+            cdf: Vec::new(),
+            // PQ CDF with 4 entries (cumulative counts 1..=4).
+            pq_cdf: Some(vec![
+                CdfEntry {
+                    distance: 0.1,
+                    cumulative_count: 1,
+                },
+                CdfEntry {
+                    distance: 0.3,
+                    cumulative_count: 2,
+                },
+                CdfEntry {
+                    distance: 0.6,
+                    cumulative_count: 3,
+                },
+                CdfEntry {
+                    distance: 0.9,
+                    cumulative_count: 4,
+                },
+            ]),
+        };
+
+        let handle = ClusterCdfHandle { dist: &dist };
+
+        // With 4 buckets the returned boundaries should be at the 25th, 50th,
+        // and 75th percentiles of the PQ support. All three should be distinct.
+        let boundaries = handle
+            .quantile_boundaries_pq(4)
+            .expect("pq_cdf is Some; should return Some(boundaries)");
+
+        assert_eq!(boundaries.len(), 3, "4 buckets → 3 boundaries");
+        assert!(
+            boundaries[0] < boundaries[1],
+            "boundaries[0]={} must be < boundaries[1]={}",
+            boundaries[0],
+            boundaries[1]
+        );
+        assert!(
+            boundaries[1] < boundaries[2],
+            "boundaries[1]={} must be < boundaries[2]={}",
+            boundaries[1],
+            boundaries[2]
+        );
+
+        // Sanity: last boundary must not equal the fallback (0.9) for all three,
+        // which is exactly what the bug produced.
+        let fallback = 0.9_f32;
+        assert!(
+            boundaries[0] < fallback,
+            "bug_015 regression: lower boundaries collapsed to fallback={fallback}"
+        );
     }
 }
