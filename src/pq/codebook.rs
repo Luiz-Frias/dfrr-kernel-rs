@@ -153,6 +153,20 @@ impl PQCodebook {
     /// Returns [`PQError::CodebookDimensionMismatch`] if `vector.len() != dimension`.
     /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
     pub fn encode(&self, vector: &[f32]) -> Result<Vec<u8>, PQError> {
+        let (codes, _) = self.encode_with_residual_norm(vector)?;
+        Ok(codes)
+    }
+
+    /// Encode a single vector and return the exact PQ reconstruction residual norm.
+    ///
+    /// The residual norm is computed as the Euclidean norm of the quantization
+    /// error between the input vector and the reconstructed PQ centroids.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PQError::CodebookDimensionMismatch`] if `vector.len() != dimension`.
+    /// Returns [`PQError::InvalidCodebookLayout`] if centroid storage is truncated.
+    pub fn encode_with_residual_norm(&self, vector: &[f32]) -> Result<(Vec<u8>, f32), PQError> {
         if vector.len() != self.dimension {
             return Err(PQError::CodebookDimensionMismatch {
                 expected: self.dimension,
@@ -166,6 +180,7 @@ impl PQCodebook {
         let expected_centroids = self.config.n_sub * centroid_stride;
 
         let mut codes = Vec::with_capacity(self.config.n_sub);
+        let mut residual_sq = 0.0_f32;
         for (sub_idx, sub_vector) in vector.chunks_exact(sub_dim).enumerate() {
             let centroid_block = self
                 .centroids
@@ -192,9 +207,10 @@ impl PQCodebook {
                 }
             }
             codes.push(best_code);
+            residual_sq += best_dist;
         }
 
-        Ok(codes)
+        Ok((codes, residual_sq.sqrt()))
     }
 
     /// Build a per-query asymmetric distance table.

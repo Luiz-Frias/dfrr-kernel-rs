@@ -1403,6 +1403,15 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("conePruned".into(), m.cone_pruned as f64);
     map.insert("coneSelectivity".into(), f64::from(m.cone_selectivity));
     map.insert("landmarkPruned".into(), m.landmark_pruned as f64);
+    map.insert("pqExactLbSkipped".into(), m.pq_exact_lb_skipped as f64);
+    map.insert(
+        "pqExactBucketPruned".into(),
+        m.pq_exact_bucket_pruned as f64,
+    );
+    map.insert(
+        "landmarkBucketPruned".into(),
+        m.landmark_bucket_pruned as f64,
+    );
     map.insert(
         "landmarkClusterSelectivity".into(),
         f64::from(m.landmark_cluster_selectivity),
@@ -1651,8 +1660,14 @@ fn build_pq_bound_if_eligible(
     }
 
     // 3. Consume collector → PQBound (codes MOVED, observation buffer freed).
-    let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-    let pq_bound = crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors).map_err(|error| {
+    let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+    let pq_bound = crate::dfrr::ub::PQBound::new_with_residual_norms(
+        codebook,
+        codes,
+        residual_norms,
+        n_vectors,
+    )
+    .map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_pq_bound_build"),
             format!("PQ bound construction failed: {error}"),

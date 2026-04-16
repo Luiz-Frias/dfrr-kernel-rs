@@ -476,6 +476,10 @@ pub struct DfrrSearchMetrics {
     /// Number of candidates skipped by PQ upper bound pre-filter
     /// (`pq_dist > admission_threshold`).
     pub pq_ub_skipped: usize,
+    /// Number of candidates skipped by exact PQ lower-bound pruning.
+    pub pq_exact_lb_skipped: usize,
+    /// Number of buckets pruned by exact PQ lower-bound completion.
+    pub pq_exact_bucket_pruned: usize,
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
@@ -485,6 +489,8 @@ pub struct DfrrSearchMetrics {
     pub cone_selectivity: f32,
     /// Number of candidates pruned by landmark triangle inequality lower bound.
     pub landmark_pruned: usize,
+    /// Number of buckets pruned by exact landmark lower-bound completion.
+    pub landmark_bucket_pruned: usize,
     /// Fraction of clusters exposed to landmark-based seed routing.
     pub landmark_cluster_selectivity: f32,
     /// Number of candidates pruned by the query-time cluster routing budget.
@@ -2211,9 +2217,12 @@ pub fn dfrr_search(
         dfrr.hamming_skipped = tracing::field::Empty,
         dfrr.pq_ub_evaluated = tracing::field::Empty,
         dfrr.pq_ub_skipped = tracing::field::Empty,
+        dfrr.pq_exact_lb_skipped = tracing::field::Empty,
+        dfrr.pq_exact_bucket_pruned = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
         dfrr.cone_pruned = tracing::field::Empty,
         dfrr.landmark_pruned = tracing::field::Empty,
+        dfrr.landmark_bucket_pruned = tracing::field::Empty,
         dfrr.cone_selectivity = tracing::field::Empty,
         dfrr.cluster_routing_pruned = tracing::field::Empty,
         dfrr.cluster_routing_selectivity = tracing::field::Empty,
@@ -2271,9 +2280,21 @@ pub fn dfrr_search_with_strategy(
     span.record("dfrr.hamming_skipped", result.metrics.hamming_skipped);
     span.record("dfrr.pq_ub_evaluated", result.metrics.pq_ub_evaluated);
     span.record("dfrr.pq_ub_skipped", result.metrics.pq_ub_skipped);
+    span.record(
+        "dfrr.pq_exact_lb_skipped",
+        result.metrics.pq_exact_lb_skipped,
+    );
+    span.record(
+        "dfrr.pq_exact_bucket_pruned",
+        result.metrics.pq_exact_bucket_pruned,
+    );
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
     span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
     span.record("dfrr.landmark_pruned", result.metrics.landmark_pruned);
+    span.record(
+        "dfrr.landmark_bucket_pruned",
+        result.metrics.landmark_bucket_pruned,
+    );
     span.record(
         "dfrr.cone_selectivity",
         f64::from(result.metrics.cone_selectivity),
@@ -2919,6 +2940,8 @@ fn build_descent_entries<V: VectorStore + Sync>(
                     rank: rank_context.frontier_rank_true_distance(true_dist)?,
                     raw_distance: true_dist,
                     routing_rank: rank_context.routing_priority_rank(true_dist)?,
+                    candidate_lower_bound: entry.candidate_lower_bound,
+                    candidate_pq_lower_bound: entry.candidate_pq_lower_bound,
                     quality: entry.quality,
                 });
             }
@@ -2932,6 +2955,8 @@ fn build_descent_entries<V: VectorStore + Sync>(
             rank: rank_context.frontier_rank_true_distance(candidate.distance())?,
             raw_distance: candidate.distance(),
             routing_rank: rank_context.routing_priority_rank(candidate.distance())?,
+            candidate_lower_bound: 0.0,
+            candidate_pq_lower_bound: 0.0,
             quality: FrontierQuality::Unclassified,
         });
     }
@@ -3008,11 +3033,14 @@ fn seed_from_pivots<V: VectorStore>(
 
         let rank = rank_context.frontier_rank(frontier_dist)?;
         let routing_rank = rank_context.routing_priority_rank(frontier_dist)?;
+        let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pivot);
         frontier.push_with_rank_and_quality(
             pivot,
             frontier_dist,
             rank,
             routing_rank,
+            candidate_lower_bound,
+            0.0,
             FrontierQuality::Unclassified,
         );
         trace!(
@@ -3022,6 +3050,7 @@ fn seed_from_pivots<V: VectorStore>(
             distance,
             rank,
             routing_rank,
+            candidate_lower_bound,
             frontier_size = frontier.len(),
             "dfrr seeded pivot"
         );
@@ -3130,7 +3159,7 @@ fn expand_level<V: VectorStore + Sync>(
             state.metrics.total_splits += 1;
         }
 
-        prune_with_best_rank(frontier, rank_context, level, state)?;
+        prune_with_best_rank(frontier, execution, rank_context, config, level, state)?;
 
         // Track peak bucket utilization.
         let utilization = frontier.bucket_utilization();
@@ -3208,6 +3237,42 @@ fn prime_deferred_batch<V: VectorStore + Sync>(
     Ok(())
 }
 
+fn candidate_landmark_lower_bound<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    state: &SearchState,
+    node: NodeId,
+) -> f32 {
+    if !state.landmark_use.uses_candidate_lower_bound() {
+        return 0.0;
+    }
+    let (Some(landmarks), Some(query_dists)) =
+        (execution.landmark_index, &state.query_landmark_distances)
+    else {
+        return 0.0;
+    };
+    landmarks.lower_bound(node, query_dists)
+}
+
+fn exact_landmark_bucket_completion_active<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    config: &DfrrLoopConfig,
+    state: &SearchState,
+) -> bool {
+    execution.pq_active()
+        && config.pq_scoring_mode == PqScoringMode::Deferred
+        && state.landmark_use.uses_candidate_lower_bound()
+        && execution.landmark_index.is_some()
+        && state.query_landmark_distances.is_some()
+        && state.cached_angular_threshold.is_some()
+}
+
+fn exact_pq_bucket_completion_active<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
+    config: &DfrrLoopConfig,
+) -> bool {
+    execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred
+}
+
 fn record_iteration_pull_results(
     frontier: &mut BucketedFrontier,
     config: &DfrrLoopConfig,
@@ -3262,7 +3327,7 @@ fn expand_batch_neighbors<V: VectorStore + Sync>(
         &pending,
         &mut evaluated,
     )?;
-    apply_evaluated_neighbors(frontier, rank_context, config, state, &evaluated)?;
+    apply_evaluated_neighbors(execution, frontier, rank_context, config, state, &evaluated)?;
     pending.clear();
     evaluated.clear();
     state.workspace.pending_neighbors = pending;
@@ -3336,7 +3401,7 @@ fn expand_bucket_batches<V: VectorStore + Sync>(
             state.record_filter_result(frontier, config, collected.source_bucket_idx, true);
         }
 
-        apply_evaluated_neighbors(frontier, rank_context, config, state, &evaluated)?;
+        apply_evaluated_neighbors(execution, frontier, rank_context, config, state, &evaluated)?;
     }
 
     Ok(())
@@ -3781,7 +3846,8 @@ fn evaluate_pending_neighbor<V: VectorStore + Sync>(
     }
 }
 
-fn apply_evaluated_neighbors(
+fn apply_evaluated_neighbors<V: VectorStore>(
+    execution: SearchExecutionContext<'_, V>,
     frontier: &mut BucketedFrontier,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
@@ -3795,6 +3861,7 @@ fn apply_evaluated_neighbors(
                 true_dist,
                 pq_dist,
             } => apply_evaluated_neighbor_pq_immediate(
+                execution,
                 frontier,
                 rank_context,
                 config,
@@ -3805,6 +3872,7 @@ fn apply_evaluated_neighbors(
             )?,
             EvaluatedNeighbor::Deferred { pending, pq_dist } => {
                 apply_evaluated_neighbor_pq_deferred(
+                    execution,
                     frontier,
                     rank_context,
                     config,
@@ -3815,6 +3883,7 @@ fn apply_evaluated_neighbors(
             },
             EvaluatedNeighbor::Eager { pending, true_dist } => {
                 apply_evaluated_neighbor_eager(
+                    execution,
                     frontier,
                     rank_context,
                     config,
@@ -3829,6 +3898,7 @@ fn apply_evaluated_neighbors(
 }
 
 fn apply_evaluated_neighbor_pq_immediate(
+    execution: SearchExecutionContext<'_, impl VectorStore>,
     frontier: &mut BucketedFrontier,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
@@ -3845,12 +3915,15 @@ fn apply_evaluated_neighbor_pq_immediate(
         state.metrics.pq_ub_evaluated += 1;
         let pq_rank = rank_context.frontier_rank(pq_dist)?;
         let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
+        let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
         let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
         frontier.push_with_rank_and_quality(
             pending.node,
             true_dist,
             pq_rank,
             routing_rank,
+            candidate_lower_bound,
+            0.0,
             quality,
         );
         state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -3865,6 +3938,7 @@ fn apply_evaluated_neighbor_pq_immediate(
             pq_dist,
             pq_rank,
             routing_rank,
+            candidate_lower_bound,
             quality = ?quality,
             frontier_size = frontier.len(),
             "dfrr admitted candidate (PQ immediate)"
@@ -3874,13 +3948,23 @@ fn apply_evaluated_neighbor_pq_immediate(
 
     let rank = rank_context.frontier_rank_true_distance(true_dist)?;
     let routing_rank = rank_context.routing_priority_rank(true_dist)?;
+    let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(pending.node, true_dist, rank, routing_rank, quality);
+    frontier.push_with_rank_and_quality(
+        pending.node,
+        true_dist,
+        rank,
+        routing_rank,
+        candidate_lower_bound,
+        0.0,
+        quality,
+    );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     Ok(())
 }
 
 fn apply_evaluated_neighbor_pq_deferred(
+    execution: SearchExecutionContext<'_, impl VectorStore>,
     frontier: &mut BucketedFrontier,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
@@ -3889,10 +3973,45 @@ fn apply_evaluated_neighbor_pq_deferred(
     pq_dist: f32,
 ) -> Result<(), SearchError> {
     state.metrics.pq_ub_evaluated += 1;
+    if let (Some(threshold), Some(pq)) =
+        (state.best_results.admission_threshold(), execution.pq_bound)
+        && let Some(lower_bound) =
+            pq.certified_cosine_distance_lower_bound_from_approx_distance(pending.node, pq_dist)
+        && lower_bound >= threshold
+    {
+        state.metrics.pq_exact_lb_skipped += 1;
+        trace!(
+            phase = "candidate",
+            level = pending.level,
+            source = pending.source.as_u32(),
+            node = pending.node.as_u32(),
+            pq_dist,
+            pq_lower_bound = lower_bound,
+            threshold_distance = threshold,
+            decision = "pq_exact_lb_skip",
+            "dfrr skipped candidate via exact PQ lower bound"
+        );
+        return Ok(());
+    }
     let base_rank = rank_context.frontier_rank(pq_dist)?;
     let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
+    let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
+    let candidate_pq_lower_bound = execution
+        .pq_bound
+        .and_then(|pq| {
+            pq.certified_cosine_distance_lower_bound_from_approx_distance(pending.node, pq_dist)
+        })
+        .unwrap_or(0.0);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(pending.node, pq_dist, base_rank, routing_rank, quality);
+    frontier.push_with_rank_and_quality(
+        pending.node,
+        pq_dist,
+        base_rank,
+        routing_rank,
+        candidate_lower_bound,
+        candidate_pq_lower_bound,
+        quality,
+    );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     trace!(
         phase = "candidate",
@@ -3902,6 +4021,8 @@ fn apply_evaluated_neighbor_pq_deferred(
         pq_dist,
         base_rank,
         routing_rank,
+        candidate_lower_bound,
+        candidate_pq_lower_bound,
         quality = ?quality,
         frontier_size = frontier.len(),
         "dfrr admitted candidate (PQ UB deferred)"
@@ -3910,6 +4031,7 @@ fn apply_evaluated_neighbor_pq_deferred(
 }
 
 fn apply_evaluated_neighbor_eager(
+    execution: SearchExecutionContext<'_, impl VectorStore>,
     frontier: &mut BucketedFrontier,
     rank_context: SearchRankContext<'_>,
     config: &DfrrLoopConfig,
@@ -3922,8 +4044,17 @@ fn apply_evaluated_neighbor_eager(
 
     let base_rank = rank_context.frontier_rank(true_dist)?;
     let routing_rank = rank_context.routing_priority_rank(true_dist)?;
+    let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, pending.node);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
-    frontier.push_with_rank_and_quality(pending.node, true_dist, base_rank, routing_rank, quality);
+    frontier.push_with_rank_and_quality(
+        pending.node,
+        true_dist,
+        base_rank,
+        routing_rank,
+        candidate_lower_bound,
+        0.0,
+        quality,
+    );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
     state.best_results.insert(pending.node, true_dist);
     trace!(
@@ -3936,6 +4067,7 @@ fn apply_evaluated_neighbor_eager(
         distance = true_dist,
         base_rank,
         routing_rank,
+        candidate_lower_bound,
         alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
         quality = ?quality,
         rank = base_rank,
@@ -3945,9 +4077,11 @@ fn apply_evaluated_neighbor_eager(
     Ok(())
 }
 
-fn prune_with_best_rank(
+fn prune_with_best_rank<V: VectorStore>(
     frontier: &mut BucketedFrontier,
+    execution: SearchExecutionContext<'_, V>,
     rank_context: SearchRankContext<'_>,
+    config: &DfrrLoopConfig,
     level: u8,
     state: &mut SearchState,
 ) -> Result<(), SearchError> {
@@ -3970,6 +4104,39 @@ fn prune_with_best_rank(
                 frontier_size = frontier.len(),
                 "dfrr pruned complete buckets"
             );
+        }
+
+        if exact_landmark_bucket_completion_active(execution, config, state)
+            && let Some(angular_threshold) = state.cached_angular_threshold
+        {
+            let landmark_pruned = frontier.prune_complete_by_lower_bound_counted(angular_threshold);
+            state.metrics.landmark_bucket_pruned += landmark_pruned;
+            if landmark_pruned > 0 {
+                trace!(
+                    phase = "prune",
+                    level,
+                    threshold_distance = threshold,
+                    angular_threshold,
+                    landmark_pruned,
+                    frontier_size = frontier.len(),
+                    "dfrr pruned complete buckets via landmark lower bound"
+                );
+            }
+        }
+
+        if exact_pq_bucket_completion_active(execution, config) {
+            let pq_bucket_pruned = frontier.prune_complete_by_pq_lower_bound_counted(threshold);
+            state.metrics.pq_exact_bucket_pruned += pq_bucket_pruned;
+            if pq_bucket_pruned > 0 {
+                trace!(
+                    phase = "prune",
+                    level,
+                    threshold_distance = threshold,
+                    pq_bucket_pruned,
+                    frontier_size = frontier.len(),
+                    "dfrr pruned complete buckets via exact PQ lower bound"
+                );
+            }
         }
     }
 
@@ -4013,12 +4180,15 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
             record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
             let base_rank = rank_context.frontier_rank(distance)?;
             let routing_rank = rank_context.routing_priority_rank(distance)?;
+            let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, neighbor);
             let quality = frontier_quality_from_bq1(bq1_hamming, state);
             frontier.push_with_rank_and_quality(
                 neighbor,
                 distance,
                 base_rank,
                 routing_rank,
+                candidate_lower_bound,
+                0.0,
                 quality,
             );
             state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
@@ -4033,6 +4203,7 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 distance,
                 base_rank,
                 routing_rank,
+                candidate_lower_bound,
                 alpha_weighted = state.bq1_policy.alpha_weighted().unwrap_or_default(),
                 quality = ?quality,
                 rank = base_rank,
@@ -4115,7 +4286,7 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
             PqScoringMode::Immediate,
             state,
         )?;
-        prune_with_best_rank(frontier, rank_context, level, state)?;
+        prune_with_best_rank(frontier, execution, rank_context, config, level, state)?;
     }
 
     Ok(())
@@ -6106,9 +6277,14 @@ mod tests {
         };
         let collector = ShadowPQCollector::build(&vectors, shadow_config)
             .unwrap_or_else(|e| panic!("shadow PQ: {e}"));
-        let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-        let pq_bound = PQBound::new(Arc::new(codebook.as_ref().clone()), codes, n_vectors)
-            .unwrap_or_else(|e| panic!("PQ bound: {e}"));
+        let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+        let pq_bound = PQBound::new_with_residual_norms(
+            Arc::new(codebook.as_ref().clone()),
+            codes,
+            residual_norms,
+            n_vectors,
+        )
+        .unwrap_or_else(|e| panic!("PQ bound: {e}"));
 
         // Build PQ CDF.
         let mut rank_index = clustered.rank_index;
@@ -6191,6 +6367,91 @@ mod tests {
         assert_eq!(
             result.metrics.deferred_scores, 0,
             "no deferred scoring when PQ is absent"
+        );
+    }
+
+    #[test]
+    fn pq_deferred_exact_lower_bound_skip_is_applied_before_frontier_insert() {
+        let (graph, vectors, rank_index, c0, pq_bound, landmark_index) = pq_capable_fixture();
+        let query = [0.9_f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+        let query_context = QueryContext::new(&query).unwrap_or_else(|e| panic!("query: {e}"));
+        let execution = SearchExecutionContext::new(
+            &graph,
+            &vectors,
+            None,
+            Some(&pq_bound),
+            Some(&landmark_index),
+            rank_index.node_cluster_map(),
+            query_context,
+        );
+
+        let cdf_handle = rank_index
+            .cluster_cdf(c0)
+            .unwrap_or_else(|e| panic!("cdf: {e}"));
+        let rank_context = SearchRankContext::new(
+            cdf_handle,
+            rank_index.cluster_transport_table(c0).ok(),
+            FrontierRankSurface::RawDistance,
+            PercentileTransportMode::OptimisticTransport,
+            execution.pq_active(),
+        );
+
+        let config = DfrrLoopConfig {
+            pq_scoring_mode: PqScoringMode::Deferred,
+            ..DfrrLoopConfig::default()
+        };
+        let mut frontier =
+            BucketedFrontier::new(config.frontier).unwrap_or_else(|e| panic!("frontier: {e}"));
+        let mut state = SearchState {
+            visited: BitVec::new(vectors.len()),
+            best_results: BestCandidates::new(1),
+            metrics: DfrrSearchMetrics::default(),
+            bq1_policy: Bq1Policy::Disabled,
+            workspace: SearchWorkspace::new(&graph, &vectors, Some(&pq_bound)),
+            cone_gate: None,
+            cone_mask: ConeMask::admit_all(),
+            min_cone_admitted: 1,
+            landmark_use: LandmarkUsePolicy::CandidateLowerBound,
+            cluster_routing_allowlist: None,
+            cluster_routing_plan: None,
+            query_landmark_distances: Some(landmark_index.query_distances(&query)),
+            cached_angular_threshold: Some(0.0),
+            global_routing_stats: GlobalRoutingStats::default(),
+        };
+        state
+            .best_results
+            .insert(NodeId::try_from_usize(0).expect("node"), 0.0);
+
+        let pending = PendingNeighbor {
+            node: NodeId::try_from_usize(1).expect("node"),
+            source: NodeId::try_from_usize(0).expect("node"),
+            level: 0,
+            bq1_hamming: None,
+            bq1_decision: Bq1Decision::Disabled,
+        };
+        let mut pq_table =
+            PQDistanceTable::with_capacity(pq_bound.n_sub(), pq_bound.codebook().n_centroids());
+        pq_bound
+            .fill_query_table(&mut pq_table, &query)
+            .unwrap_or_else(|e| panic!("pq table: {e}"));
+        let pq_dist = pq_bound.approximate_distance(&pq_table, pending.node);
+
+        apply_evaluated_neighbor_pq_deferred(
+            execution,
+            &mut frontier,
+            rank_context,
+            &config,
+            &mut state,
+            pending,
+            pq_dist,
+        )
+        .unwrap_or_else(|e| panic!("deferred apply: {e}"));
+
+        assert_eq!(state.metrics.pq_ub_evaluated, 1);
+        assert_eq!(state.metrics.pq_exact_lb_skipped, 1);
+        assert!(
+            frontier.is_empty(),
+            "skipped candidates must not enter the frontier"
         );
     }
 

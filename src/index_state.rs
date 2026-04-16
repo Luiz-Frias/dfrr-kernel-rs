@@ -617,8 +617,13 @@ fn extract_pq_bound_from_collector(
 
     match decision {
         PQDecision::Integrate | PQDecision::Partial => {
-            let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-            match crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors) {
+            let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+            match crate::dfrr::ub::PQBound::new_with_residual_norms(
+                codebook,
+                codes,
+                residual_norms,
+                n_vectors,
+            ) {
                 Ok(bound) => {
                     tracing::info!(?decision, n_vectors, "PQ bound extracted at promotion");
                     Some(bound)
