@@ -271,6 +271,43 @@ impl LandmarkIndex {
         max_lb
     }
 
+    /// Compute the triangle inequality lower bound for an arbitrary vector.
+    ///
+    /// Useful for cluster-level routing where centroids are not part of the
+    /// indexed node set but should still be ranked against the query using the
+    /// same landmark geometry.
+    #[must_use]
+    pub fn lower_bound_for_vector(
+        &self,
+        vector: &[f32],
+        query_dists: &QueryLandmarkDistances,
+    ) -> f32 {
+        if self.n_landmarks == 0 || vector.len() != self.dimension {
+            return 0.0;
+        }
+
+        let vector_norm_sq: f32 = vector.iter().map(|x| x * x).sum();
+        let mut max_lb = 0.0_f32;
+        for (landmark_vec, qd) in self
+            .landmark_vectors
+            .chunks_exact(self.dimension)
+            .zip(query_dists.distances.iter())
+        {
+            let landmark_norm_sq: f32 = landmark_vec.iter().map(|x| x * x).sum();
+            let dot: f32 = vector
+                .iter()
+                .zip(landmark_vec.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            let vector_dist = angular_dist_from_norms(vector_norm_sq, landmark_norm_sq, dot);
+            let lb = (vector_dist - qd).abs();
+            if lb > max_lb {
+                max_lb = lb;
+            }
+        }
+        max_lb
+    }
+
     /// Check whether a candidate is provably worse than a cached angular threshold.
     ///
     /// The `angular_threshold` should be pre-computed from the cosine-distance
@@ -575,6 +612,31 @@ mod tests {
         assert!(
             lb_far > lb_close,
             "opposite node LB ({lb_far}) should be larger than close node LB ({lb_close})"
+        );
+    }
+
+    #[test]
+    fn landmark_vector_lower_bound_distinguishes_centroids() {
+        let vecs = [
+            [1.0_f32, 0.0].as_slice(),
+            [0.95, 0.05].as_slice(),
+            [-1.0, 0.0].as_slice(),
+        ];
+        let vectors = make_test_vectors(&vecs);
+        let config = LandmarkConfig {
+            enabled: true,
+            n_landmarks: 2,
+        };
+        let index = LandmarkIndex::build(&vectors, config).expect("build");
+
+        let query = [1.0_f32, 0.0];
+        let qd = index.query_distances(&query);
+        let close_lb = index.lower_bound_for_vector(&[1.0, 0.0], &qd);
+        let far_lb = index.lower_bound_for_vector(&[-1.0, 0.0], &qd);
+
+        assert!(
+            far_lb > close_lb,
+            "far centroid should have a strictly larger landmark lower bound"
         );
     }
 
