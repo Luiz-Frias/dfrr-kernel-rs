@@ -951,7 +951,6 @@ enum Bq1Policy {
 struct Bq1State {
     query_dimension: usize,
     query_binary: Vec<u64>,
-    base_max_hamming: Option<u32>,
     max_hamming: Option<u32>,
     base_max_weighted: Option<f32>,
     max_weighted: Option<f32>,
@@ -961,6 +960,7 @@ struct Bq1State {
     percentile_assist_sample_count: usize,
     percentile_assist_target_rank: Option<f32>,
     percentile_sampled: usize,
+    alpha_observations: Vec<Bq1AlphaObservation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -978,10 +978,19 @@ struct Bq1Distance {
     weighted: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Bq1AlphaObservation {
+    weighted_hamming: f32,
+    normalized_rank: f32,
+    threshold_improved: bool,
+}
+
 const BQ1_ALPHA_RATIO: f32 = 0.60;
 const BQ1_MIN_MEANINGFUL_ALPHA_DELTA_RATIO: f32 = 0.05;
 const BQ1_DEFAULT_ADAPTIVE_SAMPLE_COUNT: usize = 16;
 const BQ1_DEFAULT_ADAPTIVE_TARGET_RANK: f32 = 0.25;
+const BQ1_ALPHA_POSITIVE_QUANTILE_NUMERATOR: usize = 85;
+const BQ1_ALPHA_POSITIVE_QUANTILE_DENOMINATOR: usize = 100;
 
 impl Bq1Policy {
     fn from_config(
@@ -1042,7 +1051,6 @@ impl Bq1Policy {
         Ok(Self::Enabled(Bq1State {
             query_dimension: query_context.dimension(),
             query_binary,
-            base_max_hamming: Some(max_hamming),
             max_hamming: Some(max_hamming),
             base_max_weighted: Some(weighted_cutoff),
             max_weighted: Some(weighted_cutoff),
@@ -1052,6 +1060,7 @@ impl Bq1Policy {
             percentile_assist_sample_count,
             percentile_assist_target_rank,
             percentile_sampled: 0,
+            alpha_observations: Vec::with_capacity(percentile_assist_sample_count),
         }))
     }
 
@@ -1159,97 +1168,105 @@ impl Bq1Policy {
         &mut self,
         hamming: Option<Bq1Distance>,
         distance: f32,
+        threshold_improved: bool,
         rank_context: SearchRankContext<'_>,
         metrics: &mut DfrrSearchMetrics,
-    ) -> Result<(), SearchError> {
+    ) {
         let Some(hamming) = hamming else {
-            return Ok(());
+            return;
         };
         let Self::Enabled(state) = self else {
-            return Ok(());
+            return;
         };
         let Some(target_rank) = state.percentile_assist_target_rank else {
-            return Ok(());
+            return;
         };
         if state.percentile_sampled >= state.percentile_assist_sample_count {
-            return Ok(());
+            return;
         }
 
         state.percentile_sampled += 1;
         metrics.bq1_percentile_sampled += 1;
 
         let Some(rank) = rank_context.percentile_rank(distance) else {
-            return Ok(());
+            return;
         };
         let normalized_rank = state.transport_table.normalize(rank);
-        if normalized_rank > target_rank {
-            return Ok(());
-        }
-
-        metrics.bq1_percentile_good_samples += 1;
-        let Some(base_cutoff) = state.base_max_hamming else {
-            return Ok(());
-        };
-        let hamming_u32 =
-            u32::try_from(hamming.raw).map_err(|_| SearchError::CapacityOverflow {
-                context: "bq1 sampled hamming conversion",
-                value: hamming.raw,
-            })?;
-        if hamming_u32 <= base_cutoff {
-            return Ok(());
-        }
-
         let Some(base_weighted) = state.base_max_weighted else {
-            return Ok(());
+            return;
         };
-        if hamming.weighted <= base_weighted {
-            return Ok(());
+
+        state.alpha_observations.push(Bq1AlphaObservation {
+            weighted_hamming: hamming.weighted,
+            normalized_rank,
+            threshold_improved,
+        });
+
+        if threshold_improved {
+            metrics.bq1_percentile_good_samples += 1;
         }
 
-        let next_cutoff = match state.max_weighted {
-            Some(current) if current > base_weighted => current.min(hamming.weighted),
-            _ => hamming.weighted,
-        };
-        if state.max_weighted != Some(next_cutoff) {
-            let previous = state.max_weighted;
-            state.max_weighted = Some(next_cutoff);
-            metrics.bq1_percentile_cutoff_updates += 1;
-            trace!(
-                phase = "bq1_percentile_update",
-                sampled_hamming = hamming_u32,
-                sampled_weighted = hamming.weighted,
-                rank,
-                normalized_rank,
-                target_rank,
-                previous_cutoff = previous.unwrap_or(base_weighted),
-                next_cutoff,
-                "dfrr updated bq1 cutoff from percentile assist"
-            );
+        let positives: Vec<Bq1AlphaObservation> = state
+            .alpha_observations
+            .iter()
+            .copied()
+            .filter(|obs| obs.threshold_improved)
+            .collect();
+        if positives.is_empty() {
+            return;
         }
 
-        let learned_alpha = state
-            .max_weighted
+        let mut positive_hamming: Vec<f32> =
+            positives.iter().map(|obs| obs.weighted_hamming).collect();
+        positive_hamming.sort_by(f32::total_cmp);
+        let quantile_idx = ((positive_hamming.len() - 1) * BQ1_ALPHA_POSITIVE_QUANTILE_NUMERATOR)
+            .div_ceil(BQ1_ALPHA_POSITIVE_QUANTILE_DENOMINATOR);
+        let quantile_alpha = positive_hamming
+            .get(quantile_idx)
+            .copied()
             .unwrap_or(base_weighted)
-            .min(hamming.weighted);
-        if state
-            .alpha_weighted
-            .is_none_or(|current| learned_alpha > current)
-        {
+            .clamp(0.0, base_weighted);
+
+        let positive_support = f64::from(u32::try_from(positives.len()).unwrap_or(u32::MAX))
+            / f64::from(
+                u32::try_from(state.percentile_assist_sample_count.max(1)).unwrap_or(u32::MAX),
+            );
+        let cluster_confidence = positives
+            .iter()
+            .map(|obs| {
+                if target_rank <= f32::EPSILON {
+                    0.0_f64
+                } else {
+                    f64::from(((target_rank - obs.normalized_rank) / target_rank).clamp(0.0, 1.0))
+                }
+            })
+            .sum::<f64>()
+            / f64::from(u32::try_from(positives.len()).unwrap_or(u32::MAX));
+        let smoothing = unit_f64_to_f32((positive_support * cluster_confidence).clamp(0.0, 1.0));
+        let prior_alpha = base_weighted * BQ1_ALPHA_RATIO;
+        let learned_alpha = smoothing.mul_add(quantile_alpha - prior_alpha, prior_alpha);
+
+        if state.alpha_weighted != Some(learned_alpha) {
             let previous_alpha = state.alpha_weighted;
             state.alpha_weighted = Some(learned_alpha);
+            metrics.bq1_percentile_cutoff_updates += 1;
             trace!(
                 phase = "bq1_alpha_update",
+                sampled_hamming = hamming.raw,
                 sampled_weighted = hamming.weighted,
+                threshold_improved,
                 rank,
                 normalized_rank,
                 target_rank,
-                previous_alpha = previous_alpha.unwrap_or(base_weighted * BQ1_ALPHA_RATIO),
+                positive_support,
+                cluster_confidence,
+                prior_alpha,
+                quantile_alpha,
+                previous_alpha = previous_alpha.unwrap_or(prior_alpha),
                 next_alpha = learned_alpha,
-                "dfrr updated adaptive alpha threshold from sampled good candidate"
+                "dfrr updated adaptive alpha threshold from threshold-improver observations"
             );
         }
-
-        Ok(())
     }
 
     const fn alpha_weighted(&self) -> Option<f32> {
@@ -4026,8 +4043,16 @@ fn apply_evaluated_neighbor_pq_immediate(
     pq_dist: Option<f32>,
 ) -> Result<(), SearchError> {
     state.metrics.expansions += 1;
-    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
+    let threshold_before = state.best_results.admission_threshold();
     state.best_results.insert(pending.node, true_dist);
+    let threshold_after = state.best_results.admission_threshold();
+    record_bq1_percentile_observation(
+        pending.bq1_hamming,
+        true_dist,
+        threshold_improvement_signal(threshold_before, threshold_after).improved,
+        rank_context,
+        state,
+    );
 
     if let Some(pq_dist) = pq_dist {
         state.metrics.pq_ub_evaluated += 1;
@@ -4160,7 +4185,16 @@ fn apply_evaluated_neighbor_eager(
     true_dist: f32,
 ) -> Result<(), SearchError> {
     state.metrics.expansions += 1;
-    record_bq1_percentile_observation(pending.bq1_hamming, true_dist, rank_context, state)?;
+    let threshold_before = state.best_results.admission_threshold();
+    state.best_results.insert(pending.node, true_dist);
+    let threshold_after = state.best_results.admission_threshold();
+    record_bq1_percentile_observation(
+        pending.bq1_hamming,
+        true_dist,
+        threshold_improvement_signal(threshold_before, threshold_after).improved,
+        rank_context,
+        state,
+    );
 
     let base_rank = rank_context.frontier_rank(true_dist)?;
     let routing_rank = rank_context.routing_priority_rank(true_dist)?;
@@ -4176,7 +4210,6 @@ fn apply_evaluated_neighbor_eager(
         quality,
     );
     state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
-    state.best_results.insert(pending.node, true_dist);
     trace!(
         phase = "candidate",
         level = pending.level,
@@ -4298,7 +4331,16 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 &mut state.workspace.scratch,
             )?;
             state.metrics.expansions += 1;
-            record_bq1_percentile_observation(bq1_hamming, distance, rank_context, state)?;
+            let threshold_before = state.best_results.admission_threshold();
+            state.best_results.insert(neighbor, distance);
+            let threshold_after = state.best_results.admission_threshold();
+            record_bq1_percentile_observation(
+                bq1_hamming,
+                distance,
+                threshold_improvement_signal(threshold_before, threshold_after).improved,
+                rank_context,
+                state,
+            );
             let base_rank = rank_context.frontier_rank(distance)?;
             let routing_rank = rank_context.routing_priority_rank(distance)?;
             let candidate_lower_bound = candidate_landmark_lower_bound(execution, state, neighbor);
@@ -4313,7 +4355,6 @@ fn run_exhaustion_guard<V: VectorStore + Sync>(
                 quality,
             );
             state.record_alpha_quality(config, quality == FrontierQuality::Alpha);
-            state.best_results.insert(neighbor, distance);
             seeded += 1;
             trace!(
                 phase = "reseed",
@@ -4667,15 +4708,17 @@ const fn threshold_improvement_signal(before: Option<f32>, after: Option<f32>) -
 fn record_bq1_percentile_observation(
     hamming: Option<Bq1Distance>,
     distance: f32,
+    threshold_improved: bool,
     rank_context: SearchRankContext<'_>,
     state: &mut SearchState,
-) -> Result<(), SearchError> {
+) {
     state.bq1_policy.record_percentile_observation(
         hamming,
         distance,
+        threshold_improved,
         rank_context,
         &mut state.metrics,
-    )
+    );
 }
 
 /// Convert best candidates to final `DfrrSearchResult`.
@@ -5339,7 +5382,6 @@ mod tests {
             bq1_policy: Bq1Policy::Enabled(Bq1State {
                 query_dimension: 64,
                 query_binary: vec![0_u64],
-                base_max_hamming: Some(1),
                 max_hamming: Some(1),
                 base_max_weighted: Some(1.0),
                 max_weighted: Some(1.0),
@@ -5349,6 +5391,7 @@ mod tests {
                 percentile_assist_sample_count: 2,
                 percentile_assist_target_rank: Some(0.5),
                 percentile_sampled: 0,
+                alpha_observations: Vec::new(),
             }),
             workspace: SearchWorkspace {
                 scratch: Vec::new(),
@@ -5702,32 +5745,35 @@ mod tests {
                 weighted: 6.0,
             }),
             0.0,
+            true,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
         let bq1 = state
             .bq1_policy
             .state()
             .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
-        assert_eq!(bq1.max_weighted, Some(6.0));
-        assert_eq!(bq1.alpha_weighted, Some(6.0));
+        assert_eq!(bq1.max_weighted, Some(1.0));
+        assert!(
+            bq1.alpha_weighted
+                .is_some_and(|alpha| alpha > 0.6 && alpha <= 1.0)
+        );
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 4,
                 weighted: 4.0,
             }),
             0.0,
+            true,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
         let bq1 = state
             .bq1_policy
             .state()
             .unwrap_or_else(|| panic!("expected enabled bq1 policy"));
-        assert_eq!(bq1.max_weighted, Some(4.0));
-        assert_eq!(bq1.alpha_weighted, Some(6.0));
+        assert_eq!(bq1.max_weighted, Some(1.0));
+        assert_eq!(bq1.alpha_weighted, Some(1.0));
         assert_eq!(state.metrics.bq1_percentile_good_samples, 2);
         assert_eq!(state.metrics.bq1_percentile_cutoff_updates, 2);
     }
@@ -5750,20 +5796,20 @@ mod tests {
                 weighted: 8.0,
             }),
             1.0,
+            false,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
         record_bq1_percentile_observation(
             Some(Bq1Distance {
                 raw: 9,
                 weighted: 9.0,
             }),
             1.0,
+            false,
             rank_context,
             &mut state,
-        )
-        .unwrap();
+        );
 
         let bq1 = state
             .bq1_policy
@@ -5861,10 +5907,10 @@ mod tests {
                 weighted: 6.0,
             }),
             0.3,
+            true,
             rank_context_c0,
             &mut dense_state,
-        )
-        .unwrap();
+        );
 
         let mut sparse_state = make_bq1_assist_state();
         {
@@ -5881,29 +5927,27 @@ mod tests {
                 weighted: 6.0,
             }),
             1.0,
+            true,
             rank_context_c1,
             &mut sparse_state,
-        )
-        .unwrap();
+        );
 
         assert_eq!(dense_state.metrics.bq1_percentile_good_samples, 1);
-        assert_eq!(
-            dense_state
-                .bq1_policy
-                .state()
-                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
-                .max_weighted,
-            Some(6.0)
-        );
-        assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 0);
-        assert_eq!(
-            sparse_state
-                .bq1_policy
-                .state()
-                .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
-                .max_weighted,
-            Some(1.0)
-        );
+        let dense_alpha = dense_state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+            .alpha_weighted
+            .unwrap_or_default();
+        assert_eq!(sparse_state.metrics.bq1_percentile_good_samples, 1);
+        let sparse_alpha = sparse_state
+            .bq1_policy
+            .state()
+            .unwrap_or_else(|| panic!("expected enabled bq1 policy"))
+            .alpha_weighted
+            .unwrap_or_default();
+        assert!(dense_alpha > sparse_alpha);
+        assert!((sparse_alpha - 0.6).abs() < 1e-6);
     }
 
     #[test]
@@ -6333,10 +6377,10 @@ mod tests {
                 weighted: 6.0,
             }),
             0.175,
+            true,
             rank_context_c0,
             &mut state_c0,
-        )
-        .unwrap();
+        );
 
         let mut state_c1 = make_bq1_assist_state();
         {
@@ -6353,10 +6397,10 @@ mod tests {
                 weighted: 6.0,
             }),
             0.75,
+            true,
             rank_context_c1,
             &mut state_c1,
-        )
-        .unwrap();
+        );
 
         // Both should be good samples (under target 0.8), but the key assertion
         // is that the transport-normalized ranks are DIFFERENT — proving the
