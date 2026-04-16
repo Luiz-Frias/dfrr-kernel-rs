@@ -539,6 +539,13 @@ pub struct DfrrSearchMetrics {
     pub pq_exact_lb_skipped: usize,
     /// Number of buckets pruned by exact PQ lower-bound completion.
     pub pq_exact_bucket_pruned: usize,
+    /// Number of deferred PQ frontier entries inserted.
+    pub pq_deferred_entries: usize,
+    /// Number of pull batches that contained at least one deferred PQ entry.
+    pub pq_deferred_activated_pulls: usize,
+    /// Number of deferred PQ candidates with an admission threshold and certified
+    /// lower bound available for exact skip evaluation.
+    pub pq_exact_lb_eligible: usize,
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
@@ -2342,6 +2349,9 @@ pub fn dfrr_search(
         dfrr.pq_ub_skipped = tracing::field::Empty,
         dfrr.pq_exact_lb_skipped = tracing::field::Empty,
         dfrr.pq_exact_bucket_pruned = tracing::field::Empty,
+        dfrr.pq_deferred_entries = tracing::field::Empty,
+        dfrr.pq_deferred_activated_pulls = tracing::field::Empty,
+        dfrr.pq_exact_lb_eligible = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
         dfrr.cone_pruned = tracing::field::Empty,
         dfrr.landmark_pruned = tracing::field::Empty,
@@ -2410,6 +2420,18 @@ pub fn dfrr_search_with_strategy(
     span.record(
         "dfrr.pq_exact_bucket_pruned",
         result.metrics.pq_exact_bucket_pruned,
+    );
+    span.record(
+        "dfrr.pq_deferred_entries",
+        result.metrics.pq_deferred_entries,
+    );
+    span.record(
+        "dfrr.pq_deferred_activated_pulls",
+        result.metrics.pq_deferred_activated_pulls,
+    );
+    span.record(
+        "dfrr.pq_exact_lb_eligible",
+        result.metrics.pq_exact_lb_eligible,
     );
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
     span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
@@ -3349,6 +3371,7 @@ fn prime_deferred_batch<V: VectorStore + Sync>(
     if !execution.pq_active() || !batch.iter().any(|entry| entry.deferred_pq) {
         return Ok(());
     }
+    state.metrics.pq_deferred_activated_pulls += 1;
 
     for entry in batch {
         if !entry.deferred_pq {
@@ -4121,21 +4144,23 @@ fn apply_evaluated_neighbor_pq_deferred(
         (state.best_results.admission_threshold(), execution.pq_bound)
         && let Some(lower_bound) =
             pq.certified_cosine_distance_lower_bound_from_approx_distance(pending.node, pq_dist)
-        && lower_bound >= threshold
     {
-        state.metrics.pq_exact_lb_skipped += 1;
-        trace!(
-            phase = "candidate",
-            level = pending.level,
-            source = pending.source.as_u32(),
-            node = pending.node.as_u32(),
-            pq_dist,
-            pq_lower_bound = lower_bound,
-            threshold_distance = threshold,
-            decision = "pq_exact_lb_skip",
-            "dfrr skipped candidate via exact PQ lower bound"
-        );
-        return Ok(());
+        state.metrics.pq_exact_lb_eligible += 1;
+        if lower_bound >= threshold {
+            state.metrics.pq_exact_lb_skipped += 1;
+            trace!(
+                phase = "candidate",
+                level = pending.level,
+                source = pending.source.as_u32(),
+                node = pending.node.as_u32(),
+                pq_dist,
+                pq_lower_bound = lower_bound,
+                threshold_distance = threshold,
+                decision = "pq_exact_lb_skip",
+                "dfrr skipped candidate via exact PQ lower bound"
+            );
+            return Ok(());
+        }
     }
     let base_rank = rank_context.frontier_rank(pq_dist)?;
     let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
@@ -4147,6 +4172,7 @@ fn apply_evaluated_neighbor_pq_deferred(
         })
         .unwrap_or(0.0);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    state.metrics.pq_deferred_entries += 1;
     frontier.push_with_rank_and_quality_source(
         pending.node,
         pq_dist,
