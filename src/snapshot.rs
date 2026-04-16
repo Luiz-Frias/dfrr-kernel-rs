@@ -1614,14 +1614,21 @@ mod tests {
     fn temp_root() -> PathBuf {
         static NEXT_TEMP_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let mut path = std::env::temp_dir();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let unique_id = NEXT_TEMP_ROOT_ID.fetch_add(1, Ordering::Relaxed);
-        path.push(format!("dfrr_hnsw_snapshot_test_{now}_{unique_id}"));
-        path
+        tempfile::Builder::new()
+            .prefix(&format!(
+                "dfrr_hnsw_snapshot_test_{}_{}_{}",
+                std::process::id(),
+                now,
+                unique_id
+            ))
+            .tempdir()
+            .unwrap_or_else(|error| panic!("failed to allocate snapshot test tempdir: {error}"))
+            .keep()
     }
 
     #[test]
