@@ -976,21 +976,25 @@ impl BucketedFrontier {
     /// best-ranked candidate regardless of which bucket it resides in.
     /// Returns candidates ordered by rank (best first). If `k` is 0, uses
     /// the configured `pull_size`.
+    ///
+    /// # Policy dispatch
+    ///
+    /// Handles [`PullPolicy::EigGuided`] and [`PullPolicy::RankMerge`] (default).
+    /// [`PullPolicy::StatisticalGate`] is **not** handled here because it
+    /// requires config-threaded [`RoutingGatePriors`]; callers configured for
+    /// that policy must dispatch to [`Self::pull_small_statistical`] (or
+    /// [`Self::pull_small_statistical_bands`]) directly with priors derived
+    /// from `GlobalRoutingStats::priors(config)` so that `recent_win_bias`
+    /// stays aligned with `DfrrLoopConfig::routing_recent_win_bias`. If
+    /// `StatisticalGate` reaches this method, we fall through to
+    /// rank-merge — a safe silent downgrade rather than using mis-signed
+    /// hardcoded priors.
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
 
         // EIG-guided: pick the bucket with highest information gain and pull from it.
         if self.config.pull_policy == PullPolicy::EigGuided {
             return self.pull_small_eig(pull_count);
-        }
-        if self.config.pull_policy == PullPolicy::StatisticalGate {
-            return self.pull_small_statistical(
-                pull_count,
-                RoutingGatePriors {
-                    confidence: 0.5,
-                    recent_win_bias: 1.0,
-                },
-            );
         }
 
         self.pull_small_rank_merge(pull_count)

@@ -3073,7 +3073,17 @@ fn build_descent_entries<V: VectorStore + Sync>(
     // In Deferred mode: frontier entries store PQ distance — re-rank via
     // best_results true distance to avoid metric mixing.
     // No PQ: frontier entries have cosine directly.
-    let remaining = frontier.pull_small(descent_pivot_count * 2);
+    //
+    // StatisticalGate policy requires explicit priors threading so that
+    // recent_win_bias stays aligned with DfrrLoopConfig::routing_recent_win_bias
+    // across primary, descent, and secondary expansion phases.
+    let pull_count = descent_pivot_count * 2;
+    let remaining = match config.frontier.pull_policy {
+        PullPolicy::StatisticalGate => {
+            frontier.pull_small_statistical(pull_count, state.global_routing_stats.priors(config))
+        },
+        _ => frontier.pull_small(pull_count),
+    };
     let mut descent_entries: Vec<FrontierEntry> =
         Vec::with_capacity(remaining.len() + state.best_results.live_count);
     let pq_deferred = execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred;
@@ -4435,7 +4445,16 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
     let mut secondary_iterations = 0;
     while !frontier.is_empty() && secondary_iterations < secondary_budget {
         secondary_iterations += 1;
-        let batch = frontier.pull_small(config.frontier.pull_size);
+        // StatisticalGate dispatch mirrors primary/descent: thread priors from
+        // GlobalRoutingStats so recent_win_bias sign stays consistent across
+        // all expansion phases (see fix for frontier.rs hardcoded-priors drift).
+        let batch = match config.frontier.pull_policy {
+            PullPolicy::StatisticalGate => frontier.pull_small_statistical(
+                config.frontier.pull_size,
+                state.global_routing_stats.priors(config),
+            ),
+            _ => frontier.pull_small(config.frontier.pull_size),
+        };
         if batch.is_empty() {
             break;
         }

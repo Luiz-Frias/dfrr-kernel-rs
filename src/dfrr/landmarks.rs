@@ -477,6 +477,13 @@ fn select_landmarks_farthest_point(
         }
     }
 
+    // Mark the seed (node 0) ineligible so the argmax cannot re-select it.
+    // Its self-distance is 0.0, which ties with duplicates and could cause
+    // re-selection on the first greedy iteration.
+    if let Some(slot) = min_dist_to_landmark.get_mut(0) {
+        *slot = f32::NEG_INFINITY;
+    }
+
     // Greedily pick farthest point k-1 more times.
     for _ in 1..k {
         // Find node with maximum min-distance to existing landmarks.
@@ -492,6 +499,17 @@ fn select_landmarks_farthest_point(
                 value: best_idx,
             })?;
         selected.push(best_node);
+
+        // Mark the selected index ineligible for future rounds. Duplicate
+        // vectors (or k > distinct vectors) would otherwise cause the same
+        // index to win again — its min-distance stays 0.0 after an exact-match
+        // neighbor is picked, and `max_by` re-selects it on ties.
+        // `f32::NEG_INFINITY` is permanently below every valid angular distance
+        // (non-negative), and `min(NEG_INFINITY, x)` is always `NEG_INFINITY`
+        // so the update loop below cannot un-mark it.
+        if let Some(slot) = min_dist_to_landmark.get_mut(best_idx) {
+            *slot = f32::NEG_INFINITY;
+        }
 
         // Update min distances: for each node, min(current, d(node, new_landmark)).
         vectors
@@ -668,5 +686,62 @@ mod tests {
         let index = LandmarkIndex::build(&vectors, config).expect("build");
         assert_eq!(index.n_landmarks(), 3);
         assert_eq!(index.n_vectors(), 4);
+    }
+
+    // Regression: bug_001 — farthest-point argmax must not re-select already-picked
+    // indices. When duplicate vectors exist every node that duplicates the seed has
+    // min_dist = 0.0; on a tie `max_by` can return any index including the seed
+    // itself, producing duplicate entries in `selected`.
+    #[test]
+    fn bug_001_farthest_point_no_duplicate_landmarks_with_duplicate_corpus() {
+        // Corpus: two distinct directions plus two exact copies of the first vector.
+        // Selecting k=3 landmarks from 4 nodes where nodes 0, 2, 3 are identical
+        // should yield 3 *distinct* NodeIds.
+        let v = 1.0_f32 / 2.0_f32.sqrt();
+        let vecs: &[&[f32]] = &[
+            &[1.0, 0.0], // node 0 — seed
+            &[0.0, 1.0], // node 1 — genuinely far
+            &[1.0, 0.0], // node 2 — exact duplicate of node 0
+            &[1.0, 0.0], // node 3 — exact duplicate of node 0
+        ];
+        let vectors = make_test_vectors(vecs);
+
+        let selected = select_landmarks_farthest_point(&vectors, 3).expect("selection");
+
+        // All three must be distinct.
+        let mut sorted = selected.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            selected.len(),
+            "farthest-point returned duplicate landmarks: {selected:?}"
+        );
+
+        // Node 1 (genuinely far) must be among the landmarks.
+        let node1 = NodeId::try_from_usize(1).expect("valid");
+        assert!(
+            selected.contains(&node1),
+            "the farthest node (1) must be selected; got {selected:?}"
+        );
+
+        // Bonus: requesting k > distinct vectors (k=4, distinct=2) must not
+        // duplicate either distinct direction.
+        let vecs2: &[&[f32]] = &[
+            &[1.0, 0.0], // node 0
+            &[v, v],     // node 1 — only other distinct direction
+            &[1.0, 0.0], // node 2 — duplicate
+            &[1.0, 0.0], // node 3 — duplicate
+        ];
+        let vectors2 = make_test_vectors(vecs2);
+        let selected2 = select_landmarks_farthest_point(&vectors2, 4).expect("selection");
+        let mut sorted2 = selected2.clone();
+        sorted2.sort_unstable();
+        sorted2.dedup();
+        assert_eq!(
+            sorted2.len(),
+            selected2.len(),
+            "k > distinct vectors produced duplicates: {selected2:?}"
+        );
     }
 }
