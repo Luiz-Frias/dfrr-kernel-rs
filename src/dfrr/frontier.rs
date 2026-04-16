@@ -516,6 +516,15 @@ pub struct BucketedFrontier {
     split_scratch: Vec<FrontierHeapEntry>,
 }
 
+/// Entries pulled from one scored frontier bucket during a multibucket step.
+#[derive(Debug, Clone)]
+pub struct BucketPullBatch {
+    /// Source bucket index in the frontier at pull time.
+    pub bucket_idx: usize,
+    /// Entries drained from that bucket for the current expansion step.
+    pub entries: Vec<FrontierEntry>,
+}
+
 impl BucketedFrontier {
     /// Create a new empty frontier with the given configuration.
     ///
@@ -874,6 +883,14 @@ impl BucketedFrontier {
             return self.pull_small_statistical(pull_count, RoutingGatePriors { confidence: 0.5 });
         }
 
+        self.pull_small_rank_merge(pull_count)
+    }
+
+    /// Pull up to `k` candidates with the globally best rank across all active
+    /// buckets, bypassing policy-specific bucket selection.
+    pub fn pull_small_rank_merge(&mut self, k: usize) -> Vec<FrontierEntry> {
+        let pull_count = if k == 0 { self.config.pull_size } else { k };
+
         // Collect heads from all active (non-complete, non-empty) buckets.
         let mut streams: Vec<(usize, FrontierHeapEntry)> = Vec::new();
         for idx in 0..self.buckets.len() {
@@ -1001,9 +1018,21 @@ impl BucketedFrontier {
         k: usize,
         priors: RoutingGatePriors,
     ) -> Vec<FrontierEntry> {
-        let mut best_idx: Option<usize> = None;
-        let mut best_score = f64::NEG_INFINITY;
+        let mut batches = self.pull_small_statistical_bands(k, 1, priors);
+        batches.pop().map_or_else(Vec::new, |batch| batch.entries)
+    }
 
+    /// Statistical gate pull across the top-scoring buckets.
+    ///
+    /// Returns up to `k` entries total, round-robin pulled from the
+    /// `bucket_fanout` highest-scoring active buckets.
+    pub fn pull_small_statistical_bands(
+        &mut self,
+        k: usize,
+        bucket_fanout: usize,
+        priors: RoutingGatePriors,
+    ) -> Vec<BucketPullBatch> {
+        let mut scored_buckets = Vec::new();
         for idx in 0..self.buckets.len() {
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
             if is_complete {
@@ -1025,26 +1054,85 @@ impl BucketedFrontier {
                         * (1.0 / f64::from(min_rank.max(1e-6_f32))).min(1.0),
                 },
             );
-            if score > best_score {
-                best_score = score;
-                best_idx = Some(idx);
-            }
+            scored_buckets.push((idx, score));
         }
 
-        let Some(bucket_idx) = best_idx else {
-            return Vec::new();
-        };
+        scored_buckets.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
 
-        let mut pulled = Vec::with_capacity(k);
-        for _ in 0..k {
-            if let Some(entry) = self.pop_smallest_live(bucket_idx) {
-                pulled.push(entry);
-            } else {
+        let ranked_bucket_indices: Vec<usize> =
+            scored_buckets.into_iter().map(|(idx, _)| idx).collect();
+        if ranked_bucket_indices.is_empty() {
+            return Vec::new();
+        }
+
+        let initial_fanout = bucket_fanout.max(1).min(ranked_bucket_indices.len());
+        let mut batches: Vec<BucketPullBatch> = ranked_bucket_indices
+            .iter()
+            .take(initial_fanout)
+            .copied()
+            .map(|bucket_idx| BucketPullBatch {
+                bucket_idx,
+                entries: Vec::new(),
+            })
+            .collect();
+        let mut active_batch_indices: Vec<usize> = (0..batches.len()).collect();
+        let mut next_ranked_bucket = initial_fanout;
+        let mut compact_candidates: Vec<usize> = ranked_bucket_indices
+            .iter()
+            .take(initial_fanout)
+            .copied()
+            .collect();
+
+        let mut total_pulled = 0_usize;
+        while total_pulled < k && !active_batch_indices.is_empty() {
+            let mut next_active = Vec::new();
+            let mut progressed = false;
+            for batch_idx in active_batch_indices {
+                if total_pulled >= k {
+                    break;
+                }
+                let Some(batch) = batches.get_mut(batch_idx) else {
+                    continue;
+                };
+                if let Some(entry) = self.pop_smallest_live(batch.bucket_idx) {
+                    batch.entries.push(entry);
+                    total_pulled += 1;
+                    progressed = true;
+                    next_active.push(batch_idx);
+                    continue;
+                }
+
+                self.compact_bucket_if_needed(batch.bucket_idx);
+                if let Some(&stolen_bucket_idx) = ranked_bucket_indices.get(next_ranked_bucket) {
+                    next_ranked_bucket = next_ranked_bucket.saturating_add(1);
+                    compact_candidates.push(stolen_bucket_idx);
+                    batches.push(BucketPullBatch {
+                        bucket_idx: stolen_bucket_idx,
+                        entries: Vec::new(),
+                    });
+                    next_active.push(batches.len() - 1);
+                }
+            }
+
+            if !progressed && next_active.is_empty() {
                 break;
             }
+            active_batch_indices = next_active;
         }
-        self.compact_bucket_if_needed(bucket_idx);
-        pulled
+
+        compact_candidates.sort_unstable();
+        compact_candidates.dedup();
+        for bucket_idx in compact_candidates {
+            self.compact_bucket_if_needed(bucket_idx);
+        }
+
+        batches.retain(|batch| !batch.entries.is_empty());
+        batches
     }
 
     /// Check if any non-complete bucket exceeds the split threshold.
@@ -1870,6 +1958,82 @@ mod tests {
         let pulled = frontier.pull_small_statistical(1, RoutingGatePriors { confidence: 1.0 });
         assert_eq!(pulled.len(), 1);
         assert_eq!(pulled[0].node, make_node(1));
+    }
+
+    #[test]
+    fn statistical_gate_bands_pull_top_two_buckets_round_robin() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 3,
+            pull_size: 2,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        frontier.push_with_rank(make_node(1), 0.5, 0.5);
+        frontier.push_with_rank(make_node(2), 0.9, 0.9);
+
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+
+        frontier.record_filter_result(0, true, 0.25);
+        frontier.record_witness(0, false, 0.25);
+        frontier.record_pull_result(0, false, 0.25);
+
+        frontier.record_filter_result(2, false, 0.25);
+        frontier.record_witness(2, false, 0.25);
+        frontier.record_pull_result(2, false, 0.25);
+
+        let batches =
+            frontier.pull_small_statistical_bands(2, 2, RoutingGatePriors { confidence: 1.0 });
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].bucket_idx, 1);
+        assert_eq!(batches[1].bucket_idx, 0);
+        assert_eq!(batches[0].entries.len(), 1);
+        assert_eq!(batches[1].entries.len(), 1);
+        assert_eq!(batches[0].entries[0].node, make_node(1));
+        assert_eq!(batches[1].entries[0].node, make_node(0));
+    }
+
+    #[test]
+    fn statistical_gate_bands_steal_next_ranked_bucket_when_budget_remains() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 3,
+            pull_size: 3,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        frontier.push_with_rank(make_node(1), 0.5, 0.5);
+        frontier.push_with_rank(make_node(2), 0.9, 0.9);
+
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+
+        frontier.record_filter_result(0, true, 0.25);
+        frontier.record_pull_result(0, false, 0.25);
+
+        frontier.record_filter_result(2, true, 0.25);
+        frontier.record_pull_result(2, false, 0.25);
+
+        let batches =
+            frontier.pull_small_statistical_bands(3, 2, RoutingGatePriors { confidence: 1.0 });
+        let pulled: Vec<u32> = batches
+            .iter()
+            .flat_map(|batch| batch.entries.iter().map(|entry| entry.node.as_u32()))
+            .collect();
+        let bucket_ids: Vec<usize> = batches.iter().map(|batch| batch.bucket_idx).collect();
+
+        assert_eq!(pulled, vec![1, 0, 2]);
+        assert_eq!(bucket_ids, vec![1, 0, 2]);
     }
 
     #[test]
