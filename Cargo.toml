@@ -80,6 +80,9 @@ tracing-subscriber = "0.3"
 [patch.crates-io]
 semantic-code-shared = { path = "../semantic-code-agents-rs/crates/shared" }
 semantic-code-vector = { path = "../semantic-code-agents-rs/crates/vector" }
+# Must match semantic-code-agents-rs: local vector uses `Hnsw::new_with_seed` from the
+# seeded fork (not in crates.io hnsw_rs 0.3.x).
+hnsw_rs = { path = "../repo-forks/hnsw_rs-seeded" }
 semantic-code-testkit = { path = "../semantic-code-agents-rs/crates/testkit" }
 semantic-code-adapters = { path = "../semantic-code-agents-rs/crates/adapters" }
 semantic-code-domain = { path = "../semantic-code-agents-rs/crates/domain" }

@@ -971,7 +971,9 @@ impl BucketedFrontier {
 
     /// Pull up to `k` candidates with the globally best rank across all
     /// active buckets.
-    ///
+    // TODO: downgrade visibility to `pub(crate)` once all external tests/
+    // benches migrate to `pull_small_for_policy`. `pull_small` is a legacy
+    // convenience shim kept `pub` only for existing test call sites.
     /// Uses a k-way merge via loser tree to always select the globally
     /// best-ranked candidate regardless of which bucket it resides in.
     /// Returns candidates ordered by rank (best first). If `k` is 0, uses
@@ -979,25 +981,50 @@ impl BucketedFrontier {
     ///
     /// # Policy dispatch
     ///
-    /// Handles [`PullPolicy::EigGuided`] and [`PullPolicy::RankMerge`] (default).
-    /// [`PullPolicy::StatisticalGate`] is **not** handled here because it
-    /// requires config-threaded [`RoutingGatePriors`]; callers configured for
-    /// that policy must dispatch to [`Self::pull_small_statistical`] (or
-    /// [`Self::pull_small_statistical_bands`]) directly with priors derived
-    /// from `GlobalRoutingStats::priors(config)` so that `recent_win_bias`
-    /// stays aligned with `DfrrLoopConfig::routing_recent_win_bias`. If
-    /// `StatisticalGate` reaches this method, we fall through to
-    /// rank-merge — a safe silent downgrade rather than using mis-signed
-    /// hardcoded priors.
+    /// Handles [`PullPolicy::EigGuided`] and [`PullPolicy::RankMerge`] only.
+    /// [`PullPolicy::StatisticalGate`] requires config-threaded
+    /// [`RoutingGatePriors`] and MUST be dispatched via
+    /// [`Self::pull_small_for_policy`] (preferred) or
+    /// [`Self::pull_small_statistical`] / [`Self::pull_small_statistical_bands`]
+    /// directly. Calling this method under `StatisticalGate` would silently
+    /// downgrade to rank-merge, producing phase-mismatched pulls across
+    /// primary/descent/secondary expansion. This method therefore returns
+    /// an empty pull batch under `StatisticalGate` so the failure is observable
+    /// (empty batch triggers loop exit + metric drop rather than silent drift).
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
 
-        // EIG-guided: pick the bucket with highest information gain and pull from it.
-        if self.config.pull_policy == PullPolicy::EigGuided {
-            return self.pull_small_eig(pull_count);
+        match self.config.pull_policy {
+            PullPolicy::EigGuided => self.pull_small_eig(pull_count),
+            PullPolicy::RankMerge => self.pull_small_rank_merge(pull_count),
+            // StatisticalGate requires priors; return empty so callers that
+            // forgot the dispatch see a visible failure (loop exit + zero
+            // pulls in metrics) instead of a silent rank-merge downgrade.
+            PullPolicy::StatisticalGate => Vec::new(),
         }
+    }
 
-        self.pull_small_rank_merge(pull_count)
+    /// Policy-aware pull dispatch. Centralises the match on
+    /// [`PullPolicy`] so all expansion phases (primary, descent, secondary)
+    /// use the same decision logic and priors flow.
+    ///
+    /// Callers MUST supply [`RoutingGatePriors`] derived from
+    /// `GlobalRoutingStats::priors(config)` — the priors are only consulted
+    /// under [`PullPolicy::StatisticalGate`] but are taken unconditionally so
+    /// the type system enforces the invariant.
+    ///
+    /// If `k == 0`, uses the configured `pull_size`.
+    pub fn pull_small_for_policy(
+        &mut self,
+        k: usize,
+        priors: RoutingGatePriors,
+    ) -> Vec<FrontierEntry> {
+        let pull_count = if k == 0 { self.config.pull_size } else { k };
+        match self.config.pull_policy {
+            PullPolicy::EigGuided => self.pull_small_eig(pull_count),
+            PullPolicy::RankMerge => self.pull_small_rank_merge(pull_count),
+            PullPolicy::StatisticalGate => self.pull_small_statistical(pull_count, priors),
+        }
     }
 
     /// Pull up to `k` candidates with the globally best rank across all active
