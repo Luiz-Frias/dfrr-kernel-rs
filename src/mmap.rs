@@ -6,7 +6,7 @@
 use crate::errors::{GraphError, SnapshotError};
 use crate::graph::EMPTY_NEIGHBOR;
 use crate::types::NodeId;
-use memmap2::{Mmap, MmapOptions};
+use memmap2::{Mmap, MmapMut, MmapOptions};
 use std::convert::TryFrom;
 use std::fs::File;
 use std::mem::size_of;
@@ -78,6 +78,83 @@ impl MmapBytes {
     pub fn is_empty(&self) -> bool {
         self.mmap.is_empty()
     }
+}
+
+/// Writable mapped bytes owned by RAII, backed by an anonymous temp file.
+///
+/// Use for large mutable scratch regions where heap allocation would risk
+/// OS swap pressure. The backing file is created via [`tempfile::tempfile`]
+/// (anonymous — unlinked at creation) and held for the lifetime of this
+/// struct. On drop, the kernel reclaims both the memory mapping and the
+/// backing blocks; no explicit cleanup required.
+///
+/// Peak residency is managed by the kernel page cache: pages are brought in
+/// on touch and evicted under memory pressure without thrashing the heap.
+#[derive(Debug)]
+pub struct MmapBytesMut {
+    mmap: MmapMut,
+    /// Backing file — held for the lifetime of the mapping. The file is
+    /// anonymous (`tempfile::tempfile()` unlinks immediately on creation),
+    /// so dropping this struct reclaims the disk blocks.
+    #[expect(
+        dead_code,
+        reason = "backing file must outlive the mapping; field is held for RAII only"
+    )]
+    file: File,
+}
+
+impl MmapBytesMut {
+    /// Borrow mapped bytes as an immutable slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.mmap.as_ref()
+    }
+
+    /// Borrow mapped bytes as a mutable slice.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.mmap.as_mut()
+    }
+
+    /// Mapped byte length.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.mmap.len()
+    }
+
+    /// Returns true when the mapped view has no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mmap.is_empty()
+    }
+}
+
+/// Allocate a new temp-file-backed writable mmap of `size_bytes`.
+///
+/// The backing file is anonymous ([`tempfile::tempfile`] — unlinked at
+/// creation), held for the lifetime of the returned [`MmapBytesMut`], and
+/// reclaimed by the kernel on drop.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if temp-file creation, truncation, or mapping
+/// fails, or if `size_bytes` cannot be represented as `u64` on this platform.
+pub fn map_tempfile_rw(size_bytes: usize) -> Result<MmapBytesMut, std::io::Error> {
+    let file = tempfile::tempfile()?;
+    let size_u64 = u64::try_from(size_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("size_bytes {size_bytes} exceeds u64 range"),
+        )
+    })?;
+    file.set_len(size_u64)?;
+    let mmap = map_file_rw(&file)?;
+    if mmap.len() != size_bytes {
+        return Err(std::io::Error::other(format!(
+            "mmap size mismatch: expected {size_bytes}, got {}",
+            mmap.len()
+        )));
+    }
+    Ok(MmapBytesMut { mmap, file })
 }
 
 /// Typed immutable view over a mapped graph payload.
@@ -418,9 +495,24 @@ fn map_file_readonly(file: &File, path: &Path) -> Result<Mmap, SnapshotError> {
     })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "mmap_mut creation requires a single unsafe OS call behind a safe wrapper"
+)]
+fn map_file_rw(file: &File) -> Result<MmapMut, std::io::Error> {
+    // SAFETY:
+    // - `file` is owned by the caller (subsequently transferred to `MmapBytesMut`).
+    // - The backing file is anonymous (`tempfile::tempfile()` unlinks on creation),
+    //   so no other process can share a mapping over it. No aliasing with external
+    //   writers is possible.
+    // - Lifetime of the writable mapping is tied to the `MmapMut` returned here,
+    //   which is subsequently owned by `MmapBytesMut` (RAII unmap on drop).
+    unsafe { MmapOptions::new().map_mut(file) }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MmapBytes, MmapGraph};
+    use super::{MmapBytes, MmapGraph, map_tempfile_rw};
     use crate::errors::GraphError;
     use crate::types::NodeId;
     use std::io;
@@ -497,5 +589,37 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
         Ok(())
+    }
+
+    #[test]
+    fn map_tempfile_rw_round_trip() -> Result<(), io::Error> {
+        let mut mm = map_tempfile_rw(1024)?;
+        assert_eq!(mm.len(), 1024);
+        assert!(!mm.is_empty());
+
+        // Write known sentinels at boundary offsets.
+        let bytes = mm.as_mut_slice();
+        bytes[0] = 0xAA;
+        bytes[512] = 0xBB;
+        bytes[1023] = 0xFF;
+
+        // Read-back via immutable view.
+        let view = mm.as_slice();
+        assert_eq!(view[0], 0xAA);
+        assert_eq!(view[1], 0);
+        assert_eq!(view[512], 0xBB);
+        assert_eq!(view[1023], 0xFF);
+        Ok(())
+    }
+
+    #[test]
+    fn map_tempfile_rw_zero_size_rejects() {
+        // Zero-byte maps are disallowed by mmap on most platforms; either the
+        // helper returns an error or it returns an empty mapping. Either
+        // outcome is acceptable — test that the call does not panic.
+        let result = map_tempfile_rw(0);
+        if let Ok(mm) = result {
+            assert!(mm.is_empty());
+        }
     }
 }
