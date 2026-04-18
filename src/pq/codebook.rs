@@ -63,7 +63,27 @@ impl PQCodebook {
         }
 
         // Extract all training vectors into a contiguous buffer.
-        let mut training_data = vec![0.0_f32; n_vectors * dimension];
+        //
+        // The training buffer can reach ~1.23 GB at N=800K, dim=384 — large
+        // enough to push the process into OS swap on 8 GB hosts. Back it with
+        // an anonymous temp-file mmap so the kernel page cache (not the Rust
+        // heap) manages residency. The backing file is unlinked immediately
+        // by `tempfile::tempfile()`; the kernel reclaims pages on drop.
+        let training_bytes = n_vectors
+            .checked_mul(dimension)
+            .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| PQError::VectorStoreAccess {
+                reason: "training buffer size overflow".to_owned(),
+            })?;
+        let mut training_mmap = crate::mmap::map_tempfile_rw(training_bytes).map_err(|error| {
+            PQError::VectorStoreAccess {
+                reason: format!("mmap training buffer ({training_bytes} bytes): {error}"),
+            }
+        })?;
+        let training_data: &mut [f32] = bytemuck::try_cast_slice_mut(training_mmap.as_mut_slice())
+            .map_err(|error| PQError::VectorStoreAccess {
+                reason: format!("training buffer f32 cast: {error}"),
+            })?;
         let mut scratch = vec![0.0_f32; dimension];
         for i in 0..n_vectors {
             let node = crate::types::NodeId::try_from_usize(i).map_err(|e| {
