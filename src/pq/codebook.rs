@@ -12,6 +12,8 @@
 use super::config::PQConfig;
 use super::error::PQError;
 use crate::vectors::VectorStore;
+use rayon::ThreadPoolBuilder;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 /// Default k-means iteration limit.
@@ -117,38 +119,16 @@ impl PQCodebook {
             }
         }
 
-        // Train k-means per sub-vector partition.
+        // Train k-means per sub-vector partition (in parallel via rayon).
+        // Reborrow training_data immutably — rayon closures require Send+Sync.
+        let training_data: &[f32] = training_data;
+        let sub_partitions =
+            train_sub_partitions_parallel(training_data, &config, dimension, n_vectors, seed)?;
+
+        // Serialize partition results into the flat codebook layout.
         let centroid_stride = config.n_centroids * config.sub_dim;
         let mut centroids = vec![0.0_f32; config.n_sub * centroid_stride];
-
-        for sub_idx in 0..config.n_sub {
-            let sub_offset = sub_idx * config.sub_dim;
-            let sub_seed = seed ^ KMEANS_SEED_BASE ^ (sub_idx as u64);
-
-            // Extract sub-vectors for this partition via chunks.
-            let mut sub_vectors = vec![0.0_f32; n_vectors * config.sub_dim];
-            for (vec_row, sub_row) in training_data
-                .chunks_exact(dimension)
-                .zip(sub_vectors.chunks_exact_mut(config.sub_dim))
-            {
-                if let Some(src) = vec_row.get(sub_offset..sub_offset + config.sub_dim) {
-                    sub_row.copy_from_slice(src);
-                }
-            }
-
-            let sub_centroids = kmeans(
-                &sub_vectors,
-                config.sub_dim,
-                config.n_centroids,
-                DEFAULT_KMEANS_MAX_ITERS,
-                sub_seed,
-            )
-            .map_err(|reason| PQError::TrainingFailed {
-                sub_index: sub_idx,
-                reason,
-            })?;
-
-            // Copy trained centroids into the flat codebook layout.
+        for (sub_idx, sub_centroids) in sub_partitions.into_iter().enumerate() {
             if let Some(dst) = centroids
                 .get_mut(sub_idx * centroid_stride..sub_idx * centroid_stride + sub_centroids.len())
             {
@@ -419,6 +399,64 @@ impl PQCodebook {
 // k-means
 // ---------------------------------------------------------------------------
 
+/// Train all `n_sub` k-means partitions in parallel.
+///
+/// Partitions are fully independent (each seeded via
+/// `seed ^ KMEANS_SEED_BASE ^ sub_idx`) so rayon's execution order does not
+/// affect results — `training_is_deterministic` guards this invariant.
+///
+/// Thread-pool size is capped at 6 to reserve headroom on the M2 baseline
+/// (4 performance + 4 efficiency cores) for tokio runtime, ANE Services,
+/// and OS background work. Tune for hosts with different topology.
+fn train_sub_partitions_parallel(
+    training_data: &[f32],
+    config: &PQConfig,
+    dimension: usize,
+    n_vectors: usize,
+    seed: u64,
+) -> Result<Vec<Vec<f32>>, PQError> {
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(6)
+        .build()
+        .map_err(|error| PQError::TrainingFailed {
+            sub_index: 0,
+            reason: format!("rayon pool build: {error}"),
+        })?;
+
+    pool.install(|| {
+        (0..config.n_sub)
+            .into_par_iter()
+            .map(|sub_idx| -> Result<Vec<f32>, PQError> {
+                let sub_offset = sub_idx * config.sub_dim;
+                let sub_seed = seed ^ KMEANS_SEED_BASE ^ (sub_idx as u64);
+
+                // Extract sub-vectors for this partition via strided chunks.
+                let mut sub_vectors = vec![0.0_f32; n_vectors * config.sub_dim];
+                for (vec_row, sub_row) in training_data
+                    .chunks_exact(dimension)
+                    .zip(sub_vectors.chunks_exact_mut(config.sub_dim))
+                {
+                    if let Some(src) = vec_row.get(sub_offset..sub_offset + config.sub_dim) {
+                        sub_row.copy_from_slice(src);
+                    }
+                }
+
+                kmeans(
+                    &sub_vectors,
+                    config.sub_dim,
+                    config.n_centroids,
+                    DEFAULT_KMEANS_MAX_ITERS,
+                    sub_seed,
+                )
+                .map_err(|reason| PQError::TrainingFailed {
+                    sub_index: sub_idx,
+                    reason,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+}
+
 /// Seeded k-means clustering for a flat `[n_vectors][dim]` data buffer.
 ///
 /// Returns `k * dim` flat centroid values.
@@ -444,6 +482,12 @@ fn kmeans(
     let mut assignments = vec![usize::MAX; n];
     let mut converged = false;
 
+    // Scratch buffer for the previous iteration's centroids — used for the
+    // empty-cluster fallback in the reassignment step. Hoisted out of the
+    // iter loop so we swap-and-zero instead of clone-and-overwrite
+    // (eliminates one `Vec<f32>` allocation per k-means iteration).
+    let mut prev_centroids = vec![0.0_f32; centroids.len()];
+
     for _iter in 0..max_iters {
         // Assign each vector to the nearest centroid.
         let changed = assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments);
@@ -452,8 +496,10 @@ fn kmeans(
             break;
         }
 
-        // Recompute centroids: accumulate then divide, preserving empty clusters.
-        let prev_centroids = centroids.clone();
+        // Stash current centroids for the empty-cluster fallback, then clear
+        // the active buffer for accumulation. `mem::swap` avoids re-allocating
+        // (was: `let prev_centroids = centroids.clone();`).
+        std::mem::swap(&mut prev_centroids, &mut centroids);
         centroids.fill(0.0);
         let mut counts = vec![0_usize; k];
 
