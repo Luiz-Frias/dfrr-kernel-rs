@@ -459,6 +459,14 @@ fn train_sub_partitions_parallel(
 
 /// Seeded k-means clustering for a flat `[n_vectors][dim]` data buffer.
 ///
+/// Uses Elkan's bounded-distance algorithm: per-point upper bound and
+/// per-(point, centroid) lower bound matrix, with center-pair half-distances
+/// driving per-iteration skip decisions. The lower-bound matrix is O(N·K)
+/// — for PQ at N=800K, K=256 this is ~800 MB per partition, backed by an
+/// anonymous temp-file mmap (`crate::mmap::map_tempfile_rw`) so it does not
+/// pressure the Rust heap. All inner distance computations route through
+/// `crate::accelerate::squared_l2` (SIMD- or BLAS-dispatched).
+///
 /// Returns `k * dim` flat centroid values.
 #[expect(
     clippy::cast_precision_loss,
@@ -480,25 +488,61 @@ fn kmeans(
     let mut centroids = kmeans_pp_init(&data_rows, dim, k, n, seed);
 
     let mut assignments = vec![usize::MAX; n];
+    let mut upper = vec![f32::INFINITY; n];
+    let mut cc_dist_half = vec![0.0_f32; k * k];
+    let mut cc_half_min = vec![0.0_f32; k];
+    let mut prev_centroids = vec![0.0_f32; centroids.len()];
     let mut converged = false;
 
-    // Scratch buffer for the previous iteration's centroids — used for the
-    // empty-cluster fallback in the reassignment step. Hoisted out of the
-    // iter loop so we swap-and-zero instead of clone-and-overwrite
-    // (eliminates one `Vec<f32>` allocation per k-means iteration).
-    let mut prev_centroids = vec![0.0_f32; centroids.len()];
+    // Elkan lower-bound matrix: `lower[i * k + c]` = sqrt'd Euclidean lower
+    // bound on d(x_i, c_c). Sized O(N·K) — disk-backed mmap to keep the
+    // Rust heap light (e.g. 800 MB per partition at N=800K, K=256).
+    let lower_bytes = n
+        .checked_mul(k)
+        .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| "elkan lower-bound matrix size overflow".to_owned())?;
+    let mut lower_mmap = crate::mmap::map_tempfile_rw(lower_bytes)
+        .map_err(|error| format!("elkan lower-bound mmap: {error}"))?;
+    let lower: &mut [f32] = bytemuck::try_cast_slice_mut(lower_mmap.as_mut_slice())
+        .map_err(|error| format!("elkan lower-bound cast: {error}"))?;
+
+    let mut is_first_iter = true;
 
     for _iter in 0..max_iters {
-        // Assign each vector to the nearest centroid.
-        let changed = assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments);
+        let changed = if is_first_iter {
+            // Initial full scan: fill lower-bound matrix + assignments + upper bound.
+            elkan_full_pass(
+                &data_rows,
+                &centroids,
+                dim,
+                k,
+                lower,
+                &mut upper,
+                &mut assignments,
+            )
+        } else {
+            // Bounded reassignment — most points + most centroid pairs skip.
+            elkan_cc_dist_half(&centroids, dim, k, &mut cc_dist_half, &mut cc_half_min);
+            elkan_reassign(
+                &data_rows,
+                &centroids,
+                dim,
+                k,
+                &cc_dist_half,
+                &cc_half_min,
+                &mut assignments,
+                &mut upper,
+                lower,
+            )
+        };
+        is_first_iter = false;
+
         if !changed {
             converged = true;
             break;
         }
 
-        // Stash current centroids for the empty-cluster fallback, then clear
-        // the active buffer for accumulation. `mem::swap` avoids re-allocating
-        // (was: `let prev_centroids = centroids.clone();`).
+        // Recompute centroids: accumulate then divide, preserving empty clusters.
         std::mem::swap(&mut prev_centroids, &mut centroids);
         centroids.fill(0.0);
         let mut counts = vec![0_usize; k];
@@ -526,6 +570,18 @@ fn kmeans(
                 centroid_row.copy_from_slice(previous_row);
             }
         }
+
+        // Propagate centroid drift into the upper and lower bounds so the
+        // next iteration's skip conditions remain correct.
+        elkan_update_bounds(
+            &prev_centroids,
+            &centroids,
+            dim,
+            k,
+            &assignments,
+            &mut upper,
+            lower,
+        );
     }
 
     if !converged && !assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments) {
@@ -544,6 +600,215 @@ fn kmeans(
     }
 
     Ok(centroids)
+}
+
+/// Initial full pass: compute `d(x_i, c_c)` for every `(i, c)`, fill the
+/// lower-bound matrix, and assign each point to its nearest centroid.
+///
+/// Returns `true` if any assignment changed (compared to the pre-existing
+/// state of `assignments`, which the caller initializes to `usize::MAX`
+/// so the first call always reports `changed = true`).
+fn elkan_full_pass(
+    data_rows: &[&[f32]],
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    lower: &mut [f32],
+    upper: &mut [f32],
+    assignments: &mut [usize],
+) -> bool {
+    let mut changed = false;
+    for (i, vec_row) in data_rows.iter().enumerate() {
+        let mut best_c = 0_usize;
+        let mut best_d = f32::INFINITY;
+        for (c, centroid_row) in centroids.chunks_exact(dim).enumerate() {
+            let d = crate::accelerate::squared_l2(vec_row, centroid_row).sqrt();
+            if let Some(l_ic) = lower.get_mut(i * k + c) {
+                *l_ic = d;
+            }
+            if d < best_d {
+                best_d = d;
+                best_c = c;
+            }
+        }
+        if let Some(u_i) = upper.get_mut(i) {
+            *u_i = best_d;
+        }
+        if let Some(a_ref) = assignments.get_mut(i)
+            && *a_ref != best_c
+        {
+            *a_ref = best_c;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Fill `cc_dist_half[c1 * k + c2] = d(c_c1, c_c2) / 2` (Euclidean, symmetric)
+/// and `cc_half_min[c] = min_{c' != c} d(c_c, c_c') / 2`.
+///
+/// Both values are HALF the Euclidean distance — Elkan's skip condition
+/// `u[i] <= d(a[i], c) / 2` becomes `u[i] <= cc_dist_half[a[i] * k + c]`
+/// directly, avoiding a multiplication in the per-point inner loop.
+fn elkan_cc_dist_half(
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    cc_dist_half: &mut [f32],
+    cc_half_min: &mut [f32],
+) {
+    let rows: Vec<&[f32]> = centroids.chunks_exact(dim).collect();
+    for c1 in 0..k {
+        if let Some(diag) = cc_dist_half.get_mut(c1 * k + c1) {
+            *diag = 0.0;
+        }
+        for c2 in (c1 + 1)..k {
+            let d_half = match (rows.get(c1), rows.get(c2)) {
+                (Some(r1), Some(r2)) => crate::accelerate::squared_l2(r1, r2).sqrt() * 0.5,
+                _ => 0.0,
+            };
+            if let Some(entry) = cc_dist_half.get_mut(c1 * k + c2) {
+                *entry = d_half;
+            }
+            if let Some(entry) = cc_dist_half.get_mut(c2 * k + c1) {
+                *entry = d_half;
+            }
+        }
+    }
+    for c in 0..k {
+        let mut min_half = f32::INFINITY;
+        for c_other in 0..k {
+            if c == c_other {
+                continue;
+            }
+            let d = cc_dist_half.get(c * k + c_other).copied().unwrap_or(0.0);
+            if d < min_half {
+                min_half = d;
+            }
+        }
+        if let Some(entry) = cc_half_min.get_mut(c) {
+            *entry = min_half;
+        }
+    }
+}
+
+/// Bounded reassignment pass. For each point, attempt to skip via Elkan's
+/// two conditions (`u[i] <= s[a[i]]` then `u[i] <= max(l[i][c], d(a,c)/2)`)
+/// before computing any actual point-to-centroid distance.
+///
+/// Returns `true` iff any assignment changed this pass.
+fn elkan_reassign(
+    data_rows: &[&[f32]],
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    cc_dist_half: &[f32],
+    cc_half_min: &[f32],
+    assignments: &mut [usize],
+    upper: &mut [f32],
+    lower: &mut [f32],
+) -> bool {
+    let mut changed = false;
+    for (i, vec_row) in data_rows.iter().enumerate() {
+        let a = assignments.get(i).copied().unwrap_or(0);
+        let s_a = cc_half_min.get(a).copied().unwrap_or(0.0);
+        let u_i = upper.get(i).copied().unwrap_or(f32::INFINITY);
+        if u_i <= s_a {
+            continue; // point's assignment demonstrably cannot change this iter
+        }
+
+        let mut a_current = a;
+        let mut u_current = u_i;
+        let mut need_tighten = true;
+        for c in 0..k {
+            if c == a_current {
+                continue;
+            }
+            let l_ic = lower.get(i * k + c).copied().unwrap_or(0.0);
+            let cc_half = cc_dist_half.get(a_current * k + c).copied().unwrap_or(0.0);
+            if u_current <= l_ic || u_current <= cc_half {
+                continue; // centroid c provably not closer than current assignment
+            }
+
+            // Tighten upper bound if still loose.
+            if need_tighten {
+                if let Some(c_a) = centroids.get(a_current * dim..(a_current + 1) * dim) {
+                    u_current = crate::accelerate::squared_l2(vec_row, c_a).sqrt();
+                }
+                need_tighten = false;
+                if u_current <= l_ic || u_current <= cc_half {
+                    continue;
+                }
+            }
+
+            // Compute actual distance to c — the work Elkan saves by skipping.
+            let d_ic = match centroids.get(c * dim..(c + 1) * dim) {
+                Some(c_row) => crate::accelerate::squared_l2(vec_row, c_row).sqrt(),
+                None => continue,
+            };
+            if let Some(l_ic_slot) = lower.get_mut(i * k + c) {
+                *l_ic_slot = d_ic;
+            }
+            if d_ic < u_current {
+                a_current = c;
+                u_current = d_ic;
+            }
+        }
+
+        if let Some(u_ref) = upper.get_mut(i) {
+            *u_ref = u_current;
+        }
+        if let Some(a_ref) = assignments.get_mut(i)
+            && *a_ref != a_current
+        {
+            *a_ref = a_current;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// After centroid recomputation, propagate each centroid's movement
+/// (`drift[c] = d(prev_c, new_c)`, Euclidean) into the upper and lower
+/// bounds so the next iteration's skip conditions remain valid.
+///
+/// Triangle inequality: `d(x, c_new) <= d(x, c_old) + drift[c]` ⇒ `u` grows by
+/// at most `drift[a[i]]`; and `d(x, c_new) >= d(x, c_old) - drift[c]` ⇒ `l`
+/// shrinks by at most `drift[c]` (saturating at 0).
+fn elkan_update_bounds(
+    prev_centroids: &[f32],
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    assignments: &[usize],
+    upper: &mut [f32],
+    lower: &mut [f32],
+) {
+    let mut drifts = vec![0.0_f32; k];
+    for c in 0..k {
+        let (prev_row, curr_row) = (
+            prev_centroids.get(c * dim..(c + 1) * dim),
+            centroids.get(c * dim..(c + 1) * dim),
+        );
+        if let (Some(prev), Some(curr)) = (prev_row, curr_row)
+            && let Some(d) = drifts.get_mut(c)
+        {
+            *d = crate::accelerate::squared_l2(prev, curr).sqrt();
+        }
+    }
+
+    for (i, &a) in assignments.iter().enumerate() {
+        let drift_a = drifts.get(a).copied().unwrap_or(0.0);
+        if let Some(u_ref) = upper.get_mut(i) {
+            *u_ref += drift_a;
+        }
+        for c in 0..k {
+            let drift_c = drifts.get(c).copied().unwrap_or(0.0);
+            if let Some(l_ref) = lower.get_mut(i * k + c) {
+                *l_ref = (*l_ref - drift_c).max(0.0);
+            }
+        }
+    }
 }
 
 fn assign_to_nearest_centroids(
