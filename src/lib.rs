@@ -13,6 +13,7 @@
 //! milestones.
 
 #![feature(const_trait_impl, type_alias_impl_trait)]
+#![cfg_attr(feature = "portable_simd", feature(portable_simd))]
 
 /// Safe wrappers over Apple Accelerate BLAS primitives for distance computation.
 mod accelerate;

@@ -24,32 +24,58 @@ unsafe extern "C" {
 pub enum DistanceBackend {
     /// Scalar Rust fallback.
     #[cfg_attr(
-        all(target_os = "macos", feature = "accelerate", not(miri)),
+        any(
+            all(target_os = "macos", feature = "accelerate", not(miri)),
+            feature = "portable_simd"
+        ),
         expect(
             dead_code,
-            reason = "scalar backend is only selected on non-Accelerate builds"
+            reason = "scalar backend is only selected on non-Accelerate non-portable_simd builds"
         )
     )]
     Scalar,
     /// Apple Accelerate-backed BLAS path.
     #[cfg_attr(
-        not(all(target_os = "macos", feature = "accelerate", not(miri))),
+        any(
+            not(all(target_os = "macos", feature = "accelerate", not(miri))),
+            feature = "portable_simd"
+        ),
         expect(
             dead_code,
-            reason = "Accelerate backend is only selected on macOS builds with the feature enabled"
+            reason = "Accelerate backend is only selected on macOS with the feature enabled and portable_simd off"
         )
     )]
     Accelerate,
+    /// Portable SIMD kernels via `std::simd` (nightly — opt-in via `portable_simd` feature).
+    #[cfg(feature = "portable_simd")]
+    PortableSimd,
 }
 
 /// Resolve the active distance backend for the current build target/features.
+///
+/// Priority (compile-time):
+/// 1. `PortableSimd` if `feature = "portable_simd"` is enabled (nightly)
+/// 2. `Accelerate` on macOS with `feature = "accelerate"` (default) and not under miri
+/// 3. `Scalar` otherwise
 #[must_use]
 pub const fn active_distance_backend() -> DistanceBackend {
-    #[cfg(all(target_os = "macos", feature = "accelerate", not(miri)))]
+    #[cfg(feature = "portable_simd")]
+    {
+        DistanceBackend::PortableSimd
+    }
+    #[cfg(all(
+        not(feature = "portable_simd"),
+        target_os = "macos",
+        feature = "accelerate",
+        not(miri)
+    ))]
     {
         DistanceBackend::Accelerate
     }
-    #[cfg(not(all(target_os = "macos", feature = "accelerate", not(miri))))]
+    #[cfg(all(
+        not(feature = "portable_simd"),
+        not(all(target_os = "macos", feature = "accelerate", not(miri)))
+    ))]
     {
         DistanceBackend::Scalar
     }
@@ -170,12 +196,125 @@ fn dot_f32_scalar(a: &[f32], b: &[f32], len: usize) -> f32 {
     acc
 }
 
+/// Squared L2 distance between two same-length `f32` slices.
+///
+/// Dispatches at compile time to one of:
+/// - `portable_simd` f32 SIMD fold (nightly, feature-gated)
+/// - Accelerate BLAS via the identity `||a - b||² = ||a||² - 2·a·b + ||b||²`
+/// - scalar `mul_add` fold
+///
+/// Returns `0.0` for empty slices. Length mismatch is a `debug_assert`;
+/// callers that pass mismatched lengths in release will compute over the
+/// shorter length (matching `dot_f32` behavior).
+#[inline]
+pub fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "squared_l2: length mismatch");
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+
+    #[cfg(feature = "portable_simd")]
+    {
+        squared_l2_portable_simd(a, b)
+    }
+
+    #[cfg(all(
+        not(feature = "portable_simd"),
+        target_os = "macos",
+        feature = "accelerate",
+        not(miri)
+    ))]
+    {
+        squared_l2_accelerate(a, b)
+    }
+
+    #[cfg(all(
+        not(feature = "portable_simd"),
+        not(all(target_os = "macos", feature = "accelerate", not(miri)))
+    ))]
+    {
+        squared_l2_scalar(a, b)
+    }
+}
+
+#[cfg(all(
+    not(feature = "portable_simd"),
+    not(all(target_os = "macos", feature = "accelerate", not(miri)))
+))]
+#[inline]
+fn squared_l2_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut acc = 0.0_f32;
+    for i in 0..len {
+        if let (Some(&av), Some(&bv)) = (a.get(i), b.get(i)) {
+            let diff = av - bv;
+            acc = diff.mul_add(diff, acc);
+        }
+    }
+    acc
+}
+
+/// Accelerate BLAS backend — uses `||a - b||² = ||a||² - 2·a·b + ||b||²`.
+///
+/// Three BLAS calls; wins on long vectors (≥ ~64 elements) where BLAS
+/// overhead is amortized. For short vectors (sub_dim=8 PQ k-means inner
+/// loop), this may be net-neutral or slightly slower than direct scalar —
+/// use the `portable_simd` feature for explicitly vectorized short-vector
+/// kernels. This is the reason the three backends are shipped in parallel
+/// and measured in criterion benches.
+#[cfg(all(
+    not(feature = "portable_simd"),
+    target_os = "macos",
+    feature = "accelerate",
+    not(miri)
+))]
+#[inline]
+fn squared_l2_accelerate(a: &[f32], b: &[f32]) -> f32 {
+    let aa = sum_squares_f32(a);
+    let bb = sum_squares_f32(b);
+    let ab = dot_f32(a, b);
+    aa + bb - 2.0 * ab
+}
+
+/// Portable SIMD backend — explicit `f32x8` fold.
+///
+/// Processes 8 elements per SIMD op via `Simd::from_slice` over
+/// `chunks_exact(8)`, with scalar tail handling. Best choice for the
+/// PQ k-means inner loop at `sub_dim=8` — exactly one SIMD op per call,
+/// no BLAS call overhead.
+#[cfg(feature = "portable_simd")]
+#[inline]
+fn squared_l2_portable_simd(a: &[f32], b: &[f32]) -> f32 {
+    use std::simd::Simd;
+    use std::simd::num::SimdFloat;
+
+    const LANES: usize = 8;
+    let a_chunks = a.chunks_exact(LANES);
+    let b_chunks = b.chunks_exact(LANES);
+    let a_tail = a_chunks.remainder();
+    let b_tail = b_chunks.remainder();
+
+    let mut vacc: Simd<f32, LANES> = Simd::splat(0.0);
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        let av = Simd::<f32, LANES>::from_slice(ac);
+        let bv = Simd::<f32, LANES>::from_slice(bc);
+        let diff = av - bv;
+        vacc += diff * diff;
+    }
+    let mut acc = vacc.reduce_sum();
+    for (ax, bx) in a_tail.iter().zip(b_tail) {
+        let d = ax - bx;
+        acc = d.mul_add(d, acc);
+    }
+    acc
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DistanceBackend, active_distance_backend, cosine_distance_between_f32,
         cosine_distance_with_norms_f32, cosine_distance_with_query_norm_f32,
-        cosine_distance_with_query_norm_f64, dot_f32, sum_squares_f32,
+        cosine_distance_with_query_norm_f64, dot_f32, squared_l2, sum_squares_f32,
     };
 
     #[test]
@@ -227,11 +366,83 @@ mod tests {
 
     #[test]
     fn active_distance_backend_matches_build_configuration() {
-        #[cfg(all(target_os = "macos", feature = "accelerate", not(miri)))]
+        #[cfg(feature = "portable_simd")]
+        assert_eq!(active_distance_backend(), DistanceBackend::PortableSimd);
+
+        #[cfg(all(
+            not(feature = "portable_simd"),
+            target_os = "macos",
+            feature = "accelerate",
+            not(miri)
+        ))]
         assert_eq!(active_distance_backend(), DistanceBackend::Accelerate);
 
-        #[cfg(not(all(target_os = "macos", feature = "accelerate", not(miri))))]
+        #[cfg(all(
+            not(feature = "portable_simd"),
+            not(all(target_os = "macos", feature = "accelerate", not(miri)))
+        ))]
         assert_eq!(active_distance_backend(), DistanceBackend::Scalar);
+    }
+
+    #[test]
+    fn squared_l2_basic() {
+        // (1-4)² + (2-5)² + (3-6)² = 9 + 9 + 9 = 27
+        let a = vec![1.0_f32, 2.0, 3.0];
+        let b = vec![4.0_f32, 5.0, 6.0];
+        assert!((squared_l2(&a, &b) - 27.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn squared_l2_empty() {
+        assert_eq!(squared_l2(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn squared_l2_identity() {
+        let a: Vec<f32> = (0..32).map(|i| i as f32 * 0.1).collect();
+        assert!(squared_l2(&a, &a) < 1e-4);
+    }
+
+    #[test]
+    fn squared_l2_dim384_matches_scalar() {
+        let a: Vec<f32> = (0..384).map(|i| (i as f32) * 0.01).collect();
+        let b: Vec<f32> = (0..384).map(|i| (383 - i) as f32 * 0.005).collect();
+        let scalar: f32 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| {
+                let d = x - y;
+                d * d
+            })
+            .sum();
+        let got = squared_l2(&a, &b);
+        assert!(
+            (got - scalar).abs() < 0.01,
+            "scalar={scalar}, got={got}, backend={:?}",
+            active_distance_backend()
+        );
+    }
+
+    #[test]
+    fn squared_l2_dim8_matches_scalar() {
+        // Hot path for PQ k-means (sub_dim = 8). Verify SIMD and BLAS variants
+        // handle the common short-vector case without regressing vs scalar.
+        let a: Vec<f32> = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let b: Vec<f32> = vec![0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6];
+        let scalar: f32 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| {
+                let d = x - y;
+                d * d
+            })
+            .sum();
+        let got = squared_l2(&a, &b);
+        assert!(
+            (got - scalar).abs() < 1e-5,
+            "scalar={scalar}, got={got}, backend={:?}",
+            active_distance_backend()
+        );
     }
 
     #[test]
