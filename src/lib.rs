@@ -87,6 +87,7 @@ pub use dfrr::search::{
     DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
     c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
+pub use dfrr::search_builder::{DfrrLoopConfigBuilder, DfrrLoopConfigError};
 pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,
