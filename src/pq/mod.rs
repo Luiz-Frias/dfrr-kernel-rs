@@ -22,6 +22,8 @@
 pub mod codebook;
 /// PQ configuration types with dimension-aware defaults.
 pub mod config;
+/// Typestate builders for PQ configuration types.
+pub mod config_builder;
 /// Typed PQ error variants.
 pub mod error;
 /// PQ tightness report and decision gate.

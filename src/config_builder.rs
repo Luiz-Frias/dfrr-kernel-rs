@@ -383,6 +383,82 @@ impl Build for ClusteringConfigBuilder {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PQBoundConfigBuilder (3 fields — build-time PQ UB activation)
+// ---------------------------------------------------------------------------
+
+/// Builder for [`PQBoundConfig`] (build-time PQ UB activation).
+///
+/// Fallible `Build` runs [`PQBoundConfig::validate`] so the
+/// `safety_margin > 0 && finite` invariant surfaces at builder boundary.
+#[derive(Debug, Clone, Copy)]
+pub struct PQBoundConfigBuilder {
+    config: PQBoundConfig,
+}
+
+impl PQBoundConfigBuilder {
+    /// Start building a new [`PQBoundConfig`] seeded with defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: PQBoundConfig::default(),
+        }
+    }
+
+    /// Start from an explicit base config.
+    #[must_use]
+    pub const fn from_config(config: PQBoundConfig) -> Self {
+        Self { config }
+    }
+
+    /// Alias for [`Build::build`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DfrrConfigError`] when
+    /// [`PQBoundConfig::validate`] rejects the safety margin.
+    pub fn finish(self) -> Result<PQBoundConfig, DfrrConfigError> {
+        self.config.validate()?;
+        Ok(self.config)
+    }
+
+    /// Toggle PQ UB activation at build time.
+    #[must_use]
+    pub const fn enabled(mut self, enabled: bool) -> Self {
+        self.config.enabled = enabled;
+        self
+    }
+
+    /// Set the safety margin for UB-backed completeness checks.
+    #[must_use]
+    pub const fn safety_margin(mut self, margin: f32) -> Self {
+        self.config.safety_margin = margin;
+        self
+    }
+
+    /// Set the legacy nested landmark config.
+    #[must_use]
+    pub const fn landmark(mut self, landmark: LandmarkConfig) -> Self {
+        self.config.landmark = landmark;
+        self
+    }
+}
+
+impl Default for PQBoundConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Build for PQBoundConfigBuilder {
+    type Product = PQBoundConfig;
+    type Error = DfrrConfigError;
+
+    fn build(self) -> Result<Self::Product, Self::Error> {
+        self.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +620,48 @@ mod tests {
             .balance_constraint(None)
             .finish();
         assert!(config.balance_constraint.is_none());
+    }
+
+    #[test]
+    fn pq_bound_builder_defaults_validate() {
+        let config = PQBoundConfigBuilder::new()
+            .finish()
+            .unwrap_or_else(|_| panic!("default pq bound validates"));
+        assert_eq!(config, PQBoundConfig::default());
+    }
+
+    #[test]
+    fn pq_bound_builder_rejects_non_finite_margin() {
+        let err = PQBoundConfigBuilder::new()
+            .safety_margin(f32::NAN)
+            .finish()
+            .unwrap_err();
+        assert!(matches!(err, DfrrConfigError::BelowMinimum { .. }));
+    }
+
+    #[test]
+    fn pq_bound_builder_rejects_zero_margin() {
+        let err = PQBoundConfigBuilder::new()
+            .safety_margin(0.0)
+            .finish()
+            .unwrap_err();
+        assert!(matches!(err, DfrrConfigError::BelowMinimum { .. }));
+    }
+
+    #[test]
+    fn pq_bound_builder_chains() {
+        let config = PQBoundConfigBuilder::new()
+            .enabled(false)
+            .safety_margin(0.8)
+            .landmark(LandmarkConfig {
+                enabled: true,
+                n_landmarks: 64,
+            })
+            .finish()
+            .unwrap_or_else(|_| panic!("valid pq bound"));
+        assert!(!config.enabled);
+        let diff = (config.safety_margin - 0.8_f32).abs();
+        assert!(diff < f32::EPSILON);
+        assert_eq!(config.landmark.n_landmarks, 64);
     }
 }
