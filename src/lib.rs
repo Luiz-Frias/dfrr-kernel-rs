@@ -61,8 +61,8 @@ pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::{
-    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig,
-    QueryRankStrategyKind,
+    BalanceConstraint, ClusterCount, ClusteringAlgorithm, ClusteringConfig, DfrrConfig,
+    DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig, QueryRankStrategyKind,
 };
 pub use config_builder::{
     BalanceConstraintBuilder, ClusteringConfigBuilder, DfrrConfigBuilder, DfrrKernelConfigBuilder,
@@ -95,9 +95,10 @@ pub use dfrr::rank::{
 };
 pub use dfrr::search::{
     Bq1Threshold, Bq1ThresholdMode, C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT,
-    ClusterRankingConfig, ClusterRankingStrategy, DfrrLoopConfig, DfrrSearchMetrics,
-    DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
-    c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
+    CandidateEvalParallelism, ClusterRankingConfig, ClusterRankingStrategy, DfrrLoopConfig,
+    DfrrSearchMetrics, DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
+    PercentileTransportMode, PqScoringMode, c1_borrowing_trigger_passed, dfrr_search,
+    dfrr_search_with_strategy,
 };
 pub use dfrr::search_builder::{DfrrLoopConfigBuilder, DfrrLoopConfigError};
 pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
