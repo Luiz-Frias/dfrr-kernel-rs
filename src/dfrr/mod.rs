@@ -27,5 +27,7 @@ pub(crate) mod prefetch;
 pub mod rank;
 /// Core DFRR search loop with rank-based frontier.
 pub mod search;
+/// Typestate builder for [`search::DfrrLoopConfig`].
+pub mod search_builder;
 /// PQ upper bound types for frontier ordering (Phase 09).
 pub mod ub;
