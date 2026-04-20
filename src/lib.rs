@@ -77,7 +77,13 @@ pub use dfrr::clustering::{
     build_clustered_rank_index_with_resolution, build_stride_centroids,
 };
 pub use dfrr::cone::{ConeConfig, ConeGate, ConeMask};
-pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
+pub use dfrr::config_builders::{
+    ClusterRankingConfigBuilder, ConeConfigBuilder, ConeConfigBuilderError, FrontierConfigBuilder,
+    LandmarkConfigBuilder, PivotConfigBuilder,
+};
+pub use dfrr::frontier::{
+    BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality, PullPolicy,
+};
 pub use dfrr::landmarks::{
     LANDMARKS_FILE_NAME, LandmarkConfig, LandmarkIndex, QueryLandmarkDistances,
     cosine_to_angular_threshold,
