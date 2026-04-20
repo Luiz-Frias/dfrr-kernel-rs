@@ -66,6 +66,7 @@ Thumbs.db
 logs/
 *.log
 .claude/scheduled_tasks.lock
+.claude/worktrees/
 .benchmarks/
 criterion/
 .tmp/
