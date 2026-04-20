@@ -32,6 +32,8 @@ pub mod builders {
 }
 /// DFRR kernel configuration types.
 pub mod config;
+/// Typestate builders for kernel-root configuration types.
+pub mod config_builder;
 /// DFRR search kernel modules (rank, frontier, pivots, search loop).
 pub mod dfrr;
 /// Typed errors for graph and snapshot boundaries.
@@ -62,6 +64,7 @@ pub use config::{
     ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig,
     QueryRankStrategyKind,
 };
+pub use config_builder::DfrrKernelConfigBuilder;
 pub use dfrr::batch::{
     SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
     bounded_batch_channel, score_segment_batches,
