@@ -14,12 +14,14 @@
 
 use crate::builders::Build;
 use crate::config::{
-    BalanceConstraint, ClusteringAlgorithm, ClusteringConfig, DfrrConfig, DfrrKernelConfig,
-    DfrrVectorRuntimePathKind, PQBoundConfig, QueryRankStrategyKind,
+    BalanceConstraint, ClusterCount, ClusteringAlgorithm, ClusteringConfig, DfrrConfig,
+    DfrrKernelConfig, DfrrVectorRuntimePathKind, PQBoundConfig, QueryRankStrategyKind,
 };
 use crate::dfrr::landmarks::LandmarkConfig;
 use crate::dfrr::search::DfrrLoopConfig;
+use crate::errors::DfrrConfigError;
 use crate::pq::config::ShadowPQConfig;
+use thiserror::Error;
 
 // ---------------------------------------------------------------------------
 // DfrrKernelConfigBuilder
@@ -122,25 +124,264 @@ impl Build for DfrrKernelConfigBuilder {
 }
 
 // ---------------------------------------------------------------------------
-// Re-exports: re-surfaced by later commits as their builders land next to
-// their respective config types.
+// Raw-primitive validation errors shared by the graph + clustering builders.
 // ---------------------------------------------------------------------------
-//
-// DfrrConfigBuilder, ClusteringConfigBuilder, BalanceConstraintBuilder, and
-// PQBoundConfigBuilder are introduced in subsequent commits of this branch.
-// Their setters and `Build` impls use the same pure-optional shape.
 
-// NOTE: `ClusteringAlgorithm` and `QueryRankStrategyKind` stay as plain enums —
-// they have no fields to stage, so wrapping them in a builder would add only
-// syntax overhead.
-const _: () = {
-    // Compile-time touch to keep imports used until later commits add builders.
-    let _ = ClusteringAlgorithm::KMeansPlusPlus;
-    let _ = QueryRankStrategyKind::Static;
-    let _ = BalanceConstraint {
-        max_imbalance_ratio: 2.0,
-    };
-};
+/// Errors returned by raw-primitive setters on kernel config builders.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum KernelConfigBuilderError {
+    /// Direct field-level validation error from [`DfrrConfig::validate`].
+    #[error(transparent)]
+    Dfrr(#[from] DfrrConfigError),
+    /// `cluster_count` raw value failed [`ClusterCount::try_from`].
+    #[error("invalid cluster_count: {0}")]
+    InvalidClusterCount(String),
+}
+
+// ---------------------------------------------------------------------------
+// DfrrConfigBuilder (graph/HNSW build config, 4 fields)
+// ---------------------------------------------------------------------------
+
+/// Builder for [`DfrrConfig`] (HNSW-style graph build tunables).
+///
+/// Pure-optional with a fallible [`Build`] impl that runs
+/// [`DfrrConfig::validate`] to enforce the existing cross-field invariants
+/// (`ef_construction >= max_neighbors`, all fields `> 0`).
+#[derive(Debug, Clone, Copy)]
+pub struct DfrrConfigBuilder {
+    config: DfrrConfig,
+}
+
+impl DfrrConfigBuilder {
+    /// Start building a new [`DfrrConfig`] seeded with defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: DfrrConfig::default(),
+        }
+    }
+
+    /// Start from an explicit base config (useful for partial overrides).
+    #[must_use]
+    pub const fn from_config(config: DfrrConfig) -> Self {
+        Self { config }
+    }
+
+    /// Alias for [`Build::build`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DfrrConfigError`] when the config fails
+    /// [`DfrrConfig::validate`] — e.g., `ef_construction < max_neighbors`
+    /// or any zero field.
+    pub fn finish(self) -> Result<DfrrConfig, DfrrConfigError> {
+        self.config.validate()?;
+        Ok(self.config)
+    }
+
+    /// Set `max_neighbors`.
+    #[must_use]
+    pub const fn max_neighbors(mut self, value: u32) -> Self {
+        self.config.max_neighbors = value;
+        self
+    }
+
+    /// Set `ef_construction`.
+    #[must_use]
+    pub const fn ef_construction(mut self, value: u32) -> Self {
+        self.config.ef_construction = value;
+        self
+    }
+
+    /// Set `ef_search`.
+    #[must_use]
+    pub const fn ef_search(mut self, value: u32) -> Self {
+        self.config.ef_search = value;
+        self
+    }
+
+    /// Set `max_levels`.
+    #[must_use]
+    pub const fn max_levels(mut self, value: u8) -> Self {
+        self.config.max_levels = value;
+        self
+    }
+}
+
+impl Default for DfrrConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Build for DfrrConfigBuilder {
+    type Product = DfrrConfig;
+    type Error = DfrrConfigError;
+
+    fn build(self) -> Result<Self::Product, Self::Error> {
+        self.finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BalanceConstraintBuilder (1 field, trivial — pattern consistency only)
+// ---------------------------------------------------------------------------
+
+/// Builder for [`BalanceConstraint`].
+///
+/// One-field config; the builder exists for pattern consistency with the
+/// rest of the config family and for stable future field additions.
+#[derive(Debug, Clone, Copy)]
+pub struct BalanceConstraintBuilder {
+    config: BalanceConstraint,
+}
+
+impl BalanceConstraintBuilder {
+    /// Start building a new [`BalanceConstraint`] seeded with defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: BalanceConstraint::default(),
+        }
+    }
+
+    /// Start from an explicit base config.
+    #[must_use]
+    pub const fn from_config(config: BalanceConstraint) -> Self {
+        Self { config }
+    }
+
+    /// Set `max_imbalance_ratio`.
+    #[must_use]
+    pub const fn max_imbalance_ratio(mut self, ratio: f32) -> Self {
+        self.config.max_imbalance_ratio = ratio;
+        self
+    }
+
+    /// Alias for [`Build::build`] (infallible).
+    #[must_use]
+    pub const fn finish(self) -> BalanceConstraint {
+        self.config
+    }
+}
+
+impl Default for BalanceConstraintBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Build for BalanceConstraintBuilder {
+    type Product = BalanceConstraint;
+    type Error = std::convert::Infallible;
+
+    fn build(self) -> Result<Self::Product, Self::Error> {
+        Ok(self.config)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClusteringConfigBuilder (4 fields)
+// ---------------------------------------------------------------------------
+
+/// Builder for [`ClusteringConfig`].
+///
+/// Pure-optional builder. Exposes separate setters for `balance_constraint`:
+/// the typed `Option<BalanceConstraint>` variant and an ergonomic builder-in
+/// variant that accepts a [`BalanceConstraintBuilder`] directly.
+#[derive(Debug, Clone, Copy)]
+pub struct ClusteringConfigBuilder {
+    config: ClusteringConfig,
+}
+
+impl ClusteringConfigBuilder {
+    /// Start building a new [`ClusteringConfig`] seeded with defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: ClusteringConfig::default(),
+        }
+    }
+
+    /// Start from an explicit base config.
+    #[must_use]
+    pub const fn from_config(config: ClusteringConfig) -> Self {
+        Self { config }
+    }
+
+    /// Set `cluster_count` using the validated newtype.
+    #[must_use]
+    pub const fn cluster_count(mut self, count: ClusterCount) -> Self {
+        self.config.cluster_count = count;
+        self
+    }
+
+    /// Set `cluster_count` from a raw `usize`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelConfigBuilderError::InvalidClusterCount`] when
+    /// `count == 0`.
+    pub fn cluster_count_raw(mut self, count: usize) -> Result<Self, KernelConfigBuilderError> {
+        self.config.cluster_count =
+            ClusterCount::try_from(count).map_err(KernelConfigBuilderError::InvalidClusterCount)?;
+        Ok(self)
+    }
+
+    /// Set the query cluster resolution strategy.
+    #[must_use]
+    pub const fn query_strategy(mut self, strategy: QueryRankStrategyKind) -> Self {
+        self.config.query_strategy = strategy;
+        self
+    }
+
+    /// Set the centroid selection algorithm.
+    #[must_use]
+    pub const fn algorithm(mut self, algorithm: ClusteringAlgorithm) -> Self {
+        self.config.algorithm = algorithm;
+        self
+    }
+
+    /// Set the balance constraint directly.
+    #[must_use]
+    pub const fn balance_constraint(mut self, constraint: Option<BalanceConstraint>) -> Self {
+        self.config.balance_constraint = constraint;
+        self
+    }
+
+    /// Set the balance constraint from a nested builder.
+    ///
+    /// Ergonomic shorthand for `.balance_constraint(Some(builder.finish()))`.
+    #[must_use]
+    pub const fn balance_constraint_from_builder(
+        mut self,
+        builder: BalanceConstraintBuilder,
+    ) -> Self {
+        self.config.balance_constraint = Some(builder.finish());
+        self
+    }
+
+    /// Alias for [`Build::build`] (infallible).
+    #[must_use]
+    pub const fn finish(self) -> ClusteringConfig {
+        self.config
+    }
+}
+
+impl Default for ClusteringConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Build for ClusteringConfigBuilder {
+    type Product = ClusteringConfig;
+    type Error = std::convert::Infallible;
+
+    fn build(self) -> Result<Self::Product, Self::Error> {
+        Ok(self.config)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -195,5 +436,113 @@ mod tests {
             })
         );
         assert!(built.shadow_pq.is_none());
+    }
+
+    #[test]
+    fn dfrr_config_builder_defaults() {
+        let via_builder = DfrrConfigBuilder::new()
+            .finish()
+            .unwrap_or_else(|_| panic!("defaults validate"));
+        let direct = DfrrConfig::default();
+        assert_eq!(via_builder, direct);
+    }
+
+    #[test]
+    fn dfrr_config_builder_chains() {
+        let config = DfrrConfigBuilder::new()
+            .max_neighbors(24)
+            .ef_construction(240)
+            .ef_search(96)
+            .max_levels(8)
+            .finish()
+            .unwrap_or_else(|_| panic!("valid graph config"));
+        assert_eq!(config.max_neighbors, 24);
+        assert_eq!(config.ef_construction, 240);
+        assert_eq!(config.ef_search, 96);
+        assert_eq!(config.max_levels, 8);
+    }
+
+    #[test]
+    fn dfrr_config_builder_rejects_ef_construction_below_max_neighbors() {
+        let err = DfrrConfigBuilder::new()
+            .max_neighbors(64)
+            .ef_construction(16)
+            .finish()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DfrrConfigError::EfConstructionTooSmall {
+                max_neighbors: 64,
+                ef_construction: 16
+            }
+        ));
+    }
+
+    #[test]
+    fn balance_constraint_builder_defaults_match() {
+        let via_builder = BalanceConstraintBuilder::new().finish();
+        let direct = BalanceConstraint::default();
+        assert_eq!(via_builder.max_imbalance_ratio, direct.max_imbalance_ratio);
+    }
+
+    #[test]
+    fn balance_constraint_builder_sets_ratio() {
+        let bc = BalanceConstraintBuilder::new()
+            .max_imbalance_ratio(1.5)
+            .finish();
+        let diff = (bc.max_imbalance_ratio - 1.5_f32).abs();
+        assert!(diff < f32::EPSILON);
+    }
+
+    #[test]
+    fn clustering_builder_defaults() {
+        let via_builder = ClusteringConfigBuilder::new().finish();
+        let direct = ClusteringConfig::default();
+        assert_eq!(via_builder.cluster_count, direct.cluster_count);
+        assert_eq!(via_builder.query_strategy, direct.query_strategy);
+        assert_eq!(via_builder.algorithm, direct.algorithm);
+        assert_eq!(via_builder.balance_constraint, direct.balance_constraint);
+    }
+
+    #[test]
+    fn clustering_builder_cluster_count_raw_validates() {
+        let config = ClusteringConfigBuilder::new()
+            .cluster_count_raw(16)
+            .unwrap_or_else(|_| panic!("16 is valid"))
+            .finish();
+        assert_eq!(usize::from(config.cluster_count), 16);
+    }
+
+    #[test]
+    fn clustering_builder_cluster_count_raw_rejects_zero() {
+        let err = ClusteringConfigBuilder::new()
+            .cluster_count_raw(0)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            KernelConfigBuilderError::InvalidClusterCount(_)
+        ));
+    }
+
+    #[test]
+    fn clustering_builder_accepts_balance_constraint_builder() {
+        let config = ClusteringConfigBuilder::new()
+            .balance_constraint_from_builder(
+                BalanceConstraintBuilder::new().max_imbalance_ratio(1.25),
+            )
+            .finish();
+        let bc = config.balance_constraint.unwrap_or_else(|| {
+            panic!("constraint must be set");
+        });
+        let diff = (bc.max_imbalance_ratio - 1.25_f32).abs();
+        assert!(diff < f32::EPSILON);
+    }
+
+    #[test]
+    fn clustering_builder_none_balance_constraint_persists() {
+        let config = ClusteringConfigBuilder::new()
+            .balance_constraint(None)
+            .finish();
+        assert!(config.balance_constraint.is_none());
     }
 }

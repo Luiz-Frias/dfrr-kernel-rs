@@ -64,7 +64,10 @@ pub use config::{
     ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig,
     QueryRankStrategyKind,
 };
-pub use config_builder::DfrrKernelConfigBuilder;
+pub use config_builder::{
+    BalanceConstraintBuilder, ClusteringConfigBuilder, DfrrConfigBuilder, DfrrKernelConfigBuilder,
+    KernelConfigBuilderError,
+};
 pub use dfrr::batch::{
     SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
     bounded_batch_channel, score_segment_batches,
