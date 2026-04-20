@@ -1,0 +1,17 @@
+error[E0599]: no method named `finish` found for enum `Result<T, E>` in the current scope
+  --> tests/ui/config_typestate_raw_setter_returns_result.rs:19:60
+   |
+19 |     let _ = DfrrLoopConfigBuilder::new().ef_search_raw(64).finish();
+   |             ----------------------------                   ^^^^^^ method not found in `Result<DfrrLoopConfigBuilder, DfrrLoopConfigError>`
+   |             |
+   |             method `finish` is available on `DfrrLoopConfigBuilder`
+   |
+note: the method `finish` exists on the type `DfrrLoopConfigBuilder`
+  --> src/dfrr/search_builder.rs
+   |
+   |     pub const fn finish(self) -> DfrrLoopConfig {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: consider using `Result::expect` to unwrap the `DfrrLoopConfigBuilder` value, panicking if the value is a `Result::Err`
+   |
+19 |     let _ = DfrrLoopConfigBuilder::new().ef_search_raw(64).expect("REASON").finish();
+   |                                                           +++++++++++++++++
