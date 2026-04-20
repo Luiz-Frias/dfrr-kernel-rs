@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-code-dfrr-hnsw"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
