@@ -13,7 +13,9 @@ description = "DFRR/HNSW search kernel for semantic code search"
 default = ["accelerate"]
 accelerate = []
 # Portable SIMD distance kernels via std::simd (nightly — opt-in for A/B vs Accelerate).
-portable_simd = []
+# Also enables hnsw_rs-seeded's `stdsimd` feature, which cascades to anndists'
+# std::simd distance impls used by the HNSW graph build + search paths.
+portable_simd = ["hnsw_rs/stdsimd"]
 loom-tests = []
 onnx = []
 
