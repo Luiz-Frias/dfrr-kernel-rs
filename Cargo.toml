@@ -12,6 +12,8 @@ description = "DFRR/HNSW search kernel for semantic code search"
 [features]
 default = ["accelerate"]
 accelerate = []
+# Portable SIMD distance kernels via std::simd (nightly — opt-in for A/B vs Accelerate).
+portable_simd = []
 loom-tests = []
 onnx = []
 
@@ -49,6 +51,8 @@ missing_panics_doc = "allow"
 semantic-code-shared = "0.4.0"
 semantic-code-vector = "0.4.0"
 memmap2 = "0.9"
+tempfile = "3"
+bytemuck = "1"
 crossbeam-channel = "0.5"
 rayon = "1"
 ordered-float = { version = "4", features = ["serde"] }
@@ -63,7 +67,6 @@ tracing = "0.1"
 
 [dev-dependencies]
 hnsw_rs = "0.3"
-tempfile = "3"
 trybuild = "1.0.98"
 loom = "0.7"
 semantic-code-testkit = "0.4.0"

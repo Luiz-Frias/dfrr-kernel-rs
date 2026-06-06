@@ -12,6 +12,8 @@
 use super::config::PQConfig;
 use super::error::PQError;
 use crate::vectors::VectorStore;
+use rayon::ThreadPoolBuilder;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 /// Default k-means iteration limit.
@@ -63,7 +65,27 @@ impl PQCodebook {
         }
 
         // Extract all training vectors into a contiguous buffer.
-        let mut training_data = vec![0.0_f32; n_vectors * dimension];
+        //
+        // The training buffer can reach ~1.23 GB at N=800K, dim=384 — large
+        // enough to push the process into OS swap on 8 GB hosts. Back it with
+        // an anonymous temp-file mmap so the kernel page cache (not the Rust
+        // heap) manages residency. The backing file is unlinked immediately
+        // by `tempfile::tempfile()`; the kernel reclaims pages on drop.
+        let training_bytes = n_vectors
+            .checked_mul(dimension)
+            .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| PQError::VectorStoreAccess {
+                reason: "training buffer size overflow".to_owned(),
+            })?;
+        let mut training_mmap = crate::mmap::map_tempfile_rw(training_bytes).map_err(|error| {
+            PQError::VectorStoreAccess {
+                reason: format!("mmap training buffer ({training_bytes} bytes): {error}"),
+            }
+        })?;
+        let training_data: &mut [f32] = bytemuck::try_cast_slice_mut(training_mmap.as_mut_slice())
+            .map_err(|error| PQError::VectorStoreAccess {
+                reason: format!("training buffer f32 cast: {error}"),
+            })?;
         let mut scratch = vec![0.0_f32; dimension];
         for i in 0..n_vectors {
             let node = crate::types::NodeId::try_from_usize(i).map_err(|e| {
@@ -97,38 +119,16 @@ impl PQCodebook {
             }
         }
 
-        // Train k-means per sub-vector partition.
+        // Train k-means per sub-vector partition (in parallel via rayon).
+        // Reborrow training_data immutably — rayon closures require Send+Sync.
+        let training_data: &[f32] = training_data;
+        let sub_partitions =
+            train_sub_partitions_parallel(training_data, &config, dimension, n_vectors, seed)?;
+
+        // Serialize partition results into the flat codebook layout.
         let centroid_stride = config.n_centroids * config.sub_dim;
         let mut centroids = vec![0.0_f32; config.n_sub * centroid_stride];
-
-        for sub_idx in 0..config.n_sub {
-            let sub_offset = sub_idx * config.sub_dim;
-            let sub_seed = seed ^ KMEANS_SEED_BASE ^ (sub_idx as u64);
-
-            // Extract sub-vectors for this partition via chunks.
-            let mut sub_vectors = vec![0.0_f32; n_vectors * config.sub_dim];
-            for (vec_row, sub_row) in training_data
-                .chunks_exact(dimension)
-                .zip(sub_vectors.chunks_exact_mut(config.sub_dim))
-            {
-                if let Some(src) = vec_row.get(sub_offset..sub_offset + config.sub_dim) {
-                    sub_row.copy_from_slice(src);
-                }
-            }
-
-            let sub_centroids = kmeans(
-                &sub_vectors,
-                config.sub_dim,
-                config.n_centroids,
-                DEFAULT_KMEANS_MAX_ITERS,
-                sub_seed,
-            )
-            .map_err(|reason| PQError::TrainingFailed {
-                sub_index: sub_idx,
-                reason,
-            })?;
-
-            // Copy trained centroids into the flat codebook layout.
+        for (sub_idx, sub_centroids) in sub_partitions.into_iter().enumerate() {
             if let Some(dst) = centroids
                 .get_mut(sub_idx * centroid_stride..sub_idx * centroid_stride + sub_centroids.len())
             {
@@ -399,7 +399,73 @@ impl PQCodebook {
 // k-means
 // ---------------------------------------------------------------------------
 
+/// Train all `n_sub` k-means partitions in parallel.
+///
+/// Partitions are fully independent (each seeded via
+/// `seed ^ KMEANS_SEED_BASE ^ sub_idx`) so rayon's execution order does not
+/// affect results — `training_is_deterministic` guards this invariant.
+///
+/// Thread-pool size is capped at 6 to reserve headroom on the M2 baseline
+/// (4 performance + 4 efficiency cores) for tokio runtime, ANE Services,
+/// and OS background work. Tune for hosts with different topology.
+fn train_sub_partitions_parallel(
+    training_data: &[f32],
+    config: &PQConfig,
+    dimension: usize,
+    n_vectors: usize,
+    seed: u64,
+) -> Result<Vec<Vec<f32>>, PQError> {
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(6)
+        .build()
+        .map_err(|error| PQError::TrainingFailed {
+            sub_index: 0,
+            reason: format!("rayon pool build: {error}"),
+        })?;
+
+    pool.install(|| {
+        (0..config.n_sub)
+            .into_par_iter()
+            .map(|sub_idx| -> Result<Vec<f32>, PQError> {
+                let sub_offset = sub_idx * config.sub_dim;
+                let sub_seed = seed ^ KMEANS_SEED_BASE ^ (sub_idx as u64);
+
+                // Extract sub-vectors for this partition via strided chunks.
+                let mut sub_vectors = vec![0.0_f32; n_vectors * config.sub_dim];
+                for (vec_row, sub_row) in training_data
+                    .chunks_exact(dimension)
+                    .zip(sub_vectors.chunks_exact_mut(config.sub_dim))
+                {
+                    if let Some(src) = vec_row.get(sub_offset..sub_offset + config.sub_dim) {
+                        sub_row.copy_from_slice(src);
+                    }
+                }
+
+                kmeans(
+                    &sub_vectors,
+                    config.sub_dim,
+                    config.n_centroids,
+                    DEFAULT_KMEANS_MAX_ITERS,
+                    sub_seed,
+                )
+                .map_err(|reason| PQError::TrainingFailed {
+                    sub_index: sub_idx,
+                    reason,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+}
+
 /// Seeded k-means clustering for a flat `[n_vectors][dim]` data buffer.
+///
+/// Uses Elkan's bounded-distance algorithm: per-point upper bound and
+/// per-(point, centroid) lower bound matrix, with center-pair half-distances
+/// driving per-iteration skip decisions. The lower-bound matrix is O(N·K)
+/// — for PQ at N=800K, K=256 this is ~800 MB per partition, backed by an
+/// anonymous temp-file mmap (`crate::mmap::map_tempfile_rw`) so it does not
+/// pressure the Rust heap. All inner distance computations route through
+/// `crate::accelerate::squared_l2` (SIMD- or BLAS-dispatched).
 ///
 /// Returns `k * dim` flat centroid values.
 #[expect(
@@ -422,18 +488,62 @@ fn kmeans(
     let mut centroids = kmeans_pp_init(&data_rows, dim, k, n, seed);
 
     let mut assignments = vec![usize::MAX; n];
+    let mut upper = vec![f32::INFINITY; n];
+    let mut cc_dist_half = vec![0.0_f32; k * k];
+    let mut cc_half_min = vec![0.0_f32; k];
+    let mut prev_centroids = vec![0.0_f32; centroids.len()];
     let mut converged = false;
 
+    // Elkan lower-bound matrix: `lower[i * k + c]` = sqrt'd Euclidean lower
+    // bound on d(x_i, c_c). Sized O(N·K) — disk-backed mmap to keep the
+    // Rust heap light (e.g. 800 MB per partition at N=800K, K=256).
+    let lower_bytes = n
+        .checked_mul(k)
+        .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| "elkan lower-bound matrix size overflow".to_owned())?;
+    let mut lower_mmap = crate::mmap::map_tempfile_rw(lower_bytes)
+        .map_err(|error| format!("elkan lower-bound mmap: {error}"))?;
+    let lower: &mut [f32] = bytemuck::try_cast_slice_mut(lower_mmap.as_mut_slice())
+        .map_err(|error| format!("elkan lower-bound cast: {error}"))?;
+
+    let mut is_first_iter = true;
+
     for _iter in 0..max_iters {
-        // Assign each vector to the nearest centroid.
-        let changed = assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments);
+        let changed = if is_first_iter {
+            // Initial full scan: fill lower-bound matrix + assignments + upper bound.
+            elkan_full_pass(
+                &data_rows,
+                &centroids,
+                dim,
+                k,
+                lower,
+                &mut upper,
+                &mut assignments,
+            )
+        } else {
+            // Bounded reassignment — most points + most centroid pairs skip.
+            elkan_cc_dist_half(&centroids, dim, k, &mut cc_dist_half, &mut cc_half_min);
+            elkan_reassign(
+                &data_rows,
+                &centroids,
+                dim,
+                k,
+                &cc_dist_half,
+                &cc_half_min,
+                &mut assignments,
+                &mut upper,
+                lower,
+            )
+        };
+        is_first_iter = false;
+
         if !changed {
             converged = true;
             break;
         }
 
         // Recompute centroids: accumulate then divide, preserving empty clusters.
-        let prev_centroids = centroids.clone();
+        std::mem::swap(&mut prev_centroids, &mut centroids);
         centroids.fill(0.0);
         let mut counts = vec![0_usize; k];
 
@@ -460,6 +570,18 @@ fn kmeans(
                 centroid_row.copy_from_slice(previous_row);
             }
         }
+
+        // Propagate centroid drift into the upper and lower bounds so the
+        // next iteration's skip conditions remain correct.
+        elkan_update_bounds(
+            &prev_centroids,
+            &centroids,
+            dim,
+            k,
+            &assignments,
+            &mut upper,
+            lower,
+        );
     }
 
     if !converged && !assign_to_nearest_centroids(&data_rows, &centroids, dim, &mut assignments) {
@@ -478,6 +600,215 @@ fn kmeans(
     }
 
     Ok(centroids)
+}
+
+/// Initial full pass: compute `d(x_i, c_c)` for every `(i, c)`, fill the
+/// lower-bound matrix, and assign each point to its nearest centroid.
+///
+/// Returns `true` if any assignment changed (compared to the pre-existing
+/// state of `assignments`, which the caller initializes to `usize::MAX`
+/// so the first call always reports `changed = true`).
+fn elkan_full_pass(
+    data_rows: &[&[f32]],
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    lower: &mut [f32],
+    upper: &mut [f32],
+    assignments: &mut [usize],
+) -> bool {
+    let mut changed = false;
+    for (i, vec_row) in data_rows.iter().enumerate() {
+        let mut best_c = 0_usize;
+        let mut best_d = f32::INFINITY;
+        for (c, centroid_row) in centroids.chunks_exact(dim).enumerate() {
+            let d = crate::accelerate::squared_l2(vec_row, centroid_row).sqrt();
+            if let Some(l_ic) = lower.get_mut(i * k + c) {
+                *l_ic = d;
+            }
+            if d < best_d {
+                best_d = d;
+                best_c = c;
+            }
+        }
+        if let Some(u_i) = upper.get_mut(i) {
+            *u_i = best_d;
+        }
+        if let Some(a_ref) = assignments.get_mut(i)
+            && *a_ref != best_c
+        {
+            *a_ref = best_c;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Fill `cc_dist_half[c1 * k + c2] = d(c_c1, c_c2) / 2` (Euclidean, symmetric)
+/// and `cc_half_min[c] = min_{c' != c} d(c_c, c_c') / 2`.
+///
+/// Both values are HALF the Euclidean distance — Elkan's skip condition
+/// `u[i] <= d(a[i], c) / 2` becomes `u[i] <= cc_dist_half[a[i] * k + c]`
+/// directly, avoiding a multiplication in the per-point inner loop.
+fn elkan_cc_dist_half(
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    cc_dist_half: &mut [f32],
+    cc_half_min: &mut [f32],
+) {
+    let rows: Vec<&[f32]> = centroids.chunks_exact(dim).collect();
+    for c1 in 0..k {
+        if let Some(diag) = cc_dist_half.get_mut(c1 * k + c1) {
+            *diag = 0.0;
+        }
+        for c2 in (c1 + 1)..k {
+            let d_half = match (rows.get(c1), rows.get(c2)) {
+                (Some(r1), Some(r2)) => crate::accelerate::squared_l2(r1, r2).sqrt() * 0.5,
+                _ => 0.0,
+            };
+            if let Some(entry) = cc_dist_half.get_mut(c1 * k + c2) {
+                *entry = d_half;
+            }
+            if let Some(entry) = cc_dist_half.get_mut(c2 * k + c1) {
+                *entry = d_half;
+            }
+        }
+    }
+    for c in 0..k {
+        let mut min_half = f32::INFINITY;
+        for c_other in 0..k {
+            if c == c_other {
+                continue;
+            }
+            let d = cc_dist_half.get(c * k + c_other).copied().unwrap_or(0.0);
+            if d < min_half {
+                min_half = d;
+            }
+        }
+        if let Some(entry) = cc_half_min.get_mut(c) {
+            *entry = min_half;
+        }
+    }
+}
+
+/// Bounded reassignment pass. For each point, attempt to skip via Elkan's
+/// two conditions (`u[i] <= s[a[i]]` then `u[i] <= max(l[i][c], d(a,c)/2)`)
+/// before computing any actual point-to-centroid distance.
+///
+/// Returns `true` iff any assignment changed this pass.
+fn elkan_reassign(
+    data_rows: &[&[f32]],
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    cc_dist_half: &[f32],
+    cc_half_min: &[f32],
+    assignments: &mut [usize],
+    upper: &mut [f32],
+    lower: &mut [f32],
+) -> bool {
+    let mut changed = false;
+    for (i, vec_row) in data_rows.iter().enumerate() {
+        let a = assignments.get(i).copied().unwrap_or(0);
+        let s_a = cc_half_min.get(a).copied().unwrap_or(0.0);
+        let u_i = upper.get(i).copied().unwrap_or(f32::INFINITY);
+        if u_i <= s_a {
+            continue; // point's assignment demonstrably cannot change this iter
+        }
+
+        let mut a_current = a;
+        let mut u_current = u_i;
+        let mut need_tighten = true;
+        for c in 0..k {
+            if c == a_current {
+                continue;
+            }
+            let l_ic = lower.get(i * k + c).copied().unwrap_or(0.0);
+            let cc_half = cc_dist_half.get(a_current * k + c).copied().unwrap_or(0.0);
+            if u_current <= l_ic || u_current <= cc_half {
+                continue; // centroid c provably not closer than current assignment
+            }
+
+            // Tighten upper bound if still loose.
+            if need_tighten {
+                if let Some(c_a) = centroids.get(a_current * dim..(a_current + 1) * dim) {
+                    u_current = crate::accelerate::squared_l2(vec_row, c_a).sqrt();
+                }
+                need_tighten = false;
+                if u_current <= l_ic || u_current <= cc_half {
+                    continue;
+                }
+            }
+
+            // Compute actual distance to c — the work Elkan saves by skipping.
+            let d_ic = match centroids.get(c * dim..(c + 1) * dim) {
+                Some(c_row) => crate::accelerate::squared_l2(vec_row, c_row).sqrt(),
+                None => continue,
+            };
+            if let Some(l_ic_slot) = lower.get_mut(i * k + c) {
+                *l_ic_slot = d_ic;
+            }
+            if d_ic < u_current {
+                a_current = c;
+                u_current = d_ic;
+            }
+        }
+
+        if let Some(u_ref) = upper.get_mut(i) {
+            *u_ref = u_current;
+        }
+        if let Some(a_ref) = assignments.get_mut(i)
+            && *a_ref != a_current
+        {
+            *a_ref = a_current;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// After centroid recomputation, propagate each centroid's movement
+/// (`drift[c] = d(prev_c, new_c)`, Euclidean) into the upper and lower
+/// bounds so the next iteration's skip conditions remain valid.
+///
+/// Triangle inequality: `d(x, c_new) <= d(x, c_old) + drift[c]` ⇒ `u` grows by
+/// at most `drift[a[i]]`; and `d(x, c_new) >= d(x, c_old) - drift[c]` ⇒ `l`
+/// shrinks by at most `drift[c]` (saturating at 0).
+fn elkan_update_bounds(
+    prev_centroids: &[f32],
+    centroids: &[f32],
+    dim: usize,
+    k: usize,
+    assignments: &[usize],
+    upper: &mut [f32],
+    lower: &mut [f32],
+) {
+    let mut drifts = vec![0.0_f32; k];
+    for c in 0..k {
+        let (prev_row, curr_row) = (
+            prev_centroids.get(c * dim..(c + 1) * dim),
+            centroids.get(c * dim..(c + 1) * dim),
+        );
+        if let (Some(prev), Some(curr)) = (prev_row, curr_row)
+            && let Some(d) = drifts.get_mut(c)
+        {
+            *d = crate::accelerate::squared_l2(prev, curr).sqrt();
+        }
+    }
+
+    for (i, &a) in assignments.iter().enumerate() {
+        let drift_a = drifts.get(a).copied().unwrap_or(0.0);
+        if let Some(u_ref) = upper.get_mut(i) {
+            *u_ref += drift_a;
+        }
+        for c in 0..k {
+            let drift_c = drifts.get(c).copied().unwrap_or(0.0);
+            if let Some(l_ref) = lower.get_mut(i * k + c) {
+                *l_ref = (*l_ref - drift_c).max(0.0);
+            }
+        }
+    }
 }
 
 fn assign_to_nearest_centroids(
@@ -604,26 +935,25 @@ fn rng_to_f64(state: u64) -> f64 {
 }
 
 /// Squared L2 distance between two slices.
+///
+/// Delegates to [`crate::accelerate::squared_l2`] which dispatches at compile
+/// time to scalar / Accelerate BLAS / portable SIMD depending on features.
 fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| {
-            let diff = x - y;
-            diff * diff
-        })
-        .fold(0.0_f32, |acc, v| acc + v)
+    crate::accelerate::squared_l2(a, b)
 }
 
 /// Squared L2 distance between a scaled query slice and a centroid slice.
+///
+/// Computes `||s·q - c||²` via the BLAS-friendly identity
+/// `s²·(q·q) + (c·c) - 2·s·(q·c)`, so all three dot products flow through
+/// the same accelerated `dot_f32` path used elsewhere.
 fn squared_l2_scaled(query: &[f32], query_scale: f32, centroid: &[f32]) -> f32 {
-    query
-        .iter()
-        .zip(centroid.iter())
-        .map(|(query_value, centroid_value)| {
-            let diff = query_scale.mul_add(*query_value, -*centroid_value);
-            diff * diff
-        })
-        .fold(0.0_f32, |acc, v| acc + v)
+    let qq = crate::accelerate::sum_squares_f32(query);
+    let cc = crate::accelerate::sum_squares_f32(centroid);
+    let qc = crate::accelerate::dot_f32(query, centroid);
+    let s2 = query_scale * query_scale;
+    let two_s_qc = 2.0 * query_scale * qc;
+    s2.mul_add(qq, cc) - two_s_qc
 }
 
 /// Scale factor that L2-normalizes a query when it is meaningfully non-unit.
