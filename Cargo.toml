@@ -1,6 +1,6 @@
 [package]
 name = "semantic-code-dfrr-hnsw"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.96.0"
 authors = ["Luiz Frias <luizf35@gmail.com>"]
@@ -13,7 +13,9 @@ description = "DFRR/HNSW search kernel for semantic code search"
 default = ["accelerate"]
 accelerate = []
 # Portable SIMD distance kernels via std::simd (nightly — opt-in for A/B vs Accelerate).
-portable_simd = []
+# Also enables hnsw_rs-seeded's `stdsimd` feature, which cascades to anndists'
+# std::simd distance impls used by the HNSW graph build + search paths.
+portable_simd = ["hnsw_rs/stdsimd"]
 loom-tests = []
 onnx = []
 

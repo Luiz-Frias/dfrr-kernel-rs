@@ -20,8 +20,20 @@ mod accelerate;
 /// HNSW insertion/build helpers.
 pub mod build;
 mod build_telemetry;
+/// Typestate builder primitives re-exported from `semantic_code_shared`.
+///
+/// Kernel-internal config builders (see [`config`], [`dfrr`], [`pq`]) share the
+/// canonical sca typestate alphabet: [`Need`] / [`Have`] mark required fields,
+/// [`MaybeField`] carries presence at the type level, and [`Build`] gates
+/// construction on all-required-set state. Re-exporting here avoids every
+/// builder module needing a long import path.
+pub mod builders {
+    pub use semantic_code_shared::{Build, Have, MaybeField, Need};
+}
 /// DFRR kernel configuration types.
 pub mod config;
+/// Typestate builders for kernel-root configuration types.
+pub mod config_builder;
 /// DFRR search kernel modules (rank, frontier, pivots, search loop).
 pub mod dfrr;
 /// Typed errors for graph and snapshot boundaries.
@@ -49,8 +61,12 @@ pub mod vectors;
 
 pub use build::{BuildResult, DEFAULT_LEVEL_SEED, HnswBuilder, build_graph};
 pub use config::{
-    ClusterCount, ClusteringConfig, DfrrConfig, DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig,
-    QueryRankStrategyKind,
+    BalanceConstraint, ClusterCount, ClusteringAlgorithm, ClusteringConfig, DfrrConfig,
+    DfrrVectorRuntimePathKind, EfSearch, PQBoundConfig, QueryRankStrategyKind,
+};
+pub use config_builder::{
+    BalanceConstraintBuilder, ClusteringConfigBuilder, DfrrConfigBuilder, DfrrKernelConfigBuilder,
+    KernelConfigBuilderError, PQBoundConfigBuilder,
 };
 pub use dfrr::batch::{
     SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
@@ -61,7 +77,13 @@ pub use dfrr::clustering::{
     build_clustered_rank_index_with_resolution, build_stride_centroids,
 };
 pub use dfrr::cone::{ConeConfig, ConeGate, ConeMask};
-pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
+pub use dfrr::config_builders::{
+    ClusterRankingConfigBuilder, ConeConfigBuilder, ConeConfigBuilderError, FrontierConfigBuilder,
+    LandmarkConfigBuilder, PivotConfigBuilder,
+};
+pub use dfrr::frontier::{
+    BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality, PullPolicy,
+};
 pub use dfrr::landmarks::{
     LANDMARKS_FILE_NAME, LandmarkConfig, LandmarkIndex, QueryLandmarkDistances,
     cosine_to_angular_threshold,
@@ -73,10 +95,12 @@ pub use dfrr::rank::{
 };
 pub use dfrr::search::{
     Bq1Threshold, Bq1ThresholdMode, C1_ALLOCATION_TRIGGER_PCT, C1_MATERIALIZATION_TRIGGER_PCT,
-    ClusterRankingConfig, ClusterRankingStrategy, DfrrLoopConfig, DfrrSearchMetrics,
-    DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
-    c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
+    CandidateEvalParallelism, ClusterRankingConfig, ClusterRankingStrategy, DfrrLoopConfig,
+    DfrrSearchMetrics, DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
+    PercentileTransportMode, PqScoringMode, c1_borrowing_trigger_passed, dfrr_search,
+    dfrr_search_with_strategy,
 };
+pub use dfrr::search_builder::{DfrrLoopConfigBuilder, DfrrLoopConfigError};
 pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,
@@ -88,6 +112,7 @@ pub use kernel::{DfrrKernel, DfrrKernelConfig};
 pub use mmap::{MmapBytes, MmapGraph};
 pub use pq::codebook::PQCodebook;
 pub use pq::config::{PQConfig, ShadowPQConfig};
+pub use pq::config_builder::{PQConfigBuilder, ShadowPQConfigBuilder};
 pub use pq::error::PQError;
 pub use pq::report::{PQ_REPORT_FILE_NAME, PQDecision, PQReportPersistError, PQTightnessReport};
 pub use pq::shadow::ShadowPQCollector;

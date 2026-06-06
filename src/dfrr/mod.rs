@@ -13,6 +13,9 @@ pub mod batch;
 pub mod clustering;
 /// Cone-based angular pruning for DFRR search (Phase 09 M2).
 pub mod cone;
+/// Typestate builders for DFRR search-pipeline sub-configs
+/// (frontier, pivot, cone, landmark, cluster ranking).
+pub mod config_builders;
 /// Shared cosine-distance helpers.
 pub(crate) mod distance;
 /// Bucketed frontier with rank-percentile bands.
@@ -27,5 +30,7 @@ pub(crate) mod prefetch;
 pub mod rank;
 /// Core DFRR search loop with rank-based frontier.
 pub mod search;
+/// Typestate builder for [`search::DfrrLoopConfig`].
+pub mod search_builder;
 /// PQ upper bound types for frontier ordering (Phase 09).
 pub mod ub;
