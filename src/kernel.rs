@@ -57,7 +57,7 @@ pub(crate) struct DfrrReadyState {
     pub(crate) pq_bound: Option<crate::dfrr::ub::PQBound>,
     /// Landmark index for triangle-inequality lower bounds.
     /// Built at index time from farthest-point sampling.
-    /// `None` when `PQBoundConfig.landmark.enabled` is false or vectors are empty.
+    /// `None` when landmark build config is disabled or vectors are empty.
     pub(crate) landmark_index: Option<crate::dfrr::landmarks::LandmarkIndex>,
 }
 
@@ -743,7 +743,7 @@ impl<'a> DfrrReadyStateCoordinator<'a> {
         binding: &WarmBinding,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
-        let state = Arc::new(build_dfrr_state(index, self.kernel.config, cancellation)?);
+        let state = Arc::new(build_dfrr_state(index, &self.kernel.config, cancellation)?);
         if binding.allow_persist
             && let Some(snapshot_dir) = binding.snapshot_dir.as_deref()
         {
@@ -772,7 +772,7 @@ impl<'a> DfrrReadyStateCoordinator<'a> {
     ) -> Result<Arc<DfrrReadyState>, ErrorEnvelope> {
         let state = Arc::new(build_dfrr_state_from_rows(
             source.exact_rows(),
-            self.kernel.config,
+            &self.kernel.config,
             cancellation,
         )?);
         if binding.allow_persist
@@ -1400,6 +1400,47 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
     map.insert("levelsTraversed".into(), m.levels_traversed as f64);
     map.insert("reSeeds".into(), m.re_seeds as f64);
     map.insert("hammingSkipped".into(), m.hamming_skipped as f64);
+    map.insert("conePruned".into(), m.cone_pruned as f64);
+    map.insert("coneSelectivity".into(), f64::from(m.cone_selectivity));
+    map.insert("landmarkPruned".into(), m.landmark_pruned as f64);
+    map.insert("pqExactLbSkipped".into(), m.pq_exact_lb_skipped as f64);
+    map.insert(
+        "pqExactBucketPruned".into(),
+        m.pq_exact_bucket_pruned as f64,
+    );
+    map.insert("pqDeferredEntries".into(), m.pq_deferred_entries as f64);
+    map.insert(
+        "pqDeferredActivatedPulls".into(),
+        m.pq_deferred_activated_pulls as f64,
+    );
+    map.insert("pqExactLbEligible".into(), m.pq_exact_lb_eligible as f64);
+    map.insert("deferredScores".into(), m.deferred_scores as f64);
+    map.insert(
+        "landmarkBucketPruned".into(),
+        m.landmark_bucket_pruned as f64,
+    );
+    map.insert(
+        "landmarkClusterSelectivity".into(),
+        f64::from(m.landmark_cluster_selectivity),
+    );
+    map.insert(
+        "clusterRoutingPruned".into(),
+        m.cluster_routing_pruned as f64,
+    );
+    map.insert(
+        "clusterRoutingSelectivity".into(),
+        f64::from(m.cluster_routing_selectivity),
+    );
+    map.insert(
+        "globalFilterPassRate".into(),
+        f64::from(m.global_filter_pass_rate),
+    );
+    map.insert("globalWitnessRate".into(), f64::from(m.global_witness_rate));
+    map.insert(
+        "globalRecentWinRate".into(),
+        f64::from(m.global_recent_win_rate),
+    );
+    map.insert("globalAlphaRate".into(), f64::from(m.global_alpha_rate));
     map.insert("hammingConsidered".into(), m.hamming_considered as f64);
     map.insert("hammingKept".into(), m.hamming_kept as f64);
     map.insert(
@@ -1431,7 +1472,7 @@ fn build_extra_metrics(m: &DfrrSearchMetrics) -> BTreeMap<Box<str>, f64> {
 )]
 fn build_dfrr_state(
     index: &VectorIndex,
-    config: DfrrKernelConfig,
+    config: &DfrrKernelConfig,
     cancellation: Option<&CancellationToken>,
 ) -> Result<DfrrReadyState, ErrorEnvelope> {
     let active = index.active_records();
@@ -1455,7 +1496,7 @@ fn build_dfrr_state(
 
 fn build_dfrr_state_from_rows(
     rows: &semantic_code_vector::ExactVectorRows,
-    config: DfrrKernelConfig,
+    config: &DfrrKernelConfig,
     cancellation: Option<&CancellationToken>,
 ) -> Result<DfrrReadyState, ErrorEnvelope> {
     if rows.row_count() == 0 {
@@ -1478,7 +1519,7 @@ fn build_dfrr_state_from_rows(
 fn build_dfrr_state_from_vector_slices(
     vector_slices: &[&[f32]],
     mut node_to_id: Vec<Box<str>>,
-    config: DfrrKernelConfig,
+    config: &DfrrKernelConfig,
     cancellation: Option<&CancellationToken>,
 ) -> Result<DfrrReadyState, ErrorEnvelope> {
     let mut vectors = Float32Vectors::from_f32(vector_slices).map_err(|error| {
@@ -1532,16 +1573,11 @@ fn build_dfrr_state_from_vector_slices(
     // PQ UB construction: gated by pq_bound config + shadow PQ tightness report.
     // Must run BEFORE build_runtime_vectors() which moves `vectors`.
     let (pq_bound, rank_index) =
-        build_pq_bound_if_eligible(&vectors, &config, clustered.rank_index)?;
+        build_pq_bound_if_eligible(&vectors, config, clustered.rank_index)?;
 
-    // Landmark construction: only when PQ overlay is active (landmarks are
-    // used in admit_neighbor_pq_deferred which only runs when pq_active()).
-    // Building landmarks without PQ wastes build time and memory.
-    let landmark_index = if pq_bound.is_some() {
-        build_landmark_index_if_enabled(&vectors, &config)?
-    } else {
-        None
-    };
+    // Landmark construction is independent from PQ activation so searches can
+    // use landmark routing and lower bounds even when PQ is disabled.
+    let landmark_index = build_landmark_index_if_enabled(&vectors, config)?;
 
     let vectors = build_runtime_vectors(config.vector_runtime_path, vectors, &rank_index)?;
     let resolved_vector_runtime_path = vectors.resolved_path();
@@ -1631,8 +1667,14 @@ fn build_pq_bound_if_eligible(
     }
 
     // 3. Consume collector → PQBound (codes MOVED, observation buffer freed).
-    let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-    let pq_bound = crate::dfrr::ub::PQBound::new(codebook, codes, n_vectors).map_err(|error| {
+    let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+    let pq_bound = crate::dfrr::ub::PQBound::new_with_residual_norms(
+        codebook,
+        codes,
+        residual_norms,
+        n_vectors,
+    )
+    .map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_pq_bound_build"),
             format!("PQ bound construction failed: {error}"),
@@ -1652,17 +1694,16 @@ fn build_pq_bound_if_eligible(
     Ok((Some(pq_bound), rank_index))
 }
 
-/// Build a `LandmarkIndex` if the PQ bound config has landmarks enabled.
+/// Build a `LandmarkIndex` if landmark construction is enabled.
 fn build_landmark_index_if_enabled(
     vectors: &Float32Vectors,
     config: &DfrrKernelConfig,
 ) -> Result<Option<crate::dfrr::landmarks::LandmarkIndex>, ErrorEnvelope> {
-    let pq_config = match config.pq_bound {
-        Some(ref c) if c.landmark.enabled => c,
-        _ => return Ok(None),
+    let Some(landmark_config) = config.effective_landmark_config() else {
+        return Ok(None);
     };
 
-    let landmark_index = crate::dfrr::landmarks::LandmarkIndex::build(vectors, pq_config.landmark)
+    let landmark_index = crate::dfrr::landmarks::LandmarkIndex::build(vectors, landmark_config)
         .map_err(|error| {
             ErrorEnvelope::unexpected(
                 ErrorCode::new("vector", "dfrr_landmark_build"),
@@ -1681,7 +1722,7 @@ fn build_landmark_index_if_enabled(
 }
 
 /// Create an empty DFRR state for an empty index.
-fn empty_dfrr_state(config: DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnvelope> {
+fn empty_dfrr_state(config: &DfrrKernelConfig) -> Result<DfrrReadyState, ErrorEnvelope> {
     let default_cluster = ClusterId::new(0).map_err(|error| {
         ErrorEnvelope::invariant(
             ErrorCode::new("vector", "dfrr_rank_build"),
@@ -1923,6 +1964,40 @@ mod tests {
         Ok(index)
     }
 
+    #[test]
+    fn landmarks_build_without_pq_bound_when_top_level_config_is_enabled()
+    -> semantic_code_shared::Result<()> {
+        let vectors = Float32Vectors::from_f32(&[
+            vec![1.0, 0.0],
+            vec![0.0, 1.0],
+            vec![-1.0, 0.0],
+            vec![0.0, -1.0],
+        ])
+        .map_err(|error| {
+            ErrorEnvelope::unexpected(
+                ErrorCode::new("vector", "dfrr_test_landmark_vectors"),
+                format!("failed to build test vectors: {error}"),
+                ErrorClass::NonRetriable,
+            )
+        })?;
+        let config = DfrrKernelConfig {
+            pq_bound: None,
+            landmark: Some(crate::dfrr::landmarks::LandmarkConfig {
+                enabled: true,
+                n_landmarks: 2,
+            }),
+            ..DfrrKernelConfig::default()
+        };
+
+        let landmarks = build_landmark_index_if_enabled(&vectors, &config)?;
+
+        assert!(
+            landmarks.is_some(),
+            "top-level landmark config should build landmarks without PQ"
+        );
+        Ok(())
+    }
+
     fn capture_tracing_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
         let buffer = SharedLogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
@@ -1950,7 +2025,7 @@ mod tests {
     fn search_variant_factory_uses_kernel_defaults_and_override_loop_config()
     -> semantic_code_shared::Result<()> {
         let kernel = DfrrKernel::with_defaults();
-        let state = empty_dfrr_state(DfrrKernelConfig::default())?;
+        let state = empty_dfrr_state(&DfrrKernelConfig::default())?;
         let override_loop = DfrrLoopConfig {
             max_iterations: crate::dfrr::search::MaxIterations::new_unchecked(7),
             ..DfrrLoopConfig::default()
@@ -2001,7 +2076,7 @@ mod tests {
     #[test]
     fn deferred_persist_runtime_cancels_task_before_write() -> semantic_code_shared::Result<()> {
         let runtime = DeferredPersistRuntime::new(1);
-        let state = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        let state = Arc::new(empty_dfrr_state(&DfrrKernelConfig::default())?);
         let snapshot_dir = temp_snapshot_dir("deferred-persist-cancelled");
         std::fs::create_dir_all(&snapshot_dir).map_err(ErrorEnvelope::from)?;
         let identity = DfrrStateIdentity {
@@ -2309,7 +2384,7 @@ mod tests {
     #[test]
     fn promote_restore_to_building_preserves_ready_state() -> semantic_code_shared::Result<()> {
         let entry = ReadyEntry::new();
-        let ready = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        let ready = Arc::new(empty_dfrr_state(&DfrrKernelConfig::default())?);
         {
             let mut state = entry
                 .state
@@ -2339,7 +2414,7 @@ mod tests {
     #[test]
     fn publish_error_state_preserves_ready_state() -> semantic_code_shared::Result<()> {
         let entry = ReadyEntry::new();
-        let ready = Arc::new(empty_dfrr_state(DfrrKernelConfig::default())?);
+        let ready = Arc::new(empty_dfrr_state(&DfrrKernelConfig::default())?);
         {
             let mut state = entry
                 .state

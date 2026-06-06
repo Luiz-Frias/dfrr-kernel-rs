@@ -25,7 +25,7 @@
 //! in-memory distance map.
 
 use crate::build_telemetry::StageTelemetry;
-use crate::dfrr::distance::cosine_distance_from_components;
+use crate::dfrr::distance::cosine_distance_precomputed;
 use crate::errors::RankIndexError;
 use crate::types::NodeId;
 use ordered_float::OrderedFloat;
@@ -202,6 +202,9 @@ pub struct RankIndex {
     /// Optional per-cluster centroid vectors for query routing.
     #[serde(default)]
     centroids: BTreeMap<ClusterId, Vec<f32>>,
+    /// Pre-normalized per-cluster centroid vectors for query-time hot paths.
+    #[serde(skip)]
+    normalized_centroids: BTreeMap<ClusterId, Vec<f32>>,
     /// Reverse map: `NodeId → ClusterId`. Indexed by `node.as_u32() as usize`.
     /// Built at index time from cluster assignments. Enables O(1) cluster lookup
     /// per candidate during search (used by cone angular gate).
@@ -245,7 +248,12 @@ impl<'de> Deserialize<'de> for RankIndex {
         }
 
         // Rebuild transport tables if absent (backward compat with old snapshots).
-        if raw.cluster_transport.len() != raw.clusters.len() {
+        if raw.cluster_transport.len() == raw.clusters.len() {
+            for table in raw.cluster_transport.values_mut() {
+                let resolution = resolution_for_entry_count(table.entries.len());
+                smooth_transport_entries(&mut table.entries, resolution);
+            }
+        } else {
             raw.cluster_transport = build_cluster_transport(
                 &raw.clusters,
                 &raw.global_cdf,
@@ -254,11 +262,13 @@ impl<'de> Deserialize<'de> for RankIndex {
         }
 
         let node_clusters = build_node_cluster_map(&raw.clusters);
+        let normalized_centroids = build_normalized_centroids(&raw.centroids);
         Ok(Self {
             clusters: raw.clusters,
             global_cdf: raw.global_cdf,
             cluster_transport: raw.cluster_transport,
             centroids: raw.centroids,
+            normalized_centroids,
             node_clusters,
         })
     }
@@ -313,6 +323,15 @@ struct QuantileMapEntry {
     cluster_quantile: f32,
     /// Corresponding global quantile in `[0.0, 1.0]`.
     global_quantile: f32,
+    /// Gaussian-smoothed global quantile used for transport-regularized lookup.
+    #[serde(default)]
+    smoothed_global_quantile: f32,
+    /// Signed residual between exact OT and smoothed transport.
+    ///
+    /// Negative values mean the exact OT map is more optimistic (lower/better)
+    /// than the smoothed transport surface at this quantile.
+    #[serde(default)]
+    witness_residual: f32,
 }
 
 /// Pre-computed optimal transport map from cluster-local to global percentile space.
@@ -371,6 +390,68 @@ impl QuantileTransportTable {
         result.clamp(0.0, 1.0)
     }
 
+    /// Normalize a cluster-local rank using the smoothed transport surface.
+    #[must_use]
+    pub fn normalize_smoothed(&self, raw_rank: f32) -> f32 {
+        if self.entries.is_empty() {
+            return raw_rank;
+        }
+        let clamped = raw_rank.clamp(0.0, 1.0);
+        let pos = self
+            .entries
+            .partition_point(|e| e.cluster_quantile < clamped);
+        if pos == 0 {
+            return self
+                .entries
+                .first()
+                .map_or(clamped, |e| e.smoothed_global_quantile);
+        }
+        let Some(hi) = self.entries.get(pos) else {
+            return self
+                .entries
+                .last()
+                .map_or(clamped, |e| e.smoothed_global_quantile);
+        };
+        let Some(lo) = self.entries.get(pos - 1) else {
+            return hi.smoothed_global_quantile;
+        };
+        let span = hi.cluster_quantile - lo.cluster_quantile;
+        if span < f32::EPSILON {
+            return hi.smoothed_global_quantile;
+        }
+        let t = (clamped - lo.cluster_quantile) / span;
+        let result = lo.smoothed_global_quantile
+            + t * (hi.smoothed_global_quantile - lo.smoothed_global_quantile);
+        result.clamp(0.0, 1.0)
+    }
+
+    /// Interpolate the witness residual at a cluster-local rank.
+    #[must_use]
+    pub fn witness_residual(&self, raw_rank: f32) -> f32 {
+        if self.entries.is_empty() {
+            return 0.0;
+        }
+        let clamped = raw_rank.clamp(0.0, 1.0);
+        let pos = self
+            .entries
+            .partition_point(|e| e.cluster_quantile < clamped);
+        if pos == 0 {
+            return self.entries.first().map_or(0.0, |e| e.witness_residual);
+        }
+        let Some(hi) = self.entries.get(pos) else {
+            return self.entries.last().map_or(0.0, |e| e.witness_residual);
+        };
+        let Some(lo) = self.entries.get(pos - 1) else {
+            return hi.witness_residual;
+        };
+        let span = hi.cluster_quantile - lo.cluster_quantile;
+        if span < f32::EPSILON {
+            return hi.witness_residual;
+        }
+        let t = (clamped - lo.cluster_quantile) / span;
+        lo.witness_residual + t * (hi.witness_residual - lo.witness_residual)
+    }
+
     /// Returns `true` if the table has no entries.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -381,6 +462,62 @@ impl QuantileTransportTable {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+const fn smoothing_sigma_for_resolution(resolution: TransportResolution) -> f32 {
+    match resolution {
+        TransportResolution::Fine => 0.015,
+        TransportResolution::Balanced => 0.03,
+        TransportResolution::Coarse => 0.06,
+    }
+}
+
+const fn resolution_for_entry_count(entry_count: usize) -> TransportResolution {
+    match entry_count {
+        201 => TransportResolution::Fine,
+        51 => TransportResolution::Coarse,
+        _ => TransportResolution::Balanced,
+    }
+}
+
+fn smooth_transport_entries(entries: &mut [QuantileMapEntry], resolution: TransportResolution) {
+    if entries.is_empty() {
+        return;
+    }
+    let sigma = smoothing_sigma_for_resolution(resolution);
+    let two_sigma_sq = 2.0 * sigma * sigma;
+
+    let cluster_quantiles = entries
+        .iter()
+        .map(|entry| entry.cluster_quantile)
+        .collect::<Vec<_>>();
+    let raw_quantiles = entries
+        .iter()
+        .map(|entry| entry.global_quantile)
+        .collect::<Vec<_>>();
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        let q_i = entry.cluster_quantile;
+        let mut weighted_sum = 0.0_f32;
+        let mut total_weight = 0.0_f32;
+        for (cluster_quantile, raw) in cluster_quantiles.iter().zip(raw_quantiles.iter()) {
+            let delta = q_i - *cluster_quantile;
+            let weight = (-(delta * delta) / two_sigma_sq).exp();
+            weighted_sum += weight * *raw;
+            total_weight += weight;
+        }
+        let smoothed = if total_weight > f32::EPSILON {
+            weighted_sum / total_weight
+        } else {
+            entry.global_quantile
+        };
+        entry.smoothed_global_quantile = smoothed.clamp(0.0, 1.0);
+        entry.witness_residual = entry.global_quantile - entry.smoothed_global_quantile;
+        // preserve exact endpoints
+        if idx == 0 || idx + 1 == raw_quantiles.len() {
+            entry.smoothed_global_quantile = entry.global_quantile;
+            entry.witness_residual = 0.0;
+        }
     }
 }
 
@@ -488,6 +625,7 @@ impl RankIndex {
 
             self.centroids.insert(centroid.cluster_id, centroid.vector);
         }
+        self.normalized_centroids = build_normalized_centroids(&self.centroids);
 
         Ok(())
     }
@@ -568,8 +706,11 @@ impl RankIndex {
                     found: centroid.len(),
                 });
             }
-
-            let distance = cosine_distance_from_components(query, query_norm_sq, centroid);
+            let normalized = self
+                .normalized_centroids
+                .get(cluster_id)
+                .unwrap_or(centroid);
+            let distance = cosine_distance_precomputed(query, query_norm_sq, normalized, 1.0);
             if !distance.is_finite() {
                 return Err(RankIndexError::InvalidCentroidDistance {
                     cluster_id: *cluster_id,
@@ -756,6 +897,7 @@ impl RankIndex {
             global_cdf,
             cluster_transport,
             centroids: BTreeMap::new(),
+            normalized_centroids: BTreeMap::new(),
             node_clusters,
         };
         let cluster_count = rank_index.cluster_count();
@@ -977,6 +1119,12 @@ impl RankIndex {
         &self.centroids
     }
 
+    /// Borrow the pre-normalized per-cluster centroid map for hot query paths.
+    #[must_use]
+    pub const fn normalized_cluster_centroids(&self) -> &BTreeMap<ClusterId, Vec<f32>> {
+        &self.normalized_centroids
+    }
+
     /// Whether PQ-distance CDFs have been built for at least one cluster.
     #[must_use]
     pub fn has_pq_cdf(&self) -> bool {
@@ -1110,6 +1258,20 @@ impl ClusterCdfHandle<'_> {
             return Some(Vec::new());
         }
 
+        // Use the PQ CDF's own support count as the denominator. `total_nodes`
+        // counts all nodes in the cluster, but `pq_cdf` is built only from nodes
+        // with finite PQ distances (non-finite entries are silently skipped in
+        // `build_pq_cdf`). When any node lacks a finite PQ bound, the CDF's last
+        // cumulative count is strictly less than `total_nodes`, so fractions
+        // computed against `total_nodes` overshoot the CDF range and every
+        // upper-quantile `find` misses, collapsing those boundaries to the same
+        // fallback value (last entry distance). Using the actual CDF support keeps
+        // every target count reachable.
+        let pq_total = pq_cdf.last().map_or(0, |e| e.cumulative_count);
+        if pq_total == 0 {
+            return Some(Vec::new());
+        }
+
         let mut boundaries = Vec::with_capacity(bucket_count.saturating_sub(1));
         for i in 1..bucket_count {
             #[expect(
@@ -1121,9 +1283,9 @@ impl ClusterCdfHandle<'_> {
                 clippy::cast_precision_loss,
                 clippy::cast_sign_loss,
                 clippy::cast_possible_truncation,
-                reason = "total_nodes is small; product fits in usize"
+                reason = "pq_total is small; product fits in usize"
             )]
-            let target_count = (target_fraction * self.dist.total_nodes as f32) as usize;
+            let target_count = (target_fraction * pq_total as f32) as usize;
 
             let boundary = pq_cdf
                 .iter()
@@ -1180,8 +1342,12 @@ impl ClusterCdfHandle<'_> {
     ///
     /// Same binary-search algorithm as [`percentile_rank`](Self::percentile_rank)
     /// but over the parallel PQ-distance distribution built by
-    /// [`RankIndex::build_pq_cdf`]. Falls back to the true-distance CDF if the
-    /// PQ CDF is not available for this cluster.
+    /// [`RankIndex::build_pq_cdf`]. Returns `None` when the PQ CDF is absent
+    /// for this cluster — delegating to the cosine CDF would be a scale
+    /// mismatch (PQ distance lives in squared-L2 space, ~2× cosine for
+    /// L2-normalized vectors), producing systematically inflated percentiles.
+    /// Callers treat `None` as a hard "PQ percentile unavailable" signal
+    /// (surfaced as [`crate::errors::SearchError::InvalidQueryVector`]).
     #[must_use]
     pub fn percentile_rank_pq(&self, pq_distance: f32) -> Option<f32> {
         if !pq_distance.is_finite() {
@@ -1192,10 +1358,7 @@ impl ClusterCdfHandle<'_> {
             Some(pq_cdf) if !pq_cdf.is_empty() => {
                 Some(percentile_rank_from_cdf(pq_cdf, pq_distance))
             },
-            _ => {
-                // Fallback: use true-distance CDF when PQ CDF unavailable.
-                self.percentile_rank(pq_distance)
-            },
+            _ => None,
         }
     }
 
@@ -1262,6 +1425,31 @@ fn build_node_cluster_map(
     }
 
     map
+}
+
+fn build_normalized_centroids(
+    centroids: &BTreeMap<ClusterId, Vec<f32>>,
+) -> BTreeMap<ClusterId, Vec<f32>> {
+    centroids
+        .iter()
+        .map(|(&cluster_id, centroid)| {
+            let mut normalized = centroid.clone();
+            normalize_to_unit(&mut normalized);
+            (cluster_id, normalized)
+        })
+        .collect()
+}
+
+fn normalize_to_unit(v: &mut [f32]) -> bool {
+    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+    if norm_sq <= f32::EPSILON {
+        return false;
+    }
+    let inv_norm = 1.0 / norm_sq.sqrt();
+    for x in v.iter_mut() {
+        *x *= inv_norm;
+    }
+    true
 }
 
 fn build_global_cdf(clusters: &BTreeMap<ClusterId, ClusterDistribution>) -> Vec<CdfEntry> {
@@ -1343,8 +1531,12 @@ fn build_cluster_transport(
             entries.push(QuantileMapEntry {
                 cluster_quantile,
                 global_quantile,
+                smoothed_global_quantile: global_quantile,
+                witness_residual: 0.0,
             });
         }
+
+        smooth_transport_entries(&mut entries, resolution);
 
         tables.insert(*cluster_id, QuantileTransportTable { entries });
     }
@@ -2213,6 +2405,43 @@ mod tests {
     }
 
     #[test]
+    fn normalized_centroids_are_unit_length() {
+        let c0 = ClusterId::new(0).unwrap();
+        let mut index = RankIndex::build(&[
+            ClusterAssignment {
+                node: NodeId::new(0).unwrap(),
+                cluster: c0,
+                distance: 0.1,
+            },
+            ClusterAssignment {
+                node: NodeId::new(1).unwrap(),
+                cluster: c0,
+                distance: 0.2,
+            },
+        ])
+        .unwrap();
+        index
+            .set_cluster_centroids(vec![QueryCentroid {
+                cluster_id: c0,
+                vector: vec![3.0, 4.0],
+            }])
+            .unwrap();
+
+        let norm = index
+            .normalized_cluster_centroids()
+            .get(&c0)
+            .unwrap()
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-6,
+            "normalized centroid norm = {norm}"
+        );
+    }
+
+    #[test]
     fn quantile_inversion_roundtrips_with_strict_lt_rank() {
         // Regression: distance_at_quantile must be the algebraic inverse of
         // percentile_rank_from_cdf (strict-<). The old ceil() formula landed
@@ -2260,5 +2489,77 @@ mod tests {
                 entry.distance
             );
         }
+    }
+
+    // Regression: bug_015 — quantile_boundaries_pq must use the PQ CDF's own
+    // support count, not total_nodes, as its denominator.
+    //
+    // Scenario: a cluster has 6 nodes (total_nodes = 6) but only 4 produce
+    // finite PQ distances. The PQ CDF support is therefore 4. If we compute
+    // target_count against total_nodes = 6, fractions > 4/6 ≈ 0.67 overshoot
+    // the CDF and every `find` misses, collapsing all upper-quantile boundaries
+    // to the last-entry fallback. With the correct denominator (4), the last two
+    // quantile boundaries are resolved properly and are distinct.
+    #[test]
+    fn bug_015_quantile_boundaries_pq_uses_pq_support_not_total_nodes() {
+        use std::collections::BTreeMap;
+
+        // Build a ClusterDistribution directly (private struct, accessible from
+        // this module via `super::*`).
+        let dist = ClusterDistribution {
+            distances: BTreeMap::new(),
+            // 6 total nodes, but only 4 have finite PQ distances.
+            total_nodes: 6,
+            cdf: Vec::new(),
+            // PQ CDF with 4 entries (cumulative counts 1..=4).
+            pq_cdf: Some(vec![
+                CdfEntry {
+                    distance: 0.1,
+                    cumulative_count: 1,
+                },
+                CdfEntry {
+                    distance: 0.3,
+                    cumulative_count: 2,
+                },
+                CdfEntry {
+                    distance: 0.6,
+                    cumulative_count: 3,
+                },
+                CdfEntry {
+                    distance: 0.9,
+                    cumulative_count: 4,
+                },
+            ]),
+        };
+
+        let handle = ClusterCdfHandle { dist: &dist };
+
+        // With 4 buckets the returned boundaries should be at the 25th, 50th,
+        // and 75th percentiles of the PQ support. All three should be distinct.
+        let boundaries = handle
+            .quantile_boundaries_pq(4)
+            .expect("pq_cdf is Some; should return Some(boundaries)");
+
+        assert_eq!(boundaries.len(), 3, "4 buckets → 3 boundaries");
+        assert!(
+            boundaries[0] < boundaries[1],
+            "boundaries[0]={} must be < boundaries[1]={}",
+            boundaries[0],
+            boundaries[1]
+        );
+        assert!(
+            boundaries[1] < boundaries[2],
+            "boundaries[1]={} must be < boundaries[2]={}",
+            boundaries[1],
+            boundaries[2]
+        );
+
+        // Sanity: last boundary must not equal the fallback (0.9) for all three,
+        // which is exactly what the bug produced.
+        let fallback = 0.9_f32;
+        assert!(
+            boundaries[0] < fallback,
+            "bug_015 regression: lower boundaries collapsed to fallback={fallback}"
+        );
     }
 }

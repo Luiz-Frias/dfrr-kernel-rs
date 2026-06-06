@@ -80,6 +80,50 @@ pub enum PullPolicy {
     /// score, then pull from that bucket. Concentrates compute where uncertainty
     /// is highest. Requires PQ UB overlay to be active for meaningful variance.
     EigGuided,
+    /// Statistical gate: score buckets from rank, uncertainty, live mass,
+    /// recent win rate, filter pass rate, and alpha-lane rate.
+    StatisticalGate,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EmaStat {
+    value: f64,
+    initialized: bool,
+}
+
+impl EmaStat {
+    pub(crate) fn update_with_alpha(&mut self, sample: f64, alpha: f64) {
+        let clamped = sample.clamp(0.0, 1.0);
+        let alpha = alpha.clamp(0.0, 1.0);
+        if !self.initialized {
+            self.value = clamped;
+            self.initialized = true;
+            return;
+        }
+        self.value = alpha.mul_add(clamped, (1.0 - alpha) * self.value);
+    }
+
+    #[must_use]
+    pub(crate) const fn value_or(self, default: f64) -> f64 {
+        if self.initialized {
+            self.value
+        } else {
+            default
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+/// Global query-level priors used to damp or trust local bucket gate scores.
+pub struct RoutingGatePriors {
+    /// Confidence in bucket-local productivity signals (`0.0..=1.0`).
+    /// Low confidence falls back toward conservative rank-biased selection.
+    pub confidence: f64,
+    /// Signed recent-win bias for the statistical gate.
+    /// `+1.0` reproduces the original "favor recent winners" behavior,
+    /// `0.0` neutralizes the term, and `-1.0` flips it to favor buckets with
+    /// the weakest recent win history.
+    pub recent_win_bias: f64,
 }
 
 /// Per-bucket statistics for EIG-guided pull selection.
@@ -92,6 +136,14 @@ pub enum PullPolicy {
 pub struct BucketStats {
     /// Minimum PQ UB distance in this bucket.
     pub min_ub: f32,
+    /// Best rank currently observed in this bucket.
+    pub min_rank: f32,
+    /// Best routing-only calibrated percentile observed in this bucket.
+    pub min_routing_rank: f32,
+    /// Best candidate-level landmark lower bound observed in this bucket.
+    pub min_candidate_lower_bound: f32,
+    /// Best candidate-level exact PQ lower bound observed in this bucket.
+    pub min_candidate_pq_lower_bound: f32,
     /// Running sum of UB distances (for mean computation).
     sum_ub: f64,
     /// Running sum of squared UB distances (for variance computation).
@@ -102,11 +154,32 @@ pub struct BucketStats {
     pub total_pulls: u32,
     /// Number of recent pulls that improved `best_true` (hot-region signal).
     pub recent_wins: u32,
+    /// Number of candidates from this bucket that reached a structural/filter check.
+    pub filter_checks: u32,
+    /// Number of structurally checked candidates from this bucket that survived.
+    pub filter_passes: u32,
+    /// Number of BQ1 witness observations associated with this bucket.
+    pub witness_total: u32,
+    /// Number of positive BQ1 witness observations associated with this bucket.
+    pub witness_positive: u32,
+    /// Number of currently live alpha-lane entries in this bucket.
+    pub live_alpha_count: usize,
+    recent_win_rate_ema: EmaStat,
+    filter_pass_rate_ema: EmaStat,
+    witness_rate_ema: EmaStat,
 }
 
 impl BucketStats {
     /// Update running statistics with a new PQ UB distance observation.
-    fn observe(&mut self, ub_distance: f32) {
+    fn observe_entry(
+        &mut self,
+        ub_distance: f32,
+        rank: f32,
+        routing_rank: f32,
+        candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
+        quality: FrontierQuality,
+    ) {
         if !ub_distance.is_finite() {
             return;
         }
@@ -117,14 +190,40 @@ impl BucketStats {
         if ub_distance < self.min_ub || self.push_count == 1 {
             self.min_ub = ub_distance;
         }
+        if rank < self.min_rank || self.push_count == 1 {
+            self.min_rank = rank;
+        }
+        if routing_rank < self.min_routing_rank || self.push_count == 1 {
+            self.min_routing_rank = routing_rank;
+        }
+        if candidate_lower_bound < self.min_candidate_lower_bound || self.push_count == 1 {
+            self.min_candidate_lower_bound = candidate_lower_bound;
+        }
+        if candidate_pq_lower_bound < self.min_candidate_pq_lower_bound || self.push_count == 1 {
+            self.min_candidate_pq_lower_bound = candidate_pq_lower_bound;
+        }
+        if quality == FrontierQuality::Alpha {
+            self.live_alpha_count += 1;
+        }
+    }
+
+    fn note_live_removal(&mut self, quality: FrontierQuality) {
+        if quality == FrontierQuality::Alpha {
+            self.live_alpha_count = self.live_alpha_count.saturating_sub(1);
+        }
     }
 
     /// Reset observation-derived UB statistics while preserving pull history.
     const fn reset_observations(&mut self) {
         self.min_ub = 0.0;
+        self.min_rank = 0.0;
+        self.min_routing_rank = 0.0;
+        self.min_candidate_lower_bound = 0.0;
+        self.min_candidate_pq_lower_bound = 0.0;
         self.sum_ub = 0.0;
         self.sum_sq_ub = 0.0;
         self.push_count = 0;
+        self.live_alpha_count = 0;
     }
 
     /// Variance of observed UB distances: `E[X²] - E[X]²`.
@@ -159,6 +258,95 @@ impl BucketStats {
         let attractiveness = 1.0 / (f64::from(self.min_ub) + EIG_MIN_UB_FLOOR);
         informativeness * attractiveness
     }
+
+    #[must_use]
+    const fn recent_win_rate(&self) -> f64 {
+        self.recent_win_rate_ema.value_or(0.0)
+    }
+
+    #[must_use]
+    const fn filter_pass_rate(&self) -> f64 {
+        self.filter_pass_rate_ema.value_or(1.0)
+    }
+
+    #[must_use]
+    fn alpha_lane_rate(&self, live_count: usize) -> f64 {
+        if live_count == 0 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "push counts are small relative to f64 precision"
+        )]
+        {
+            self.live_alpha_count as f64 / live_count as f64
+        }
+    }
+
+    #[must_use]
+    const fn witness_rate(&self) -> f64 {
+        self.witness_rate_ema.value_or(0.0)
+    }
+
+    fn record_pull(&mut self, improved: bool, alpha: f64) {
+        self.total_pulls += 1;
+        if improved {
+            self.recent_wins += 1;
+        }
+        self.recent_win_rate_ema
+            .update_with_alpha(if improved { 1.0 } else { 0.0 }, alpha);
+    }
+
+    fn record_filter_result(&mut self, passed: bool, alpha: f64) {
+        self.filter_checks += 1;
+        if passed {
+            self.filter_passes += 1;
+        }
+        self.filter_pass_rate_ema
+            .update_with_alpha(if passed { 1.0 } else { 0.0 }, alpha);
+    }
+
+    fn record_witness(&mut self, positive: bool, alpha: f64) {
+        self.witness_total += 1;
+        if positive {
+            self.witness_positive += 1;
+        }
+        self.witness_rate_ema
+            .update_with_alpha(if positive { 1.0 } else { 0.0 }, alpha);
+    }
+
+    #[must_use]
+    fn statistical_gate_score(&self, live_count: usize, priors: RoutingGatePriors) -> f64 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "live_count is small relative to f64 precision"
+        )]
+        let live_mass = live_count as f64;
+        let rank_term = 1.0 / (f64::from(self.min_rank.max(1e-6_f32)));
+        let routing_bonus = 1.0 + (1.0 - f64::from(self.min_routing_rank)).clamp(0.0, 1.0);
+        let variance_term = self.witness_rate().mul_add(0.25, self.variance()) + 1e-6;
+        let recent_win_term = priors
+            .recent_win_bias
+            .clamp(-1.0, 1.0)
+            .mul_add(self.recent_win_rate() - 0.5, 1.0);
+        let filter_term = 0.5 + self.filter_pass_rate();
+        let alpha_term = 0.5 + self.alpha_lane_rate(live_count);
+        let local_signal = rank_term
+            * routing_bonus
+            * variance_term
+            * live_mass
+            * recent_win_term.max(1e-6)
+            * filter_term
+            * alpha_term;
+        let conservative_rank = rank_term * live_mass;
+        priors
+            .confidence
+            .mul_add(local_signal, (1.0 - priors.confidence) * conservative_rank)
+    }
+}
+
+fn rank_quality_confidence(min_rank: f32) -> f64 {
+    1.0 - f64::from(min_rank.clamp(0.0, 1.0))
 }
 
 const fn default_true() -> bool {
@@ -210,6 +398,15 @@ pub struct FrontierEntry {
     pub rank: f32,
     /// Raw distance (preserved for tie-breaking and `best_true` tracking).
     pub raw_distance: f32,
+    /// Routing-only calibrated percentile used for soft bucket scoring.
+    pub routing_rank: f32,
+    /// Candidate-level landmark lower bound in angular distance space.
+    pub candidate_lower_bound: f32,
+    /// Candidate-level exact PQ lower bound in cosine distance space.
+    pub candidate_pq_lower_bound: f32,
+    /// Whether `raw_distance` currently holds deferred PQ distance rather than
+    /// true cosine distance.
+    pub deferred_pq: bool,
     /// Within-bucket quality lane used to prioritize pulls.
     pub quality: FrontierQuality,
 }
@@ -267,6 +464,10 @@ impl FrontierBucket {
 struct FrontierHeapEntry {
     quality: FrontierQuality,
     rank: OrderedFloat<f32>,
+    routing_rank: OrderedFloat<f32>,
+    candidate_lower_bound: OrderedFloat<f32>,
+    candidate_pq_lower_bound: OrderedFloat<f32>,
+    deferred_pq: bool,
     node: NodeId,
     raw_distance: OrderedFloat<f32>,
     generation: u64,
@@ -276,6 +477,10 @@ impl FrontierHeapEntry {
     const fn new(
         node: NodeId,
         rank: f32,
+        routing_rank: f32,
+        candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
+        deferred_pq: bool,
         raw_distance: f32,
         quality: FrontierQuality,
         generation: u64,
@@ -283,6 +488,10 @@ impl FrontierHeapEntry {
         Self {
             quality,
             rank: OrderedFloat(rank),
+            routing_rank: OrderedFloat(routing_rank),
+            candidate_lower_bound: OrderedFloat(candidate_lower_bound),
+            candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
+            deferred_pq,
             node,
             raw_distance: OrderedFloat(raw_distance),
             generation,
@@ -294,6 +503,10 @@ impl FrontierHeapEntry {
             node: self.node,
             rank: self.rank.into_inner(),
             raw_distance: self.raw_distance.into_inner(),
+            routing_rank: self.routing_rank.into_inner(),
+            candidate_lower_bound: self.candidate_lower_bound.into_inner(),
+            candidate_pq_lower_bound: self.candidate_pq_lower_bound.into_inner(),
+            deferred_pq: self.deferred_pq,
             quality: self.quality,
         }
     }
@@ -323,8 +536,14 @@ struct FrontierSlot {
     generation: u64,
     quality: FrontierQuality,
     rank: OrderedFloat<f32>,
+    routing_rank: OrderedFloat<f32>,
+    candidate_lower_bound: OrderedFloat<f32>,
+    candidate_pq_lower_bound: OrderedFloat<f32>,
+    deferred_pq: bool,
     raw_distance: OrderedFloat<f32>,
 }
+
+type SlotSnapshotEntry = (NodeId, FrontierQuality, f32, f32, f32, f32, bool, f32, u64);
 
 /// Bucketed frontier for DFRR search with rank-percentile bands.
 #[derive(Debug)]
@@ -343,9 +562,44 @@ pub struct BucketedFrontier {
     /// When set, `rank_to_bucket` uses `partition_point` binary search
     /// instead of uniform linear mapping.
     boundaries: Option<Vec<f32>>,
+    /// Reused staging buffer for `median_split` live entry extraction.
+    split_scratch: Vec<FrontierHeapEntry>,
+}
+
+/// Entries pulled from one scored frontier bucket during a multibucket step.
+#[derive(Debug, Clone)]
+pub struct BucketPullBatch {
+    /// Source bucket index in the frontier at pull time.
+    pub bucket_idx: usize,
+    /// Entries drained from that bucket for the current expansion step.
+    pub entries: Vec<FrontierEntry>,
 }
 
 impl BucketedFrontier {
+    const fn next_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        generation
+    }
+
+    fn install_live_entry(&mut self, bucket_idx: usize, entry: FrontierHeapEntry) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.push_heap_entry(entry);
+            bucket.live_len += 1;
+            bucket.stats.observe_entry(
+                entry.raw_distance.into_inner(),
+                entry.rank.into_inner(),
+                entry.routing_rank.into_inner(),
+                entry.candidate_lower_bound.into_inner(),
+                entry.candidate_pq_lower_bound.into_inner(),
+                entry.quality,
+            );
+        }
+    }
+
     /// Create a new empty frontier with the given configuration.
     ///
     /// # Errors
@@ -363,6 +617,7 @@ impl BucketedFrontier {
             slots: FxHashMap::default(),
             next_generation: 1,
             boundaries: None,
+            split_scratch: Vec::new(),
         })
     }
 
@@ -386,7 +641,15 @@ impl BucketedFrontier {
     ///
     /// Useful when the rank has already been computed or when testing.
     pub fn push_with_rank(&mut self, node: NodeId, raw_distance: f32, rank: f32) {
-        self.push_with_rank_and_quality(node, raw_distance, rank, FrontierQuality::Unclassified);
+        self.push_with_rank_and_quality(
+            node,
+            raw_distance,
+            rank,
+            rank.clamp(0.0, 1.0),
+            0.0,
+            0.0,
+            FrontierQuality::Unclassified,
+        );
     }
 
     /// Push a candidate with a precomputed rank and quality lane.
@@ -395,6 +658,34 @@ impl BucketedFrontier {
         node: NodeId,
         raw_distance: f32,
         rank: f32,
+        routing_rank: f32,
+        candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
+        quality: FrontierQuality,
+    ) {
+        self.push_with_rank_and_quality_source(
+            node,
+            raw_distance,
+            rank,
+            routing_rank,
+            candidate_lower_bound,
+            candidate_pq_lower_bound,
+            false,
+            quality,
+        );
+    }
+
+    /// Push a candidate with a precomputed rank, quality lane, and explicit
+    /// indication of whether the stored distance is deferred PQ distance.
+    pub fn push_with_rank_and_quality_source(
+        &mut self,
+        node: NodeId,
+        raw_distance: f32,
+        rank: f32,
+        routing_rank: f32,
+        candidate_lower_bound: f32,
+        candidate_pq_lower_bound: f32,
+        deferred_pq: bool,
         quality: FrontierQuality,
     ) {
         use std::collections::hash_map::Entry;
@@ -405,6 +696,7 @@ impl BucketedFrontier {
         }
         let rank_ord = OrderedFloat(rank);
         let distance_ord = OrderedFloat(raw_distance);
+        let generation = self.next_generation();
 
         // Single hash lookup via entry API (replaces two lookups: get + insert).
         match self.slots.entry(node) {
@@ -421,12 +713,7 @@ impl BucketedFrontier {
                 // Decrement old bucket's live count (old heap entry becomes stale).
                 if let Some(bucket) = self.buckets.get_mut(existing.bucket_idx) {
                     bucket.live_len = bucket.live_len.saturating_sub(1);
-                }
-
-                let generation = self.next_generation;
-                self.next_generation = self.next_generation.wrapping_add(1);
-                if self.next_generation == 0 {
-                    self.next_generation = 1;
+                    bucket.stats.note_live_removal(existing.quality);
                 }
 
                 // Update slot in place.
@@ -435,47 +722,55 @@ impl BucketedFrontier {
                     generation,
                     quality,
                     rank: rank_ord,
+                    routing_rank: OrderedFloat(routing_rank),
+                    candidate_lower_bound: OrderedFloat(candidate_lower_bound),
+                    candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
+                    deferred_pq,
                     raw_distance: distance_ord,
                 };
 
-                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-                    bucket.push_heap_entry(FrontierHeapEntry::new(
+                self.install_live_entry(
+                    bucket_idx,
+                    FrontierHeapEntry::new(
                         node,
                         rank,
+                        routing_rank,
+                        candidate_lower_bound,
+                        candidate_pq_lower_bound,
+                        deferred_pq,
                         raw_distance,
                         quality,
                         generation,
-                    ));
-                    bucket.live_len += 1;
-                    bucket.stats.observe(raw_distance);
-                }
+                    ),
+                );
             },
             Entry::Vacant(vac) => {
-                let generation = self.next_generation;
-                self.next_generation = self.next_generation.wrapping_add(1);
-                if self.next_generation == 0 {
-                    self.next_generation = 1;
-                }
-
                 vac.insert(FrontierSlot {
                     bucket_idx,
                     generation,
                     quality,
                     rank: rank_ord,
+                    routing_rank: OrderedFloat(routing_rank),
+                    candidate_lower_bound: OrderedFloat(candidate_lower_bound),
+                    candidate_pq_lower_bound: OrderedFloat(candidate_pq_lower_bound),
+                    deferred_pq,
                     raw_distance: distance_ord,
                 });
 
-                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-                    bucket.push_heap_entry(FrontierHeapEntry::new(
+                self.install_live_entry(
+                    bucket_idx,
+                    FrontierHeapEntry::new(
                         node,
                         rank,
+                        routing_rank,
+                        candidate_lower_bound,
+                        candidate_pq_lower_bound,
+                        deferred_pq,
                         raw_distance,
                         quality,
                         generation,
-                    ));
-                    bucket.live_len += 1;
-                    bucket.stats.observe(raw_distance);
-                }
+                    ),
+                );
             },
         }
     }
@@ -485,6 +780,27 @@ impl BucketedFrontier {
     pub fn record_win(&mut self, bucket_idx: usize) {
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             bucket.stats.recent_wins += 1;
+        }
+    }
+
+    /// Record the outcome of a pull for a source bucket.
+    pub fn record_pull_result(&mut self, bucket_idx: usize, improved: bool, alpha: f64) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.stats.record_pull(improved, alpha);
+        }
+    }
+
+    /// Record whether a source bucket's candidate survived routing/filter checks.
+    pub fn record_filter_result(&mut self, bucket_idx: usize, passed: bool, alpha: f64) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.stats.record_filter_result(passed, alpha);
+        }
+    }
+
+    /// Record a probabilistic witness signal for a source bucket.
+    pub fn record_witness(&mut self, bucket_idx: usize, positive: bool, alpha: f64) {
+        if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+            bucket.stats.record_witness(positive, alpha);
         }
     }
 
@@ -528,6 +844,7 @@ impl BucketedFrontier {
                 let _ = self.slots.remove(&entry.node);
                 if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
                     bucket.live_len = bucket.live_len.saturating_sub(1);
+                    bucket.stats.note_live_removal(entry.quality);
                 }
                 return Some(entry.into_frontier_entry());
             }
@@ -564,6 +881,9 @@ impl BucketedFrontier {
             };
             if self.is_entry_live_for_bucket(bucket_idx, &entry) {
                 let _ = self.slots.remove(&entry.node);
+                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
+                    bucket.stats.note_live_removal(entry.quality);
+                }
             }
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
@@ -598,10 +918,19 @@ impl BucketedFrontier {
 
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             bucket.live_len = 0;
+            bucket.stats.reset_observations();
             bucket.heap.reserve(live_entries.len());
             for entry in live_entries {
                 bucket.push_heap_entry(entry);
                 bucket.live_len += 1;
+                bucket.stats.observe_entry(
+                    entry.raw_distance.into_inner(),
+                    entry.rank.into_inner(),
+                    entry.routing_rank.into_inner(),
+                    entry.candidate_lower_bound.into_inner(),
+                    entry.candidate_pq_lower_bound.into_inner(),
+                    entry.quality,
+                );
             }
         }
     }
@@ -620,31 +949,88 @@ impl BucketedFrontier {
         {
             slot.bucket_idx = bucket_idx;
             slot.quality = entry.quality;
+            slot.routing_rank = entry.routing_rank;
+            slot.candidate_lower_bound = entry.candidate_lower_bound;
+            slot.candidate_pq_lower_bound = entry.candidate_pq_lower_bound;
         }
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             // Update EIG stats for the destination bucket so split-off buckets
             // have accurate variance/min_ub and remain selectable by pull_small_eig.
-            bucket.stats.observe(entry.raw_distance.into_inner());
             bucket.push_heap_entry(entry);
             bucket.live_len += 1;
-            bucket.stats.observe(entry.raw_distance.into_inner());
+            bucket.stats.observe_entry(
+                entry.raw_distance.into_inner(),
+                entry.rank.into_inner(),
+                entry.routing_rank.into_inner(),
+                entry.candidate_lower_bound.into_inner(),
+                entry.candidate_pq_lower_bound.into_inner(),
+                entry.quality,
+            );
         }
     }
 
     /// Pull up to `k` candidates with the globally best rank across all
     /// active buckets.
-    ///
+    // TODO: downgrade visibility to `pub(crate)` once all external tests/
+    // benches migrate to `pull_small_for_policy`. `pull_small` is a legacy
+    // convenience shim kept `pub` only for existing test call sites.
     /// Uses a k-way merge via loser tree to always select the globally
     /// best-ranked candidate regardless of which bucket it resides in.
     /// Returns candidates ordered by rank (best first). If `k` is 0, uses
     /// the configured `pull_size`.
+    ///
+    /// # Policy dispatch
+    ///
+    /// Handles [`PullPolicy::EigGuided`] and [`PullPolicy::RankMerge`] only.
+    /// [`PullPolicy::StatisticalGate`] requires config-threaded
+    /// [`RoutingGatePriors`] and MUST be dispatched via
+    /// [`Self::pull_small_for_policy`] (preferred) or
+    /// [`Self::pull_small_statistical`] / [`Self::pull_small_statistical_bands`]
+    /// directly. Calling this method under `StatisticalGate` would silently
+    /// downgrade to rank-merge, producing phase-mismatched pulls across
+    /// primary/descent/secondary expansion. This method therefore returns
+    /// an empty pull batch under `StatisticalGate` so the failure is observable
+    /// (empty batch triggers loop exit + metric drop rather than silent drift).
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
 
-        // EIG-guided: pick the bucket with highest information gain and pull from it.
-        if self.config.pull_policy == PullPolicy::EigGuided {
-            return self.pull_small_eig(pull_count);
+        match self.config.pull_policy {
+            PullPolicy::EigGuided => self.pull_small_eig(pull_count),
+            PullPolicy::RankMerge => self.pull_small_rank_merge(pull_count),
+            // StatisticalGate requires priors; return empty so callers that
+            // forgot the dispatch see a visible failure (loop exit + zero
+            // pulls in metrics) instead of a silent rank-merge downgrade.
+            PullPolicy::StatisticalGate => Vec::new(),
         }
+    }
+
+    /// Policy-aware pull dispatch. Centralises the match on
+    /// [`PullPolicy`] so all expansion phases (primary, descent, secondary)
+    /// use the same decision logic and priors flow.
+    ///
+    /// Callers MUST supply [`RoutingGatePriors`] derived from
+    /// `GlobalRoutingStats::priors(config)` — the priors are only consulted
+    /// under [`PullPolicy::StatisticalGate`] but are taken unconditionally so
+    /// the type system enforces the invariant.
+    ///
+    /// If `k == 0`, uses the configured `pull_size`.
+    pub fn pull_small_for_policy(
+        &mut self,
+        k: usize,
+        priors: RoutingGatePriors,
+    ) -> Vec<FrontierEntry> {
+        let pull_count = if k == 0 { self.config.pull_size } else { k };
+        match self.config.pull_policy {
+            PullPolicy::EigGuided => self.pull_small_eig(pull_count),
+            PullPolicy::RankMerge => self.pull_small_rank_merge(pull_count),
+            PullPolicy::StatisticalGate => self.pull_small_statistical(pull_count, priors),
+        }
+    }
+
+    /// Pull up to `k` candidates with the globally best rank across all active
+    /// buckets, bypassing policy-specific bucket selection.
+    pub fn pull_small_rank_merge(&mut self, k: usize) -> Vec<FrontierEntry> {
+        let pull_count = if k == 0 { self.config.pull_size } else { k };
 
         // Collect heads from all active (non-complete, non-empty) buckets.
         let mut streams: Vec<(usize, FrontierHeapEntry)> = Vec::new();
@@ -758,16 +1144,136 @@ impl BucketedFrontier {
         for _ in 0..k {
             if let Some(entry) = self.pop_smallest_live(bucket_idx) {
                 pulled.push(entry);
-                // Track pull count for win-rate computation (hot-region, B5).
-                if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
-                    bucket.stats.total_pulls += 1;
-                }
             } else {
                 break;
             }
         }
         self.compact_bucket_if_needed(bucket_idx);
         pulled
+    }
+
+    /// Statistical gate pull: score buckets by current composition plus
+    /// source-productivity priors, then pull only from the best bucket.
+    pub fn pull_small_statistical(
+        &mut self,
+        k: usize,
+        priors: RoutingGatePriors,
+    ) -> Vec<FrontierEntry> {
+        let mut batches = self.pull_small_statistical_bands(k, 1, priors);
+        batches.pop().map_or_else(Vec::new, |batch| batch.entries)
+    }
+
+    /// Statistical gate pull across the top-scoring buckets.
+    ///
+    /// Returns up to `k` entries total, round-robin pulled from the
+    /// `bucket_fanout` highest-scoring active buckets.
+    pub fn pull_small_statistical_bands(
+        &mut self,
+        k: usize,
+        bucket_fanout: usize,
+        priors: RoutingGatePriors,
+    ) -> Vec<BucketPullBatch> {
+        let mut scored_buckets = Vec::new();
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+            let Some(min_rank) = self.peek_smallest_live_rank(idx) else {
+                continue;
+            };
+            let Some(bucket) = self.buckets.get(idx) else {
+                continue;
+            };
+            if bucket.is_empty() {
+                continue;
+            }
+            let score = bucket.stats.statistical_gate_score(
+                bucket.live_len,
+                RoutingGatePriors {
+                    confidence: priors.confidence * rank_quality_confidence(min_rank),
+                    recent_win_bias: priors.recent_win_bias,
+                },
+            );
+            scored_buckets.push((idx, score));
+        }
+
+        scored_buckets.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+
+        let ranked_bucket_indices: Vec<usize> =
+            scored_buckets.into_iter().map(|(idx, _)| idx).collect();
+        if ranked_bucket_indices.is_empty() {
+            return Vec::new();
+        }
+
+        let initial_fanout = bucket_fanout.max(1).min(ranked_bucket_indices.len());
+        let mut batches: Vec<BucketPullBatch> = ranked_bucket_indices
+            .iter()
+            .take(initial_fanout)
+            .copied()
+            .map(|bucket_idx| BucketPullBatch {
+                bucket_idx,
+                entries: Vec::new(),
+            })
+            .collect();
+        let mut active_batch_indices: Vec<usize> = (0..batches.len()).collect();
+        let mut next_ranked_bucket = initial_fanout;
+        let mut compact_candidates: Vec<usize> = ranked_bucket_indices
+            .iter()
+            .take(initial_fanout)
+            .copied()
+            .collect();
+
+        let mut total_pulled = 0_usize;
+        while total_pulled < k && !active_batch_indices.is_empty() {
+            let mut next_active = Vec::new();
+            let mut progressed = false;
+            for batch_idx in active_batch_indices {
+                if total_pulled >= k {
+                    break;
+                }
+                let Some(batch) = batches.get_mut(batch_idx) else {
+                    continue;
+                };
+                if let Some(entry) = self.pop_smallest_live(batch.bucket_idx) {
+                    batch.entries.push(entry);
+                    total_pulled += 1;
+                    progressed = true;
+                    next_active.push(batch_idx);
+                    continue;
+                }
+
+                self.compact_bucket_if_needed(batch.bucket_idx);
+                if let Some(&stolen_bucket_idx) = ranked_bucket_indices.get(next_ranked_bucket) {
+                    next_ranked_bucket = next_ranked_bucket.saturating_add(1);
+                    compact_candidates.push(stolen_bucket_idx);
+                    batches.push(BucketPullBatch {
+                        bucket_idx: stolen_bucket_idx,
+                        entries: Vec::new(),
+                    });
+                    next_active.push(batches.len() - 1);
+                }
+            }
+
+            if !progressed && next_active.is_empty() {
+                break;
+            }
+            active_batch_indices = next_active;
+        }
+
+        compact_candidates.sort_unstable();
+        compact_candidates.dedup();
+        for bucket_idx in compact_candidates {
+            self.compact_bucket_if_needed(bucket_idx);
+        }
+
+        batches.retain(|batch| !batch.entries.is_empty());
+        batches
     }
 
     /// Check if any non-complete bucket exceeds the split threshold.
@@ -786,8 +1292,10 @@ impl BucketedFrontier {
     /// a new bucket is appended.
     pub fn median_split(&mut self) {
         let bucket_count = self.buckets.len();
+        let mut split_scratch = std::mem::take(&mut self.split_scratch);
 
         for idx in 0..bucket_count {
+            split_scratch.clear();
             let is_complete = self.complete.get(idx).copied().unwrap_or(true);
             let too_large = self
                 .buckets
@@ -798,7 +1306,6 @@ impl BucketedFrontier {
                 continue;
             }
 
-            let mut live_entries = Vec::new();
             loop {
                 let popped = self
                     .buckets
@@ -808,7 +1315,7 @@ impl BucketedFrontier {
                     break;
                 };
                 if self.is_entry_live_for_bucket(idx, &entry) {
-                    live_entries.push(entry);
+                    split_scratch.push(entry);
                 }
             }
             if let Some(bucket) = self.buckets.get_mut(idx) {
@@ -816,20 +1323,20 @@ impl BucketedFrontier {
                 bucket.stats.reset_observations();
             }
 
-            if live_entries.len() <= self.config.split_threshold {
-                for entry in live_entries {
+            if split_scratch.len() <= self.config.split_threshold {
+                for &entry in &split_scratch {
                     self.requeue_live_entry(idx, entry);
                 }
                 continue;
             }
 
-            live_entries.sort_by(|left, right| {
+            split_scratch.sort_by(|left, right| {
                 left.rank
                     .cmp(&right.rank)
                     .then_with(|| left.node.cmp(&right.node))
                     .then_with(|| left.raw_distance.cmp(&right.raw_distance))
             });
-            let split_at = live_entries.len() / 2;
+            let split_at = split_scratch.len() / 2;
 
             let mut target_idx = idx + 1;
             while target_idx < self.buckets.len()
@@ -846,20 +1353,22 @@ impl BucketedFrontier {
 
             let target_complete = self.complete.get(target_idx).copied().unwrap_or(true);
             if target_complete {
-                for entry in live_entries {
+                for &entry in &split_scratch {
                     self.requeue_live_entry(idx, entry);
                 }
                 continue;
             }
 
-            let high_entries = live_entries.split_off(split_at);
-            for entry in live_entries {
+            for &entry in split_scratch.iter().take(split_at) {
                 self.requeue_live_entry(idx, entry);
             }
-            for entry in high_entries {
+            for &entry in split_scratch.iter().skip(split_at) {
                 self.requeue_live_entry(target_idx, entry);
             }
         }
+
+        split_scratch.clear();
+        self.split_scratch = split_scratch;
     }
 
     /// Mark a bucket as complete (all candidates in that rank band exhausted).
@@ -921,6 +1430,55 @@ impl BucketedFrontier {
             let should_complete = self
                 .peek_smallest_live_rank(idx)
                 .is_some_and(|rank| rank > best_rank);
+
+            if should_complete {
+                self.mark_complete(idx);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Like [`prune_complete_counted`](Self::prune_complete_counted), but uses
+    /// an exact candidate lower bound in angular-distance space.
+    ///
+    /// Buckets whose minimum candidate lower bound is strictly greater than the
+    /// current angular admission threshold can be marked complete without
+    /// probing any additional candidates from that region.
+    pub fn prune_complete_by_lower_bound_counted(&mut self, angular_threshold: f32) -> usize {
+        let mut pruned = 0;
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+
+            let should_complete = self.buckets.get(idx).is_some_and(|bucket| {
+                bucket.live_len > 0 && bucket.stats.min_candidate_lower_bound > angular_threshold
+            });
+
+            if should_complete {
+                self.mark_complete(idx);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Like [`prune_complete_counted`](Self::prune_complete_counted), but uses
+    /// an exact candidate PQ lower bound in cosine-distance space.
+    pub fn prune_complete_by_pq_lower_bound_counted(&mut self, threshold_distance: f32) -> usize {
+        let mut pruned = 0;
+        for idx in 0..self.buckets.len() {
+            let is_complete = self.complete.get(idx).copied().unwrap_or(true);
+            if is_complete {
+                continue;
+            }
+
+            let should_complete = self.buckets.get(idx).is_some_and(|bucket| {
+                bucket.live_len > 0
+                    && bucket.stats.min_candidate_pq_lower_bound > threshold_distance
+            });
 
             if should_complete {
                 self.mark_complete(idx);
@@ -1039,7 +1597,7 @@ impl BucketedFrontier {
         }
 
         // Collect entries before mutating buckets (avoids borrow conflict).
-        let slot_snapshot: Vec<(NodeId, FrontierQuality, f32, f32, u64)> = self
+        let slot_snapshot: Vec<SlotSnapshotEntry> = self
             .slots
             .iter()
             .map(|(&node, slot)| {
@@ -1047,27 +1605,54 @@ impl BucketedFrontier {
                     node,
                     slot.quality,
                     slot.rank.into_inner(),
+                    slot.routing_rank.into_inner(),
+                    slot.candidate_lower_bound.into_inner(),
+                    slot.candidate_pq_lower_bound.into_inner(),
+                    slot.deferred_pq,
                     slot.raw_distance.into_inner(),
                     slot.generation,
                 )
             })
             .collect();
 
-        for (node, quality, rank, raw_distance, generation) in &slot_snapshot {
+        for (
+            node,
+            quality,
+            rank,
+            routing_rank,
+            candidate_lower_bound,
+            candidate_pq_lower_bound,
+            deferred_pq,
+            raw_distance,
+            generation,
+        ) in &slot_snapshot
+        {
             let new_bucket_idx = self.rank_to_bucket_with_boundaries(*rank);
             if let Some(slot) = self.slots.get_mut(node) {
                 slot.bucket_idx = new_bucket_idx;
+                slot.deferred_pq = *deferred_pq;
             }
             if let Some(bucket) = self.buckets.get_mut(new_bucket_idx) {
                 bucket.push_heap_entry(FrontierHeapEntry::new(
                     *node,
                     *rank,
+                    *routing_rank,
+                    *candidate_lower_bound,
+                    *candidate_pq_lower_bound,
+                    *deferred_pq,
                     *raw_distance,
                     *quality,
                     *generation,
                 ));
                 bucket.live_len += 1;
-                bucket.stats.observe(*raw_distance);
+                bucket.stats.observe_entry(
+                    *raw_distance,
+                    *rank,
+                    *routing_rank,
+                    *candidate_lower_bound,
+                    *candidate_pq_lower_bound,
+                    *quality,
+                );
             }
         }
     }
@@ -1355,8 +1940,24 @@ mod tests {
     fn pull_small_prefers_alpha_inside_the_same_bucket() {
         let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
 
-        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, FrontierQuality::Beta);
-        frontier.push_with_rank_and_quality(make_node(2), 0.25, 0.11, FrontierQuality::Alpha);
+        frontier.push_with_rank_and_quality(
+            make_node(1),
+            0.20,
+            0.10,
+            0.10,
+            0.0,
+            0.0,
+            FrontierQuality::Beta,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(2),
+            0.25,
+            0.11,
+            0.11,
+            0.0,
+            0.0,
+            FrontierQuality::Alpha,
+        );
 
         let pulled = frontier.pull_small(2);
         let nodes: Vec<u32> = pulled.iter().map(|entry| entry.node.as_u32()).collect();
@@ -1373,11 +1974,22 @@ mod tests {
     fn pull_small_prefers_unclassified_before_beta_inside_the_same_bucket() {
         let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
 
-        frontier.push_with_rank_and_quality(make_node(1), 0.20, 0.10, FrontierQuality::Beta);
+        frontier.push_with_rank_and_quality(
+            make_node(1),
+            0.20,
+            0.10,
+            0.10,
+            0.0,
+            0.0,
+            FrontierQuality::Beta,
+        );
         frontier.push_with_rank_and_quality(
             make_node(2),
             0.25,
             0.11,
+            0.11,
+            0.0,
+            0.0,
             FrontierQuality::Unclassified,
         );
 
@@ -1501,6 +2113,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compact_bucket_rebuilds_stats_without_stale_entries() {
+        let config = FrontierConfig {
+            bucket_count: 1,
+            pull_size: 1,
+            split_threshold: 128,
+            ..FrontierConfig::default()
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+        let node = make_node(0);
+
+        frontier.push_with_rank_and_quality(
+            node,
+            1.0,
+            0.99,
+            0.99,
+            0.0,
+            0.0,
+            FrontierQuality::Unclassified,
+        );
+
+        let mut final_rank = 0.99_f32;
+        for i in 0..70_u32 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test iteration values are small enough for f32 precision"
+            )]
+            {
+                final_rank = 0.98 - i as f32 * 0.001;
+            }
+            frontier.push_with_rank_and_quality(
+                node,
+                1.0,
+                final_rank,
+                final_rank,
+                0.9,
+                0.9,
+                FrontierQuality::Unclassified,
+            );
+        }
+
+        assert_eq!(frontier.buckets[0].live_len, 1);
+        assert!(frontier.buckets[0].stale_len() >= 64);
+        assert_eq!(frontier.buckets[0].stats.min_candidate_lower_bound, 0.0);
+
+        frontier.compact_bucket_if_needed(0);
+
+        let stats = frontier.buckets[0].stats;
+        assert_eq!(frontier.buckets[0].live_len, 1);
+        assert_eq!(stats.push_count, 1);
+        assert!((stats.min_rank - final_rank).abs() < 1e-6);
+        assert!((stats.min_candidate_lower_bound - 0.9).abs() < 1e-6);
+        assert!((stats.min_candidate_pq_lower_bound - 0.9).abs() < 1e-6);
+    }
+
     // P05.M2.12 — cross-cluster candidates sorted correctly by rank
     #[test]
     fn p05_m2_12_cross_cluster_sorted_by_rank() {
@@ -1554,6 +2221,220 @@ mod tests {
         assert_eq!(pulled.len(), 1);
         assert_eq!(frontier.len(), 0);
         assert!(frontier.is_empty());
+    }
+
+    #[test]
+    fn statistical_gate_prefers_productive_bucket() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 2,
+            pull_size: 1,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        frontier.push_with_rank_and_quality(
+            make_node(1),
+            0.1,
+            0.6,
+            0.1,
+            0.0,
+            0.0,
+            FrontierQuality::Alpha,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(2),
+            0.9,
+            0.7,
+            0.7,
+            0.0,
+            0.0,
+            FrontierQuality::Alpha,
+        );
+
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+
+        frontier.record_filter_result(0, false, 0.25);
+        frontier.record_witness(0, false, 0.25);
+        frontier.record_pull_result(0, false, 0.25);
+
+        let pulled = frontier.pull_small_statistical(
+            1,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: 1.0,
+            },
+        );
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].node, make_node(1));
+    }
+
+    #[test]
+    fn statistical_gate_bands_pull_top_two_buckets_round_robin() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 3,
+            pull_size: 2,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        frontier.push_with_rank(make_node(1), 0.5, 0.5);
+        frontier.push_with_rank(make_node(2), 0.9, 0.9);
+
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+
+        frontier.record_filter_result(0, true, 0.25);
+        frontier.record_witness(0, false, 0.25);
+        frontier.record_pull_result(0, false, 0.25);
+
+        frontier.record_filter_result(2, false, 0.25);
+        frontier.record_witness(2, false, 0.25);
+        frontier.record_pull_result(2, false, 0.25);
+
+        let batches = frontier.pull_small_statistical_bands(
+            2,
+            2,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: 1.0,
+            },
+        );
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].bucket_idx, 1);
+        assert_eq!(batches[1].bucket_idx, 0);
+        assert_eq!(batches[0].entries.len(), 1);
+        assert_eq!(batches[1].entries.len(), 1);
+        assert_eq!(batches[0].entries[0].node, make_node(1));
+        assert_eq!(batches[1].entries[0].node, make_node(0));
+    }
+
+    #[test]
+    fn statistical_gate_bands_steal_next_ranked_bucket_when_budget_remains() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 3,
+            pull_size: 3,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+        frontier.push_with_rank(make_node(1), 0.5, 0.5);
+        frontier.push_with_rank(make_node(2), 0.9, 0.9);
+
+        frontier.record_filter_result(1, true, 0.25);
+        frontier.record_witness(1, true, 0.35);
+        frontier.record_pull_result(1, true, 0.35);
+
+        frontier.record_filter_result(0, true, 0.25);
+        frontier.record_pull_result(0, false, 0.25);
+
+        frontier.record_filter_result(2, true, 0.25);
+        frontier.record_pull_result(2, false, 0.25);
+
+        let batches = frontier.pull_small_statistical_bands(
+            3,
+            2,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: 1.0,
+            },
+        );
+        let pulled: Vec<u32> = batches
+            .iter()
+            .flat_map(|batch| batch.entries.iter().map(|entry| entry.node.as_u32()))
+            .collect();
+        let bucket_ids: Vec<usize> = batches.iter().map(|batch| batch.bucket_idx).collect();
+
+        assert_eq!(pulled, vec![1, 0, 2]);
+        assert_eq!(bucket_ids, vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn statistical_gate_recent_win_bias_can_flip_bucket_score() {
+        let mut favored = BucketStats::default();
+        favored.observe_entry(0.3, 0.3, 0.3, 0.0, 0.0, FrontierQuality::Unclassified);
+        favored.record_pull(true, 0.35);
+
+        let mut stale = BucketStats::default();
+        stale.observe_entry(0.3, 0.3, 0.3, 0.0, 0.0, FrontierQuality::Unclassified);
+        stale.record_pull(false, 0.25);
+
+        let favored_recent = favored.statistical_gate_score(
+            1,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: 1.0,
+            },
+        );
+        let stale_recent = stale.statistical_gate_score(
+            1,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: 1.0,
+            },
+        );
+        assert!(favored_recent > stale_recent);
+
+        let favored_stale = favored.statistical_gate_score(
+            1,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: -1.0,
+            },
+        );
+        let stale_stale = stale.statistical_gate_score(
+            1,
+            RoutingGatePriors {
+                confidence: 1.0,
+                recent_win_bias: -1.0,
+            },
+        );
+        assert!(stale_stale > favored_stale);
+    }
+
+    #[test]
+    fn rank_quality_confidence_decreases_as_rank_worsens() {
+        let best = rank_quality_confidence(0.0);
+        let middle = rank_quality_confidence(0.5);
+        let worst = rank_quality_confidence(1.0);
+        let beyond = rank_quality_confidence(1.5);
+
+        assert!(best > middle);
+        assert!(middle > worst);
+        assert_eq!(worst, 0.0);
+        assert_eq!(beyond, 0.0);
+    }
+
+    #[test]
+    fn ema_stat_reacts_more_with_higher_alpha() {
+        let mut slow = EmaStat::default();
+        let mut fast = EmaStat::default();
+
+        slow.update_with_alpha(0.0, 0.1);
+        fast.update_with_alpha(0.0, 0.1);
+
+        slow.update_with_alpha(1.0, 0.1);
+        fast.update_with_alpha(1.0, 0.5);
+
+        assert!(
+            fast.value_or(0.0) > slow.value_or(0.0),
+            "higher alpha should react more strongly to new evidence"
+        );
     }
 
     // P05.M2.06 — accessors
@@ -1720,6 +2601,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prune_complete_by_lower_bound_marks_high_bound_buckets() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank_and_quality(
+            make_node(0),
+            0.1,
+            0.05,
+            0.05,
+            0.10,
+            0.0,
+            FrontierQuality::Unclassified,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(1),
+            0.5,
+            0.50,
+            0.50,
+            0.80,
+            0.0,
+            FrontierQuality::Unclassified,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(2),
+            0.9,
+            0.95,
+            0.95,
+            1.10,
+            0.0,
+            FrontierQuality::Unclassified,
+        );
+
+        let pruned = frontier.prune_complete_by_lower_bound_counted(0.80);
+
+        assert_eq!(pruned, 1);
+        assert!(!frontier.is_bucket_complete(0));
+        assert!(!frontier.is_bucket_complete(4));
+        assert!(frontier.is_bucket_complete(7));
+    }
+
+    #[test]
+    fn prune_complete_by_pq_lower_bound_marks_high_bound_buckets() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig::default()).unwrap();
+
+        frontier.push_with_rank_and_quality(
+            make_node(0),
+            0.1,
+            0.05,
+            0.05,
+            0.10,
+            0.10,
+            FrontierQuality::Unclassified,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(1),
+            0.5,
+            0.50,
+            0.50,
+            0.80,
+            0.80,
+            FrontierQuality::Unclassified,
+        );
+        frontier.push_with_rank_and_quality(
+            make_node(2),
+            0.9,
+            0.95,
+            0.95,
+            0.20,
+            1.10,
+            FrontierQuality::Unclassified,
+        );
+
+        let pruned = frontier.prune_complete_by_pq_lower_bound_counted(0.80);
+
+        assert_eq!(pruned, 1);
+        assert!(!frontier.is_bucket_complete(0));
+        assert!(!frontier.is_bucket_complete(4));
+        assert!(frontier.is_bucket_complete(7));
+    }
+
     // Empty frontier behavior
     #[test]
     fn empty_frontier_pull_returns_empty() {
@@ -1841,6 +2802,10 @@ mod tests {
         FrontierHeapEntry::new(
             make_node(node_id),
             rank,
+            rank,
+            0.0,
+            0.0,
+            false,
             rank,
             FrontierQuality::Unclassified,
             1,

@@ -6,6 +6,20 @@
 - Default altitude is structural, not task-level — match it without correction
 - Co-design > implement-and-defend — the best decisions are made together in real-time
 
+## Quality Gate Workflow
+
+Run this sequence locally before every commit. It mirrors the pre-commit hook stages in `.pre-commit-config.yaml`, so a clean local pass means the commit lands first-shot with no hook churn:
+
+```bash
+cargo fmt --all                 # format (no lock contention)
+prek run cargo-clippy -a        # denies warnings + unwrap/expect/panic/allow_attributes
+prek run cargo-nextest-unit -a  # workspace --lib --all-features
+```
+
+Hook IDs (`cargo-fmt`, `cargo-clippy`, `cargo-nextest-unit`) are defined in `.pre-commit-config.yaml`. Do not modify that file without explicit approval — gates are guardrails for all.
+
+Pre-push adds `cargo-nextest-all`, `cargo-test-doc`, `cargo-deny-check`, `cargo-audit`, `cargo-machete`, `cargo-trybuild`, `cargo-miri`, `cargo-loom`, `cargo-bench`.
+
 This file provides guidance to Claude Code when working with code in this repository.
 
 ## Project Overview
