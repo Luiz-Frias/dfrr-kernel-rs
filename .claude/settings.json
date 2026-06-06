@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rscope:*)",
+      "Bash(mkdir:*)",
+      "Bash(otool:*)",
+      "Bash(nm:*)",
+      "Bash(file:*)",
+      "Bash(du:*)",
+      "Bash(stat:*)",
+      "Bash(rg:*)",
+      "Bash(wc:*)",
+      "Bash(awk:*)",
+      "Bash(sort:*)",
+      "Bash(uniq:*)",
+      "Bash(head:*)",
+      "Bash(tail:*)"
+    ]
+  }
+}
