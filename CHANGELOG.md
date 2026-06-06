@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-04-19
+
+### Added
+- Typestate builder-in-builder pattern for the kernel's public config family
+  (mirrors the canonical sca `VectorSearchRequestBuilder` shape at
+  `crates/ports/src/vectordb_requests.rs:400-505`):
+  - `DfrrLoopConfigBuilder` (23 fields) with dual newtype/raw setters
+    (`ef_search` / `ef_search_raw`, `max_iterations` / `max_iterations_raw`,
+    `bq1_threshold` / `bq1_threshold_raw`) — typed variants are infallible,
+    `_raw` variants surface `DfrrLoopConfigError` on invalid input.
+  - `DfrrKernelConfigBuilder` (7 fields) — kernel-root builder.
+  - `DfrrConfigBuilder` (4 fields) — runs `DfrrConfig::validate` at finish.
+  - `ClusteringConfigBuilder` (4 fields) with `balance_constraint_from_builder`
+    for nested-builder ergonomics; `cluster_count_raw(usize)` validated setter.
+  - `BalanceConstraintBuilder` (1 field, pattern consistency).
+  - `FrontierConfigBuilder`, `PivotConfigBuilder`, `ConeConfigBuilder`,
+    `LandmarkConfigBuilder`, `ClusterRankingConfigBuilder` — search-pipeline
+    sub-configs.
+  - `PQConfigBuilder` with `finish_for_dimension(dim)` wrapping
+    `PQConfig::validate`, `ShadowPQConfigBuilder` with `codebook_from_builder`,
+    `PQBoundConfigBuilder` with fallible `Build` gating
+    `safety_margin > 0 && finite`.
+- `crate::builders` submodule re-exporting
+  `semantic_code_shared::{Need, Have, MaybeField, Build}` as the shared
+  typestate alphabet.
+- New sibling kernel method
+  `DfrrKernel::search_with_loop_config_ref(&self, …, &DfrrLoopConfig)` for
+  in-process callers that own a built config; avoids the JSON serde
+  round-trip on the existing `search_with_config_override` path.
+- UI tests under `tests/ui/config_typestate_*` + `tests/config_typestate_trybuild.rs`
+  documenting the builder contract (all-setters-reach-`Build`, raw setters
+  return `Result`).
+- Crate-root re-exports of previously internal DFRR knobs:
+  `PercentileTransportMode`, `PqScoringMode`, `CandidateEvalParallelism`,
+  `BalanceConstraint`, `ClusteringAlgorithm`.
+
+### Changed
+- All existing config types keep public struct fields + `Default`; builders
+  are purely additive. Factory methods (`PQConfig::for_dimension*`,
+  `ShadowPQConfig::for_dimension`) are preserved as the canonical
+  dimension-derived entry points.
+- `semantic-code-shared` dependency usage deepens from errors-only to
+  errors + typestate primitives.
+
 ## [0.10.0] - 2026-04-10
 
 ### Added

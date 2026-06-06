@@ -851,6 +851,27 @@ impl DfrrKernel {
         build_vector_search_output(&state, &result, elapsed)
     }
 
+    /// In-process sibling of [`search_with_loop_config`] accepting `&DfrrLoopConfig`.
+    ///
+    /// Useful for callers who already own a built config (e.g., via
+    /// [`crate::DfrrLoopConfigBuilder`]) and want to reuse it across many
+    /// queries without repeated clone/move cycles. Identical search semantics
+    /// to [`search_with_loop_config`]; `DfrrLoopConfig` is `Copy`, so the
+    /// implementation simply dereferences the borrow.
+    ///
+    /// The JSON-string entry point [`search_with_config_override`] remains the
+    /// cross-process protocol path; this method is the in-process twin that
+    /// skips the serde round-trip.
+    pub fn search_with_loop_config_ref(
+        &self,
+        index: &VectorIndex,
+        query: &[f32],
+        limit: usize,
+        loop_config: &DfrrLoopConfig,
+    ) -> semantic_code_shared::Result<VectorSearchOutput> {
+        self.search_with_loop_config(index, query, limit, *loop_config)
+    }
+
     /// Ensure the DFRR state is ready for search without triggering a build.
     ///
     /// Search requires an explicit warm binding. If the kernel has not already
