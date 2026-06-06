@@ -20,6 +20,16 @@ mod accelerate;
 /// HNSW insertion/build helpers.
 pub mod build;
 mod build_telemetry;
+/// Typestate builder primitives re-exported from `semantic_code_shared`.
+///
+/// Kernel-internal config builders (see [`config`], [`dfrr`], [`pq`]) share the
+/// canonical sca typestate alphabet: [`Need`] / [`Have`] mark required fields,
+/// [`MaybeField`] carries presence at the type level, and [`Build`] gates
+/// construction on all-required-set state. Re-exporting here avoids every
+/// builder module needing a long import path.
+pub mod builders {
+    pub use semantic_code_shared::{Build, Have, MaybeField, Need};
+}
 /// DFRR kernel configuration types.
 pub mod config;
 /// DFRR search kernel modules (rank, frontier, pivots, search loop).
@@ -77,6 +87,7 @@ pub use dfrr::search::{
     DfrrSearchResult, FrontierRankSurface, LandmarkUsePolicy, MaxIterations,
     c1_borrowing_trigger_passed, dfrr_search, dfrr_search_with_strategy,
 };
+pub use dfrr::search_builder::{DfrrLoopConfigBuilder, DfrrLoopConfigError};
 pub use dfrr::ub::{PQBound, PQDistanceTable, UpperBound};
 pub use errors::{
     BuildError, ClusteringError, DfrrConfigError, FrontierError, GraphError, IndexStateError,
