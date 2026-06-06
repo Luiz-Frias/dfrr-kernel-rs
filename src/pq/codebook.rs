@@ -624,26 +624,25 @@ fn rng_to_f64(state: u64) -> f64 {
 }
 
 /// Squared L2 distance between two slices.
+///
+/// Delegates to [`crate::accelerate::squared_l2`] which dispatches at compile
+/// time to scalar / Accelerate BLAS / portable SIMD depending on features.
 fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| {
-            let diff = x - y;
-            diff * diff
-        })
-        .fold(0.0_f32, |acc, v| acc + v)
+    crate::accelerate::squared_l2(a, b)
 }
 
 /// Squared L2 distance between a scaled query slice and a centroid slice.
+///
+/// Computes `||s·q - c||²` via the BLAS-friendly identity
+/// `s²·(q·q) + (c·c) - 2·s·(q·c)`, so all three dot products flow through
+/// the same accelerated `dot_f32` path used elsewhere.
 fn squared_l2_scaled(query: &[f32], query_scale: f32, centroid: &[f32]) -> f32 {
-    query
-        .iter()
-        .zip(centroid.iter())
-        .map(|(query_value, centroid_value)| {
-            let diff = query_scale.mul_add(*query_value, -*centroid_value);
-            diff * diff
-        })
-        .fold(0.0_f32, |acc, v| acc + v)
+    let qq = crate::accelerate::sum_squares_f32(query);
+    let cc = crate::accelerate::sum_squares_f32(centroid);
+    let qc = crate::accelerate::dot_f32(query, centroid);
+    let s2 = query_scale * query_scale;
+    let two_s_qc = 2.0 * query_scale * qc;
+    s2.mul_add(qq, cc) - two_s_qc
 }
 
 /// Scale factor that L2-normalizes a query when it is meaningfully non-unit.

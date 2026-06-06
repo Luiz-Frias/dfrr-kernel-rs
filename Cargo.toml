@@ -12,6 +12,8 @@ description = "DFRR/HNSW search kernel for semantic code search"
 [features]
 default = ["accelerate"]
 accelerate = []
+# Portable SIMD distance kernels via std::simd (nightly — opt-in for A/B vs Accelerate).
+portable_simd = []
 loom-tests = []
 onnx = []
 
