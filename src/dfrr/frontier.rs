@@ -345,6 +345,10 @@ impl BucketStats {
     }
 }
 
+fn rank_quality_confidence(min_rank: f32) -> f64 {
+    1.0 - f64::from(min_rank.clamp(0.0, 1.0))
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -914,7 +918,7 @@ impl BucketedFrontier {
 
         if let Some(bucket) = self.buckets.get_mut(bucket_idx) {
             bucket.live_len = 0;
-            bucket.stats.live_alpha_count = 0;
+            bucket.stats.reset_observations();
             bucket.heap.reserve(live_entries.len());
             for entry in live_entries {
                 bucket.push_heap_entry(entry);
@@ -967,29 +971,60 @@ impl BucketedFrontier {
 
     /// Pull up to `k` candidates with the globally best rank across all
     /// active buckets.
-    ///
+    // TODO: downgrade visibility to `pub(crate)` once all external tests/
+    // benches migrate to `pull_small_for_policy`. `pull_small` is a legacy
+    // convenience shim kept `pub` only for existing test call sites.
     /// Uses a k-way merge via loser tree to always select the globally
     /// best-ranked candidate regardless of which bucket it resides in.
     /// Returns candidates ordered by rank (best first). If `k` is 0, uses
     /// the configured `pull_size`.
+    ///
+    /// # Policy dispatch
+    ///
+    /// Handles [`PullPolicy::EigGuided`] and [`PullPolicy::RankMerge`] only.
+    /// [`PullPolicy::StatisticalGate`] requires config-threaded
+    /// [`RoutingGatePriors`] and MUST be dispatched via
+    /// [`Self::pull_small_for_policy`] (preferred) or
+    /// [`Self::pull_small_statistical`] / [`Self::pull_small_statistical_bands`]
+    /// directly. Calling this method under `StatisticalGate` would silently
+    /// downgrade to rank-merge, producing phase-mismatched pulls across
+    /// primary/descent/secondary expansion. This method therefore returns
+    /// an empty pull batch under `StatisticalGate` so the failure is observable
+    /// (empty batch triggers loop exit + metric drop rather than silent drift).
     pub fn pull_small(&mut self, k: usize) -> Vec<FrontierEntry> {
         let pull_count = if k == 0 { self.config.pull_size } else { k };
 
-        // EIG-guided: pick the bucket with highest information gain and pull from it.
-        if self.config.pull_policy == PullPolicy::EigGuided {
-            return self.pull_small_eig(pull_count);
+        match self.config.pull_policy {
+            PullPolicy::EigGuided => self.pull_small_eig(pull_count),
+            PullPolicy::RankMerge => self.pull_small_rank_merge(pull_count),
+            // StatisticalGate requires priors; return empty so callers that
+            // forgot the dispatch see a visible failure (loop exit + zero
+            // pulls in metrics) instead of a silent rank-merge downgrade.
+            PullPolicy::StatisticalGate => Vec::new(),
         }
-        if self.config.pull_policy == PullPolicy::StatisticalGate {
-            return self.pull_small_statistical(
-                pull_count,
-                RoutingGatePriors {
-                    confidence: 0.5,
-                    recent_win_bias: 1.0,
-                },
-            );
-        }
+    }
 
-        self.pull_small_rank_merge(pull_count)
+    /// Policy-aware pull dispatch. Centralises the match on
+    /// [`PullPolicy`] so all expansion phases (primary, descent, secondary)
+    /// use the same decision logic and priors flow.
+    ///
+    /// Callers MUST supply [`RoutingGatePriors`] derived from
+    /// `GlobalRoutingStats::priors(config)` — the priors are only consulted
+    /// under [`PullPolicy::StatisticalGate`] but are taken unconditionally so
+    /// the type system enforces the invariant.
+    ///
+    /// If `k == 0`, uses the configured `pull_size`.
+    pub fn pull_small_for_policy(
+        &mut self,
+        k: usize,
+        priors: RoutingGatePriors,
+    ) -> Vec<FrontierEntry> {
+        let pull_count = if k == 0 { self.config.pull_size } else { k };
+        match self.config.pull_policy {
+            PullPolicy::EigGuided => self.pull_small_eig(pull_count),
+            PullPolicy::RankMerge => self.pull_small_rank_merge(pull_count),
+            PullPolicy::StatisticalGate => self.pull_small_statistical(pull_count, priors),
+        }
     }
 
     /// Pull up to `k` candidates with the globally best rank across all active
@@ -1156,8 +1191,7 @@ impl BucketedFrontier {
             let score = bucket.stats.statistical_gate_score(
                 bucket.live_len,
                 RoutingGatePriors {
-                    confidence: priors.confidence
-                        * (1.0 / f64::from(min_rank.max(1e-6_f32))).min(1.0),
+                    confidence: priors.confidence * rank_quality_confidence(min_rank),
                     recent_win_bias: priors.recent_win_bias,
                 },
             );
@@ -2079,6 +2113,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compact_bucket_rebuilds_stats_without_stale_entries() {
+        let config = FrontierConfig {
+            bucket_count: 1,
+            pull_size: 1,
+            split_threshold: 128,
+            ..FrontierConfig::default()
+        };
+        let mut frontier = BucketedFrontier::new(config).unwrap();
+        let node = make_node(0);
+
+        frontier.push_with_rank_and_quality(
+            node,
+            1.0,
+            0.99,
+            0.99,
+            0.0,
+            0.0,
+            FrontierQuality::Unclassified,
+        );
+
+        let mut final_rank = 0.99_f32;
+        for i in 0..70_u32 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test iteration values are small enough for f32 precision"
+            )]
+            {
+                final_rank = 0.98 - i as f32 * 0.001;
+            }
+            frontier.push_with_rank_and_quality(
+                node,
+                1.0,
+                final_rank,
+                final_rank,
+                0.9,
+                0.9,
+                FrontierQuality::Unclassified,
+            );
+        }
+
+        assert_eq!(frontier.buckets[0].live_len, 1);
+        assert!(frontier.buckets[0].stale_len() >= 64);
+        assert_eq!(frontier.buckets[0].stats.min_candidate_lower_bound, 0.0);
+
+        frontier.compact_bucket_if_needed(0);
+
+        let stats = frontier.buckets[0].stats;
+        assert_eq!(frontier.buckets[0].live_len, 1);
+        assert_eq!(stats.push_count, 1);
+        assert!((stats.min_rank - final_rank).abs() < 1e-6);
+        assert!((stats.min_candidate_lower_bound - 0.9).abs() < 1e-6);
+        assert!((stats.min_candidate_pq_lower_bound - 0.9).abs() < 1e-6);
+    }
+
     // P05.M2.12 — cross-cluster candidates sorted correctly by rank
     #[test]
     fn p05_m2_12_cross_cluster_sorted_by_rank() {
@@ -2316,6 +2405,19 @@ mod tests {
             },
         );
         assert!(stale_stale > favored_stale);
+    }
+
+    #[test]
+    fn rank_quality_confidence_decreases_as_rank_worsens() {
+        let best = rank_quality_confidence(0.0);
+        let middle = rank_quality_confidence(0.5);
+        let worst = rank_quality_confidence(1.0);
+        let beyond = rank_quality_confidence(1.5);
+
+        assert!(best > middle);
+        assert!(middle > worst);
+        assert_eq!(worst, 0.0);
+        assert_eq!(beyond, 0.0);
     }
 
     #[test]

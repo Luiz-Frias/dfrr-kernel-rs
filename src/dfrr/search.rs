@@ -539,6 +539,13 @@ pub struct DfrrSearchMetrics {
     pub pq_exact_lb_skipped: usize,
     /// Number of buckets pruned by exact PQ lower-bound completion.
     pub pq_exact_bucket_pruned: usize,
+    /// Number of deferred PQ frontier entries inserted.
+    pub pq_deferred_entries: usize,
+    /// Number of pull batches that contained at least one deferred PQ entry.
+    pub pq_deferred_activated_pulls: usize,
+    /// Number of deferred PQ candidates with an admission threshold and certified
+    /// lower bound available for exact skip evaluation.
+    pub pq_exact_lb_eligible: usize,
     /// Number of deferred true-distance scores computed at pull time
     /// (only counted when PQ UB overlay is active).
     pub deferred_scores: usize,
@@ -724,9 +731,12 @@ const fn unit_f64_to_f32(value: f64) -> f32 {
 const fn bucket_has_routing_evidence(
     stats: &crate::dfrr::frontier::BucketStats,
     config: &DfrrLoopConfig,
+    witness_required: bool,
 ) -> bool {
+    let witness_ready =
+        !witness_required || stats.witness_total >= config.routing_min_bucket_witness_samples;
     stats.filter_checks >= config.routing_min_bucket_filter_checks
-        && stats.witness_total >= config.routing_min_bucket_witness_samples
+        && witness_ready
         && stats.total_pulls >= config.routing_min_bucket_pull_samples
 }
 
@@ -739,13 +749,14 @@ fn statistical_gate_ready(
         return false;
     }
 
+    let witness_required = state.bq1_policy.is_enabled();
     (0..frontier.bucket_count()).any(|idx| {
         if frontier.is_bucket_complete(idx) {
             return false;
         }
         frontier
             .bucket_stats(idx)
-            .is_some_and(|stats| bucket_has_routing_evidence(stats, config))
+            .is_some_and(|stats| bucket_has_routing_evidence(stats, config, witness_required))
     })
 }
 
@@ -946,6 +957,12 @@ enum ClusterRoutingDecision {
 enum Bq1Policy {
     Disabled,
     Enabled(Bq1State),
+}
+
+impl Bq1Policy {
+    const fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
 }
 
 struct Bq1State {
@@ -2342,6 +2359,9 @@ pub fn dfrr_search(
         dfrr.pq_ub_skipped = tracing::field::Empty,
         dfrr.pq_exact_lb_skipped = tracing::field::Empty,
         dfrr.pq_exact_bucket_pruned = tracing::field::Empty,
+        dfrr.pq_deferred_entries = tracing::field::Empty,
+        dfrr.pq_deferred_activated_pulls = tracing::field::Empty,
+        dfrr.pq_exact_lb_eligible = tracing::field::Empty,
         dfrr.deferred_scores = tracing::field::Empty,
         dfrr.cone_pruned = tracing::field::Empty,
         dfrr.landmark_pruned = tracing::field::Empty,
@@ -2410,6 +2430,18 @@ pub fn dfrr_search_with_strategy(
     span.record(
         "dfrr.pq_exact_bucket_pruned",
         result.metrics.pq_exact_bucket_pruned,
+    );
+    span.record(
+        "dfrr.pq_deferred_entries",
+        result.metrics.pq_deferred_entries,
+    );
+    span.record(
+        "dfrr.pq_deferred_activated_pulls",
+        result.metrics.pq_deferred_activated_pulls,
+    );
+    span.record(
+        "dfrr.pq_exact_lb_eligible",
+        result.metrics.pq_exact_lb_eligible,
     );
     span.record("dfrr.deferred_scores", result.metrics.deferred_scores);
     span.record("dfrr.cone_pruned", result.metrics.cone_pruned);
@@ -3051,7 +3083,14 @@ fn build_descent_entries<V: VectorStore + Sync>(
     // In Deferred mode: frontier entries store PQ distance — re-rank via
     // best_results true distance to avoid metric mixing.
     // No PQ: frontier entries have cosine directly.
-    let remaining = frontier.pull_small(descent_pivot_count * 2);
+    //
+    // Priors thread DfrrLoopConfig::routing_recent_win_bias through
+    // GlobalRoutingStats so recent_win_bias stays aligned across primary,
+    // descent, and secondary expansion phases. `pull_small_for_policy`
+    // centralises the policy match; see frontier::pull_small_for_policy.
+    let pull_count = descent_pivot_count * 2;
+    let remaining =
+        frontier.pull_small_for_policy(pull_count, state.global_routing_stats.priors(config));
     let mut descent_entries: Vec<FrontierEntry> =
         Vec::with_capacity(remaining.len() + state.best_results.live_count);
     let pq_deferred = execution.pq_active() && config.pq_scoring_mode == PqScoringMode::Deferred;
@@ -3349,6 +3388,7 @@ fn prime_deferred_batch<V: VectorStore + Sync>(
     if !execution.pq_active() || !batch.iter().any(|entry| entry.deferred_pq) {
         return Ok(());
     }
+    state.metrics.pq_deferred_activated_pulls += 1;
 
     for entry in batch {
         if !entry.deferred_pq {
@@ -4121,21 +4161,23 @@ fn apply_evaluated_neighbor_pq_deferred(
         (state.best_results.admission_threshold(), execution.pq_bound)
         && let Some(lower_bound) =
             pq.certified_cosine_distance_lower_bound_from_approx_distance(pending.node, pq_dist)
-        && lower_bound >= threshold
     {
-        state.metrics.pq_exact_lb_skipped += 1;
-        trace!(
-            phase = "candidate",
-            level = pending.level,
-            source = pending.source.as_u32(),
-            node = pending.node.as_u32(),
-            pq_dist,
-            pq_lower_bound = lower_bound,
-            threshold_distance = threshold,
-            decision = "pq_exact_lb_skip",
-            "dfrr skipped candidate via exact PQ lower bound"
-        );
-        return Ok(());
+        state.metrics.pq_exact_lb_eligible += 1;
+        if lower_bound >= threshold {
+            state.metrics.pq_exact_lb_skipped += 1;
+            trace!(
+                phase = "candidate",
+                level = pending.level,
+                source = pending.source.as_u32(),
+                node = pending.node.as_u32(),
+                pq_dist,
+                pq_lower_bound = lower_bound,
+                threshold_distance = threshold,
+                decision = "pq_exact_lb_skip",
+                "dfrr skipped candidate via exact PQ lower bound"
+            );
+            return Ok(());
+        }
     }
     let base_rank = rank_context.frontier_rank(pq_dist)?;
     let routing_rank = rank_context.routing_priority_rank(pq_dist)?;
@@ -4147,6 +4189,7 @@ fn apply_evaluated_neighbor_pq_deferred(
         })
         .unwrap_or(0.0);
     let quality = frontier_quality_from_bq1(pending.bq1_hamming, state);
+    state.metrics.pq_deferred_entries += 1;
     frontier.push_with_rank_and_quality_source(
         pending.node,
         pq_dist,
@@ -4409,7 +4452,13 @@ fn run_secondary_expansion<V: VectorStore + Sync>(
     let mut secondary_iterations = 0;
     while !frontier.is_empty() && secondary_iterations < secondary_budget {
         secondary_iterations += 1;
-        let batch = frontier.pull_small(config.frontier.pull_size);
+        // Priors thread DfrrLoopConfig::routing_recent_win_bias through
+        // GlobalRoutingStats so recent_win_bias sign stays consistent across
+        // all expansion phases (see frontier::pull_small_for_policy).
+        let batch = frontier.pull_small_for_policy(
+            config.frontier.pull_size,
+            state.global_routing_stats.priors(config),
+        );
         if batch.is_empty() {
             break;
         }
@@ -5612,6 +5661,58 @@ mod tests {
         assert!(
             statistical_gate_ready(&frontier, &config, &state),
             "gate should activate once warmup and local evidence thresholds are satisfied"
+        );
+    }
+
+    #[test]
+    fn statistical_gate_does_not_require_witness_when_bq1_disabled() {
+        let mut frontier = BucketedFrontier::new(FrontierConfig {
+            bucket_count: 2,
+            pull_size: 1,
+            split_threshold: 16,
+            pull_policy: PullPolicy::StatisticalGate,
+            ..FrontierConfig::default()
+        })
+        .unwrap();
+        frontier.push_with_rank(make_node(0), 0.1, 0.1);
+
+        let mut state = make_bq1_assist_state();
+        state.bq1_policy = Bq1Policy::Disabled;
+        let config = DfrrLoopConfig {
+            frontier: FrontierConfig {
+                pull_policy: PullPolicy::StatisticalGate,
+                ..FrontierConfig::default()
+            },
+            routing_warmup_pull_count: 1,
+            routing_min_bucket_filter_checks: 2,
+            routing_min_bucket_witness_samples: 4,
+            routing_min_bucket_pull_samples: 1,
+            ..DfrrLoopConfig::default()
+        };
+
+        state.metrics.pulls = 1;
+        state.record_filter_result(&mut frontier, &config, 0, true);
+        state.record_filter_result(&mut frontier, &config, 0, true);
+        state.record_pull_result(
+            &mut frontier,
+            &config,
+            0,
+            PullResultSignal {
+                improved: true,
+                delta: 0.1,
+                threshold_initialized: false,
+            },
+        );
+
+        assert!(
+            statistical_gate_ready(&frontier, &config, &state),
+            "non-BQ1 lanes should not require unavailable witness evidence"
+        );
+
+        state.bq1_policy = make_bq1_assist_state().bq1_policy;
+        assert!(
+            !statistical_gate_ready(&frontier, &config, &state),
+            "BQ1 lanes should still require witness evidence"
         );
     }
 
