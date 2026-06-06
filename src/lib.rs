@@ -66,7 +66,7 @@ pub use config::{
 };
 pub use config_builder::{
     BalanceConstraintBuilder, ClusteringConfigBuilder, DfrrConfigBuilder, DfrrKernelConfigBuilder,
-    KernelConfigBuilderError,
+    KernelConfigBuilderError, PQBoundConfigBuilder,
 };
 pub use dfrr::batch::{
     SegmentBatchPipelineConfig, SegmentBatchPipelineError, SegmentScore, SegmentScoreBatch,
@@ -77,7 +77,13 @@ pub use dfrr::clustering::{
     build_clustered_rank_index_with_resolution, build_stride_centroids,
 };
 pub use dfrr::cone::{ConeConfig, ConeGate, ConeMask};
-pub use dfrr::frontier::{BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality};
+pub use dfrr::config_builders::{
+    ClusterRankingConfigBuilder, ConeConfigBuilder, ConeConfigBuilderError, FrontierConfigBuilder,
+    LandmarkConfigBuilder, PivotConfigBuilder,
+};
+pub use dfrr::frontier::{
+    BucketedFrontier, FrontierConfig, FrontierEntry, FrontierQuality, PullPolicy,
+};
 pub use dfrr::landmarks::{
     LANDMARKS_FILE_NAME, LandmarkConfig, LandmarkIndex, QueryLandmarkDistances,
     cosine_to_angular_threshold,
@@ -105,6 +111,7 @@ pub use kernel::{DfrrKernel, DfrrKernelConfig};
 pub use mmap::{MmapBytes, MmapGraph};
 pub use pq::codebook::PQCodebook;
 pub use pq::config::{PQConfig, ShadowPQConfig};
+pub use pq::config_builder::{PQConfigBuilder, ShadowPQConfigBuilder};
 pub use pq::error::PQError;
 pub use pq::report::{PQ_REPORT_FILE_NAME, PQDecision, PQReportPersistError, PQTightnessReport};
 pub use pq::shadow::ShadowPQCollector;
