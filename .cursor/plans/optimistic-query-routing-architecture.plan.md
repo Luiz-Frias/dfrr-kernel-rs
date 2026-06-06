@@ -30,6 +30,121 @@
 6. **The codebase-native DFRR extension depends on getting this layer right first.**
    `docs/DFRR_ALGO—CODEBASE-NATIVE.context.md` assumes a stable frontier semantics that can absorb structural priors, graph-aware routing, and module-level completeness. That future remains unstable if Phase 05 keeps raw distance as the default operational surface.
 
+## Research Refresh — 2026-04-14
+
+### Why this section exists
+
+This plan needs enough context to survive a cold restart. The next calibration
+steps should not depend on implicit memory from prior sessions.
+
+### Formula anchors
+
+#### Wasserstein-1 in 1D
+
+For one-dimensional distributions, the transport object behind the routing
+surface is:
+
+```text
+W1(F, G) = ∫ |F(x) - G(x)| dx
+```
+
+and equivalently in quantile form:
+
+```text
+W1(F, G) = ∫_0^1 |F^{-1}(u) - G^{-1}(u)| du
+```
+
+This is why the current `QuantileTransportTable` design is mathematically
+reasonable as the first deterministic calibration checkpoint.
+
+#### Sinkhorn-regularized OT
+
+The next calibration engine beyond direct OT table lookup is the entropically
+regularized transport objective:
+
+```text
+OT_ε(μ, ν) = min_{π ∈ Π(μ, ν)} <C, π> + ε KL(π || μ ⊗ ν)
+```
+
+Repo interpretation:
+
+- `μ`: query-conditioned cluster-local distance distribution
+- `ν`: comparison/global reference distribution
+- `C`: transport cost over quantile support points
+- `ε`: regularization / smoothing strength
+
+#### Sinkhorn divergence
+
+For a debiased comparison score rather than a strict transport map:
+
+```text
+S_ε(μ, ν) = OT_ε(μ, ν) - 1/2 OT_ε(μ, μ) - 1/2 OT_ε(ν, ν)
+```
+
+This is the better candidate for routing surprise / witness scoring than for
+the canonical percentile lookup itself.
+
+#### Energy distance
+
+For the KDE/CDF witness branch, the relevant statistic is:
+
+```text
+D_E^2(X, Y) = 2 E ||X - Y|| - E ||X - X'|| - E ||Y - Y'||
+```
+
+Operationally:
+
+- smooth the query-conditioned distribution
+- smooth the prior/reference distribution
+- compare them as smoothed CDFs or KDEs
+- use the residual mismatch as a routing witness
+
+### Research references
+
+- Cuturi, *Sinkhorn Distances: Lightspeed Computation of Optimal Transport* (NeurIPS 2013)
+  https://papers.neurips.cc/paper/4927-sinkhorn-distances-lightspeed-computation-of-optimal-transport.pdf
+- Feydy et al., *Interpolating between Optimal Transport and MMD using Sinkhorn Divergences* (PMLR/AISTATS 2019)
+  https://arxiv.org/abs/1810.08278
+- Goldfeld et al., *Gaussian-Smoothed Optimal Transport: Metric Structure and Statistical Efficiency* (PMLR/AISTATS 2020)
+  https://proceedings.mlr.press/v108/goldfeld20a.html
+- Székely and Rizzo, *Energy distance*
+  https://pages.stat.wisc.edu/~wahba/stat860public/pdf4/Energy/JSPI5102.pdf
+- BED-LLM expected-information-gain action-selection framing
+  https://openreview.net/pdf/c6e48ae1898c8635ccf1b764378ec52323f44b25.pdf
+
+### Current checkpoint interpretation
+
+Current implementation checkpoints in the repo are:
+
+- `RawDistance`
+- `ClusterPercentile + TransportNormalized`
+- `ClusterPercentile + TransportSmoothed`
+- `ClusterPercentile + OptimisticTransport`
+- `PullPolicy::StatisticalGate`
+- BQ1 witness attribution into routing
+
+Benchmark interpretation so far:
+
+- `TransportNormalized`: better recall, too much work / too much latency
+- `TransportSmoothed`: lower latency, recall cratered
+- `OptimisticTransport`: expected to interpolate between those regimes
+
+This means the architecture is responsive and likely tuneable. The most likely
+instability is in gate activation / weighting, not in the existence of the
+transport family itself.
+
+### Why full iterative Sinkhorn was not implemented first
+
+The current smoothed transport table is a checkpoint:
+
+- deterministic
+- snapshot-stable
+- cheap to rebuild and restore
+- benchmarkable without introducing a numerically sensitive iterative solver
+
+Full iterative Sinkhorn remains the next calibration engine once the routing
+architecture itself is proven worth deepening.
+
 ---
 
 ## 1. Context — Why This Redesign Exists
@@ -286,6 +401,84 @@ Phase interpretation:
 
 ---
 
+## 3.1 Cold-Start Reconstruction Workflow
+
+When returning to this work from a cold session, rebuild context in this order.
+
+### Step 1: Read the architecture context
+
+1. `docs/DFRR_ALGO.context.md`
+2. `docs/DFRR_ALGO—CODEBASE-NATIVE.context.md`
+3. this plan file
+
+### Step 2: Map the current contract surface with `rscope`
+
+Use these commands first:
+
+```text
+rscope map src/dfrr depth=2
+rscope blast_radius frontier_rank file=src/dfrr/search.rs depth=3 both
+rscope blast_radius pull_small_statistical file=src/dfrr/frontier.rs depth=3 both
+rscope blast_radius record_bq1_percentile_observation file=src/dfrr/search.rs depth=3 both
+rscope blast_radius normalize file=src/dfrr/rank.rs depth=2 both
+```
+
+Then inspect the hot seams:
+
+```text
+rscope callers normalized_percentile_rank file=src/dfrr/rank.rs depth=2
+rscope calls frontier_rank file=src/dfrr/search.rs depth=2
+rscope impact frontier_quality_from_bq1 file=src/dfrr/search.rs depth=2
+rscope impact record_win file=src/dfrr/frontier.rs depth=2
+```
+
+### Step 3: Verify the implementation with direct reads
+
+Read:
+
+- `src/dfrr/rank.rs`
+  - transport tables
+  - smoothed transport lookup
+  - witness residual
+- `src/dfrr/search.rs`
+  - `SearchRankContext`
+  - `GlobalRoutingStats`
+  - `expand_level`
+  - BQ1 witness helpers
+- `src/dfrr/frontier.rs`
+  - `PullPolicy`
+  - `BucketStats`
+  - `pull_small_statistical`
+- `src/kernel.rs`
+  - `build_extra_metrics`
+
+### Step 4: Reconfirm benchmark surfaces
+
+Control:
+
+- `experiments/specs/canonical-bq1-lab-sweep.yaml`
+
+Treatments:
+
+- `transport-normalized-query-routing.yaml`
+- `transport-smoothed-query-routing.yaml`
+- `optimistic-query-routing.yaml`
+
+### Step 5: Preserve branch separation
+
+Keep these concerns separated:
+
+- `feature/optimistic-query-routing`
+  - calibration family
+  - statistical gate
+  - BQ1 witness
+- true bidirectional scheduler
+  - separate experimental branch
+
+Do not conflate the routing architecture branch with scheduler-policy experiments.
+
+---
+
 ## 4. New Tracking Structure
 
 ### 4.1 Linear milestone
@@ -357,6 +550,50 @@ Replace direct percentile normalization as the only rank-alignment mechanism wit
   - metrics,
   - benchmark traces
 
+Default within the percentile-family modes:
+
+- `TransportNormalized`
+
+Repo-wide baseline until evidence gates pass:
+
+- `RawDistance`
+
+#### Current checkpoint
+
+Current implemented calibration checkpoints are:
+
+- `RawDistance`
+- `ClusterPercentile + TransportNormalized`
+- `ClusterPercentile + TransportSmoothed`
+- `ClusterPercentile + OptimisticTransport`
+
+Interpretation:
+
+- `TransportNormalized`: stronger recall, often too much work / latency
+- `TransportSmoothed`: lower latency, can over-prune and crater recall
+- `OptimisticTransport`: intended to interpolate between those regimes
+
+#### Next calibration play
+
+The next calibration implementation steps are:
+
+1. direct OT table lookup (already in place)
+2. deterministic Gaussian-smoothed transport (already in place)
+3. iterative Sinkhorn-regularized transport
+4. Sinkhorn divergence witness score
+5. energy-distance comparison over smoothed KDE/CDF residuals
+
+Recommended order:
+
+- first: iterative Sinkhorn-regularized transport surface
+- then: Sinkhorn divergence as a routing witness/surprise score
+- then: energy-distance residuals as comparison / ablation
+
+Reason:
+
+- improve the transport surface before deepening the witness layer
+- benchmark each increment separately so calibration and gating are not conflated
+
 ### 5.2 Statistical gate work
 
 #### Goal
@@ -382,6 +619,35 @@ Turn bucket pull selection into an explicit routing policy rather than a passive
   - rank-only baseline
   - gated policy
 
+#### Current gate shape
+
+The gate should use the hybrid attribution split:
+
+- Global query-level:
+  - `global_filter_pass_rate`
+  - `global_witness_rate`
+  - `global_recent_win_rate`
+  - `global_alpha_rate`
+
+- Source bucket:
+  - `recent_win_rate`
+  - `filter_checks`
+  - `filter_passes`
+  - `witness_total`
+  - `witness_positive`
+
+- Destination bucket:
+  - `min_rank`
+  - `variance`
+  - `live_count`
+  - `alpha_lane_rate`
+
+Warm-up / activation rule:
+
+- collect evidence first
+- keep `RankMerge` active until evidence is sufficient
+- only then activate the statistical gate
+
 ### 5.3 BQ1 witness work
 
 #### Goal
@@ -399,6 +665,113 @@ Use binary quantization to signal likely-good membership and likely-exhausted re
 - no hard stop from BQ1 witness alone
 - no hard completeness from BQ1 witness alone
 - exact search threshold remains authoritative
+
+#### Richer adaptive-alpha policy
+
+Current implementation has:
+
+- `routing_stable_alpha`
+- `routing_high_info_alpha`
+
+That is only the first checkpoint. The sharper follow-on policies should be:
+
+1. **Witness-residual driven alpha**
+   - small residual -> stable alpha
+   - large `|witness_residual|` -> higher alpha
+2. **Improvement-delta driven alpha**
+   - large `best_true` tightening -> higher alpha
+3. **Variance-aware alpha**
+   - under-sampled high variance -> cap alpha
+   - well-sampled high variance -> allow higher alpha
+4. **Prior-contradiction alpha**
+   - if local bucket evidence strongly contradicts the global prior, temporarily raise alpha
+5. **Combined override**
+
+```text
+alpha_effective =
+  stable_alpha
+  + g(
+      |witness_residual|,
+      threshold_improvement_delta,
+      bucket_variance,
+      evidence_count,
+      prior_contradiction
+    )
+```
+
+bounded into `[stable_alpha, high_info_alpha]`
+
+Concrete first implementation target:
+
+```text
+let surprise_term =
+  clamp01(abs(witness_residual) / witness_residual_scale);
+
+let improvement_term =
+  clamp01(threshold_improvement_delta / threshold_improvement_scale);
+
+let variance_term =
+  clamp01(bucket_variance / variance_scale);
+
+let evidence_term =
+  min(
+    1,
+    min(
+      bucket_filter_checks / min_bucket_filter_checks,
+      min(
+        bucket_witness_total / min_bucket_witness_samples,
+        bucket_total_pulls / min_bucket_pull_samples
+      )
+    )
+  );
+
+let contradiction_term =
+  clamp01(abs(local_signal - global_prior_signal) / contradiction_scale);
+
+let override_strength =
+  evidence_term * (
+    w_residual * surprise_term
+    + w_improvement * improvement_term
+    + w_variance * variance_term
+    + w_contradiction * contradiction_term
+  ).clamp(0, 1);
+
+alpha_effective =
+  stable_alpha
+  + override_strength * (high_info_alpha - stable_alpha);
+```
+
+Recommended initial defaults:
+
+- `w_residual = 0.40`
+- `w_improvement = 0.30`
+- `w_variance = 0.15`
+- `w_contradiction = 0.15`
+
+Recommended initial scales:
+
+- `witness_residual_scale = 0.10`
+- `threshold_improvement_scale = 0.05`
+- `variance_scale = 0.02`
+- `contradiction_scale = 0.20`
+
+Interpretation:
+
+- witness residual is the strongest direct measure of calibration surprise
+- threshold improvement grounds adaptation in actual search progress
+- variance matters, but only after evidence exists
+- contradiction against the global prior prevents global averages from
+  suppressing genuinely novel buckets
+
+This is the intended next tuning direction once the warm-up gate is benchmarked.
+
+#### Patch sequence after the next benchmark pass
+
+1. `feat(routing): add witness-residual adaptive alpha override`
+2. `feat(routing): add threshold-improvement adaptive alpha override`
+3. `feat(routing): add prior-contradiction adaptive alpha override`
+4. `feat(routing): combine adaptive alpha overrides behind explicit weights`
+5. `test(routing): benchmark adaptive alpha variants against stabilized gate`
 
 ### 5.4 Evidence gate work
 
@@ -598,6 +971,27 @@ The default flip is allowed only when:
 - percentile-native or transport-smoothed mode meets recall parity against raw-distance DFRR and HNSW
 - percentile-native or transport-smoothed mode reduces expansions/query relative to raw-distance DFRR
 - the result is reproducible on fixed fixtures and broader bench workloads
+
+#### Benchmark order
+
+Use this order for future evidence collection:
+
+1. `canonical-bq1-lab-sweep.yaml`
+2. `transport-normalized-query-routing.yaml`
+3. `transport-smoothed-query-routing.yaml`
+4. `optimistic-query-routing.yaml`
+
+Across at least:
+
+- `N=10K`
+- `N=25K`
+- `N=100K`
+
+Interpretation rule:
+
+- `10K` is useful for spotting overhead and unstable gate behavior
+- `25K` and `100K` are required before making claims about amortization, scaling,
+  or default-promotion readiness
 
 ### 7.4 Cross-repo parity
 

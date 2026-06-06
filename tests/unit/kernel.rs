@@ -176,6 +176,10 @@ fn dfrr_kernel_populates_extra_metrics() -> semantic_code_shared::Result<()> {
         "landmarkPruned",
         "clusterRoutingPruned",
         "clusterRoutingSelectivity",
+        "globalFilterPassRate",
+        "globalWitnessRate",
+        "globalRecentWinRate",
+        "globalAlphaRate",
     ];
     for key in &expected_keys {
         assert!(
