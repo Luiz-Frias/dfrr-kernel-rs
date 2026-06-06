@@ -45,6 +45,8 @@ pub struct ShadowPQCollector {
     codebook: Arc<PQCodebook>,
     /// Pre-encoded PQ codes: `[n_vectors * n_sub]` flat.
     codes: Vec<u8>,
+    /// Exact per-node PQ reconstruction residual norm.
+    residual_norms: Vec<f32>,
     /// Number of sub-vectors per code.
     n_sub: usize,
     /// Ring buffer of observations (fixed capacity, wraps on overflow).
@@ -99,6 +101,7 @@ impl ShadowPQCollector {
             return Ok(Self {
                 codebook: Arc::new(PQCodebook::train(vectors, config.codebook, config.seed)?),
                 codes: Vec::new(),
+                residual_norms: Vec::new(),
                 n_sub: config.codebook.n_sub,
                 observations: Mutex::new(ObservationBuffer::new(0)),
                 config,
@@ -119,6 +122,7 @@ impl ShadowPQCollector {
         // Pre-encode all vectors. Each vector is L2-normalized before encoding
         // to match the normalized codebook (trained on normalized vectors).
         let mut codes = Vec::with_capacity(n_vectors * n_sub);
+        let mut residual_norms = Vec::with_capacity(n_vectors);
         let mut scratch = vec![0.0_f32; dimension];
         for i in 0..n_vectors {
             let node = NodeId::try_from_usize(i).map_err(|e| PQError::VectorStoreAccess {
@@ -137,13 +141,15 @@ impl ShadowPQCollector {
                     *x *= inv_norm;
                 }
             }
-            let code = codebook.encode(&scratch)?;
+            let (code, residual_norm) = codebook.encode_with_residual_norm(&scratch)?;
             codes.extend_from_slice(&code);
+            residual_norms.push(residual_norm);
         }
 
         Ok(Self {
             codebook: Arc::new(codebook),
             codes,
+            residual_norms,
             n_sub,
             observations: Mutex::new(ObservationBuffer::new(DEFAULT_MAX_OBSERVATIONS)),
             config,
@@ -314,7 +320,7 @@ impl ShadowPQCollector {
     /// (zero-copy ownership transfer). The observation ring buffer is dropped,
     /// freeing ~260KB.
     ///
-    /// Returns `(codebook, codes, n_vectors)`.
+    /// Returns `(codebook, codes, residual_norms, n_vectors)`.
     ///
     /// # Usage
     ///
@@ -322,15 +328,15 @@ impl ShadowPQCollector {
     ///
     /// ```ignore
     /// let report = collector.report();
-    /// let (codebook, codes, n_vectors) = collector.extract_for_pq_bound();
-    /// let pq_bound = PQBound::new(codebook, codes, n_vectors)?;
+    /// let (codebook, codes, residual_norms, n_vectors) = collector.extract_for_pq_bound();
+    /// let pq_bound = PQBound::new_with_residual_norms(codebook, codes, residual_norms, n_vectors)?;
     /// ```
     #[must_use]
-    pub fn extract_for_pq_bound(self) -> (Arc<PQCodebook>, Vec<u8>, usize) {
+    pub fn extract_for_pq_bound(self) -> (Arc<PQCodebook>, Vec<u8>, Vec<f32>, usize) {
         let n_vectors = self.codes.len().checked_div(self.n_sub).unwrap_or(0);
         // `self.observations` (Mutex<ObservationBuffer>) is dropped here,
         // freeing the ring buffer allocation.
-        (self.codebook, self.codes, n_vectors)
+        (self.codebook, self.codes, self.residual_norms, n_vectors)
     }
 }
 
@@ -416,6 +422,13 @@ mod tests {
         // 16 vectors * 2 sub-vectors = 32 codes
         assert_eq!(collector.codes.len(), 16 * 2);
         assert!(collector.codes.iter().all(|&c| c < 2)); // < n_centroids
+        assert_eq!(collector.residual_norms.len(), 16);
+        assert!(
+            collector
+                .residual_norms
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+        );
     }
 
     #[test]
